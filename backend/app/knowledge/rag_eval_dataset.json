@@ -1,0 +1,2483 @@
+[
+  {
+    "id": "EVAL_01",
+    "category": "fees",
+    "raw_query": "What is the fee for the Generative AI course?",
+    "query": "What is the fee for the Generative AI course?",
+    "expected_normalized_query": "fee for generative ai course",
+    "expected_intent": "ENROLLMENT.fees",
+    "expected_requirements": [
+      "fee_structure",
+      "gst_clarification"
+    ],
+    "expected_chunk_ids": [
+      "chunk_fees",
+      "AA_FEES_01"
+    ],
+    "expected_keywords": [
+      "fee",
+      "45,000",
+      "gst",
+      "emi",
+      "inr"
+    ],
+    "forbidden_keywords": [
+      "10,000",
+      "free course",
+      "100,000"
+    ],
+    "graded_relevance": {
+      "chunk_fees": 3.0,
+      "AA_FEES_01": 3.0,
+      "chunk_faq_fees": 2.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_02",
+    "category": "fees",
+    "raw_query": "Can I pay the program fee in monthly EMI installments?",
+    "query": "Can I pay the program fee in monthly EMI installments?",
+    "expected_normalized_query": "monthly emi installment options for course fee",
+    "expected_intent": "ENROLLMENT.fees",
+    "expected_requirements": [
+      "emi_options",
+      "installment_terms"
+    ],
+    "expected_chunk_ids": [
+      "chunk_fees",
+      "AA_FEES_EMI"
+    ],
+    "expected_keywords": [
+      "emi",
+      "installment",
+      "monthly",
+      "options"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_fees": 3.0,
+      "AA_FEES_EMI": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_03",
+    "category": "fees",
+    "raw_query": "Is there any scholarship or early bird discount on course fees?",
+    "query": "Is there any scholarship or early bird discount on course fees?",
+    "expected_normalized_query": "scholarship early bird discount on course fees",
+    "expected_intent": "ENROLLMENT.fees",
+    "expected_requirements": [
+      "scholarship_policy",
+      "fee_concession"
+    ],
+    "expected_chunk_ids": [
+      "chunk_fees",
+      "AA_FEES_DISCOUNT"
+    ],
+    "expected_keywords": [
+      "scholarship",
+      "discount",
+      "counselor",
+      "consultation"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_fees": 3.0,
+      "AA_FEES_DISCOUNT": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_04",
+    "category": "fees",
+    "raw_query": "What is the total cost including GST?",
+    "query": "What is the total cost including GST?",
+    "expected_normalized_query": "total cost course fee including gst",
+    "expected_intent": "ENROLLMENT.fees",
+    "expected_requirements": [
+      "fee_structure",
+      "tax_breakup"
+    ],
+    "expected_chunk_ids": [
+      "chunk_fees"
+    ],
+    "expected_keywords": [
+      "gst",
+      "fee",
+      "45,000",
+      "tax"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_fees": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_05",
+    "category": "fees",
+    "raw_query": "How much do I need to pay upfront for registration?",
+    "query": "How much do I need to pay upfront for registration?",
+    "expected_normalized_query": "upfront registration payment fee",
+    "expected_intent": "ENROLLMENT.fees",
+    "expected_requirements": [
+      "registration_payment",
+      "enrollment_advance"
+    ],
+    "expected_chunk_ids": [
+      "chunk_fees"
+    ],
+    "expected_keywords": [
+      "registration",
+      "payment",
+      "enrollment",
+      "fee"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_fees": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_06",
+    "category": "fees",
+    "raw_query": "What payment options do you support (UPI, card, net banking)?",
+    "query": "What payment options do you support?",
+    "expected_normalized_query": "payment options methods fee",
+    "expected_intent": "ENROLLMENT.fees",
+    "expected_requirements": [
+      "payment_modes"
+    ],
+    "expected_chunk_ids": [
+      "chunk_fees"
+    ],
+    "expected_keywords": [
+      "payment",
+      "emi",
+      "options",
+      "upi",
+      "card"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_fees": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_07",
+    "category": "onboarding",
+    "raw_query": "How to join the program?",
+    "query": "How to join the program?",
+    "expected_normalized_query": "how to join enrollment procedure registration",
+    "expected_intent": "ENROLLMENT.process",
+    "expected_requirements": [
+      "admission_process",
+      "selection_criteria"
+    ],
+    "expected_chunk_ids": [
+      "chunk_onboarding",
+      "AA_ENROLLMENT_PROCESS"
+    ],
+    "expected_keywords": [
+      "shortlisted",
+      "aspirants",
+      "counselor",
+      "consultation",
+      "steps"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_onboarding": 3.0,
+      "AA_ENROLLMENT_PROCESS": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_08",
+    "category": "onboarding",
+    "raw_query": "What is the procedure to join the program?",
+    "query": "What is the procedure to join the program?",
+    "expected_normalized_query": "procedure to join the program enrollment steps",
+    "expected_intent": "ENROLLMENT.process",
+    "expected_requirements": [
+      "procedure_steps",
+      "counselor_guidance"
+    ],
+    "expected_chunk_ids": [
+      "chunk_onboarding"
+    ],
+    "expected_keywords": [
+      "procedure",
+      "shortlisted",
+      "application",
+      "consultation"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_onboarding": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_09",
+    "category": "onboarding",
+    "raw_query": "Where can I find the application form?",
+    "query": "Where can I find the application form?",
+    "expected_normalized_query": "application form registration link",
+    "expected_intent": "ENROLLMENT.process",
+    "expected_requirements": [
+      "application_form_access"
+    ],
+    "expected_chunk_ids": [
+      "chunk_onboarding"
+    ],
+    "expected_keywords": [
+      "application",
+      "shortlisted",
+      "form",
+      "team"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_onboarding": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_10",
+    "category": "onboarding",
+    "raw_query": "What happens after I submit my application?",
+    "query": "What happens after I submit my application?",
+    "expected_normalized_query": "next steps after submitting application review",
+    "expected_intent": "ENROLLMENT.process",
+    "expected_requirements": [
+      "post_application_steps",
+      "counselor_review"
+    ],
+    "expected_chunk_ids": [
+      "chunk_onboarding"
+    ],
+    "expected_keywords": [
+      "shortlisted",
+      "counselor",
+      "consultation",
+      "profile"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_onboarding": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_11",
+    "category": "onboarding",
+    "raw_query": "How do I register for the upcoming batch?",
+    "query": "How do I register for the upcoming batch?",
+    "expected_normalized_query": "register for upcoming batch enrollment",
+    "expected_intent": "ENROLLMENT.process",
+    "expected_requirements": [
+      "batch_registration"
+    ],
+    "expected_chunk_ids": [
+      "chunk_onboarding"
+    ],
+    "expected_keywords": [
+      "register",
+      "batch",
+      "consultation",
+      "seat"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_onboarding": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_12",
+    "category": "eligibility",
+    "raw_query": "Who can join the program?",
+    "query": "Who can join the program?",
+    "expected_normalized_query": "who can join eligibility criteria freshers professionals",
+    "expected_intent": "ENROLLMENT.eligibility",
+    "expected_requirements": [
+      "eligibility_criteria",
+      "target_audience"
+    ],
+    "expected_chunk_ids": [
+      "chunk_eligibility",
+      "AA_ELIGIBILITY_01"
+    ],
+    "expected_keywords": [
+      "freshers",
+      "working professionals",
+      "degree",
+      "background"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_eligibility": 3.0,
+      "AA_ELIGIBILITY_01": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_13",
+    "category": "eligibility",
+    "raw_query": "Am I eligible if I do not have a computer science degree?",
+    "query": "Am I eligible if I do not have a computer science degree?",
+    "expected_normalized_query": "eligibility without computer science degree non cs",
+    "expected_intent": "ENROLLMENT.eligibility",
+    "expected_requirements": [
+      "non_cs_eligibility",
+      "foundation_support"
+    ],
+    "expected_chunk_ids": [
+      "chunk_eligibility"
+    ],
+    "expected_keywords": [
+      "eligible",
+      "non-tech",
+      "background",
+      "freshers",
+      "scratch"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_eligibility": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_14",
+    "category": "eligibility",
+    "raw_query": "Can working professionals with career gaps join?",
+    "query": "Can working professionals with career gaps join?",
+    "expected_normalized_query": "career gap working professionals eligibility",
+    "expected_intent": "ENROLLMENT.eligibility",
+    "expected_requirements": [
+      "career_gap_support"
+    ],
+    "expected_chunk_ids": [
+      "chunk_eligibility"
+    ],
+    "expected_keywords": [
+      "career gap",
+      "working professionals",
+      "restart",
+      "portfolio"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_eligibility": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_15",
+    "category": "eligibility",
+    "raw_query": "Are freshers eligible for this AI course?",
+    "query": "Are freshers eligible for this AI course?",
+    "expected_normalized_query": "freshers eligibility artificial intelligence course",
+    "expected_intent": "ENROLLMENT.eligibility",
+    "expected_requirements": [
+      "fresher_eligibility"
+    ],
+    "expected_chunk_ids": [
+      "chunk_eligibility"
+    ],
+    "expected_keywords": [
+      "freshers",
+      "graduates",
+      "eligible",
+      "foundations"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_eligibility": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_16",
+    "category": "eligibility",
+    "raw_query": "Do I need prior coding experience in Python?",
+    "query": "Do I need prior coding experience in Python?",
+    "expected_normalized_query": "prior coding experience python prerequisites",
+    "expected_intent": "ENROLLMENT.eligibility",
+    "expected_requirements": [
+      "prerequisites_coding",
+      "python_basics"
+    ],
+    "expected_chunk_ids": [
+      "chunk_eligibility"
+    ],
+    "expected_keywords": [
+      "prerequisites",
+      "python",
+      "from scratch",
+      "beginner"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_eligibility": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_17",
+    "category": "mode",
+    "raw_query": "What is the learning mode for this course?",
+    "query": "What is the learning mode for this course?",
+    "expected_normalized_query": "learning mode online offline sessions format",
+    "expected_intent": "COURSE.mode",
+    "expected_requirements": [
+      "delivery_mode",
+      "session_format"
+    ],
+    "expected_chunk_ids": [
+      "chunk_mode",
+      "AA_MODE_01"
+    ],
+    "expected_keywords": [
+      "live online",
+      "saturday",
+      "weekend",
+      "sessions",
+      "interactive"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_mode": 3.0,
+      "AA_MODE_01": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_18",
+    "category": "mode",
+    "raw_query": "Are the sessions live or pre-recorded?",
+    "query": "Are the sessions live or pre-recorded?",
+    "expected_normalized_query": "sessions live interactive or pre recorded",
+    "expected_intent": "COURSE.mode",
+    "expected_requirements": [
+      "live_vs_recorded"
+    ],
+    "expected_chunk_ids": [
+      "chunk_mode"
+    ],
+    "expected_keywords": [
+      "live",
+      "online",
+      "saturday",
+      "recordings"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_mode": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_19",
+    "category": "mode",
+    "raw_query": "What if I miss a live class, do I get recordings?",
+    "query": "What if I miss a live class, do I get recordings?",
+    "expected_normalized_query": "missed live class recordings access portal",
+    "expected_intent": "COURSE.mode",
+    "expected_requirements": [
+      "recording_access",
+      "revision_support"
+    ],
+    "expected_chunk_ids": [
+      "chunk_mode"
+    ],
+    "expected_keywords": [
+      "recordings",
+      "recording",
+      "access",
+      "portal",
+      "lms"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_mode": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_20",
+    "category": "mode",
+    "raw_query": "What is the total duration of the program?",
+    "query": "What is the total duration of the program?",
+    "expected_normalized_query": "total duration of program weeks months",
+    "expected_intent": "COURSE.mode",
+    "expected_requirements": [
+      "duration_weeks",
+      "schedule"
+    ],
+    "expected_chunk_ids": [
+      "chunk_mode"
+    ],
+    "expected_keywords": [
+      "16 weeks",
+      "duration",
+      "weeks",
+      "months"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_mode": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_21",
+    "category": "mode",
+    "raw_query": "What time are the weekend classes held?",
+    "query": "What time are the weekend classes held?",
+    "expected_normalized_query": "weekend classes timing saturday schedule",
+    "expected_intent": "COURSE.mode",
+    "expected_requirements": [
+      "class_timings"
+    ],
+    "expected_chunk_ids": [
+      "chunk_mode"
+    ],
+    "expected_keywords": [
+      "saturday",
+      "weekend",
+      "sessions",
+      "timing",
+      "live"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_mode": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_22",
+    "category": "curriculum_p1",
+    "raw_query": "What is covered in the Data Analytics module?",
+    "query": "What is covered in the Data Analytics module?",
+    "expected_normalized_query": "data analytics module curriculum topics excel sql power bi",
+    "expected_intent": "COURSE.curriculum",
+    "expected_requirements": [
+      "da_curriculum",
+      "da_tools"
+    ],
+    "expected_chunk_ids": [
+      "chunk_curriculum_da",
+      "AA_CURRICULUM_P1"
+    ],
+    "expected_keywords": [
+      "excel",
+      "sql",
+      "power bi",
+      "eda",
+      "analytics",
+      "phase 1"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_curriculum_da": 3.0,
+      "AA_CURRICULUM_P1": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_23",
+    "category": "curriculum_p1",
+    "raw_query": "Do you teach SQL and MySQL from basics?",
+    "query": "Do you teach SQL and MySQL from basics?",
+    "expected_normalized_query": "teach sql mysql from basics queries joins",
+    "expected_intent": "COURSE.curriculum",
+    "expected_requirements": [
+      "sql_topics"
+    ],
+    "expected_chunk_ids": [
+      "chunk_curriculum_da"
+    ],
+    "expected_keywords": [
+      "sql",
+      "mysql",
+      "queries",
+      "database",
+      "joins"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_curriculum_da": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_24",
+    "category": "curriculum_p1",
+    "raw_query": "Will I learn Power BI and DAX formulas?",
+    "query": "Will I learn Power BI and DAX formulas?",
+    "expected_normalized_query": "learn power bi dax formulas dashboards visualization",
+    "expected_intent": "COURSE.curriculum",
+    "expected_requirements": [
+      "powerbi_dax"
+    ],
+    "expected_chunk_ids": [
+      "chunk_curriculum_da"
+    ],
+    "expected_keywords": [
+      "power bi",
+      "dax",
+      "dashboard",
+      "visualization"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_curriculum_da": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_25",
+    "category": "curriculum_p1",
+    "raw_query": "What Python libraries are taught for analytics?",
+    "query": "What Python libraries are taught for analytics?",
+    "expected_normalized_query": "python libraries taught pandas numpy eda analytics",
+    "expected_intent": "COURSE.curriculum",
+    "expected_requirements": [
+      "python_libraries"
+    ],
+    "expected_chunk_ids": [
+      "chunk_curriculum_da"
+    ],
+    "expected_keywords": [
+      "python",
+      "pandas",
+      "numpy",
+      "eda",
+      "visualization"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_curriculum_da": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_26",
+    "category": "curriculum_p1",
+    "raw_query": "How many projects are included in Phase 1?",
+    "query": "How many projects are included in Phase 1?",
+    "expected_normalized_query": "phase 1 data analytics hands on projects count",
+    "expected_intent": "COURSE.curriculum",
+    "expected_requirements": [
+      "phase1_projects"
+    ],
+    "expected_chunk_ids": [
+      "chunk_curriculum_da"
+    ],
+    "expected_keywords": [
+      "projects",
+      "analytics",
+      "phase 1",
+      "dashboards"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_curriculum_da": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_27",
+    "category": "curriculum_p2",
+    "raw_query": "What machine learning algorithms are included?",
+    "query": "What machine learning algorithms are included?",
+    "expected_normalized_query": "machine learning algorithms regression classification clustering xgboost",
+    "expected_intent": "COURSE.curriculum",
+    "expected_requirements": [
+      "ml_algorithms"
+    ],
+    "expected_chunk_ids": [
+      "chunk_curriculum_ml",
+      "AA_CURRICULUM_P2"
+    ],
+    "expected_keywords": [
+      "regression",
+      "classification",
+      "clustering",
+      "supervised",
+      "xgboost"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_curriculum_ml": 3.0,
+      "AA_CURRICULUM_P2": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_28",
+    "category": "curriculum_p2",
+    "raw_query": "Do you cover feature engineering and hyperparameter tuning?",
+    "query": "Do you cover feature engineering and hyperparameter tuning?",
+    "expected_normalized_query": "feature engineering hyperparameter tuning preprocessing",
+    "expected_intent": "COURSE.curriculum",
+    "expected_requirements": [
+      "feature_engineering"
+    ],
+    "expected_chunk_ids": [
+      "chunk_curriculum_ml"
+    ],
+    "expected_keywords": [
+      "feature engineering",
+      "tuning",
+      "hyperparameter",
+      "preprocessing"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_curriculum_ml": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_29",
+    "category": "curriculum_p2",
+    "raw_query": "Will we deploy machine learning models to APIs?",
+    "query": "Will we deploy machine learning models to APIs?",
+    "expected_normalized_query": "deploy machine learning models fastapi api production",
+    "expected_intent": "COURSE.curriculum",
+    "expected_requirements": [
+      "model_deployment"
+    ],
+    "expected_chunk_ids": [
+      "chunk_curriculum_ml"
+    ],
+    "expected_keywords": [
+      "fastapi",
+      "deploy",
+      "serving",
+      "api",
+      "production"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_curriculum_ml": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_30",
+    "category": "curriculum_p2",
+    "raw_query": "Is Scikit-Learn taught in the ML phase?",
+    "query": "Is Scikit-Learn taught in the ML phase?",
+    "expected_normalized_query": "scikit learn sklearn python machine learning",
+    "expected_intent": "COURSE.curriculum",
+    "expected_requirements": [
+      "scikit_learn"
+    ],
+    "expected_chunk_ids": [
+      "chunk_curriculum_ml"
+    ],
+    "expected_keywords": [
+      "scikit-learn",
+      "sklearn",
+      "python",
+      "machine learning"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_curriculum_ml": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_31",
+    "category": "curriculum_p2",
+    "raw_query": "What predictive projects do we build in Phase 2?",
+    "query": "What predictive projects do we build in Phase 2?",
+    "expected_normalized_query": "predictive machine learning projects churn credit risk",
+    "expected_intent": "COURSE.curriculum",
+    "expected_requirements": [
+      "ml_projects"
+    ],
+    "expected_chunk_ids": [
+      "chunk_curriculum_ml"
+    ],
+    "expected_keywords": [
+      "churn",
+      "predictive",
+      "models",
+      "maintenance"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_curriculum_ml": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_32",
+    "category": "curriculum_p3",
+    "raw_query": "What Generative AI topics are covered?",
+    "query": "What Generative AI topics are covered?",
+    "expected_normalized_query": "generative ai topics llm rag langchain langgraph agents",
+    "expected_intent": "COURSE.curriculum",
+    "expected_requirements": [
+      "genai_topics",
+      "agentic_workflows"
+    ],
+    "expected_chunk_ids": [
+      "chunk_curriculum_genai",
+      "AA_CURRICULUM_P3"
+    ],
+    "expected_keywords": [
+      "llm",
+      "transformers",
+      "rag",
+      "langchain",
+      "langgraph",
+      "agents"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_curriculum_genai": 3.0,
+      "AA_CURRICULUM_P3": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_33",
+    "category": "curriculum_p3",
+    "raw_query": "Do you teach LangGraph and multi-agent workflows?",
+    "query": "Do you teach LangGraph and multi-agent workflows?",
+    "expected_normalized_query": "teach langgraph multi agent workflows autonomous systems",
+    "expected_intent": "COURSE.curriculum",
+    "expected_requirements": [
+      "langgraph_agents"
+    ],
+    "expected_chunk_ids": [
+      "chunk_curriculum_genai"
+    ],
+    "expected_keywords": [
+      "langgraph",
+      "agents",
+      "multi-agent",
+      "workflows",
+      "autonomous"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_curriculum_genai": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_34",
+    "category": "curriculum_p3",
+    "raw_query": "What vector databases are used for RAG?",
+    "query": "What vector databases are used for RAG?",
+    "expected_normalized_query": "vector databases for rag faiss chromadb embeddings",
+    "expected_intent": "COURSE.curriculum",
+    "expected_requirements": [
+      "vector_databases"
+    ],
+    "expected_chunk_ids": [
+      "chunk_curriculum_genai"
+    ],
+    "expected_keywords": [
+      "faiss",
+      "chromadb",
+      "vector",
+      "retrieval",
+      "embeddings"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_curriculum_genai": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_35",
+    "category": "curriculum_p3",
+    "raw_query": "Is model fine-tuning like LoRA and PEFT included?",
+    "query": "Is model fine-tuning like LoRA and PEFT included?",
+    "expected_normalized_query": "model fine tuning lora peft llms parameter efficient",
+    "expected_intent": "COURSE.curriculum",
+    "expected_requirements": [
+      "fine_tuning"
+    ],
+    "expected_chunk_ids": [
+      "chunk_curriculum_genai"
+    ],
+    "expected_keywords": [
+      "peft",
+      "lora",
+      "fine-tuning",
+      "tuning",
+      "llms"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_curriculum_genai": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_36",
+    "category": "curriculum_p3",
+    "raw_query": "Can I build enterprise AI agents in this course?",
+    "query": "Can I build enterprise AI agents in this course?",
+    "expected_normalized_query": "build enterprise ai agents practical implementation",
+    "expected_intent": "COURSE.curriculum",
+    "expected_requirements": [
+      "enterprise_agents"
+    ],
+    "expected_chunk_ids": [
+      "chunk_curriculum_genai"
+    ],
+    "expected_keywords": [
+      "enterprise",
+      "agents",
+      "langgraph",
+      "rag",
+      "ai"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_curriculum_genai": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_37",
+    "category": "projects",
+    "raw_query": "What kind of capstone projects will I complete?",
+    "query": "What kind of capstone projects will I complete?",
+    "expected_normalized_query": "capstone projects industry real world portfolio",
+    "expected_intent": "PROJECT.practical_examples",
+    "expected_requirements": [
+      "capstone_projects",
+      "portfolio_evidence"
+    ],
+    "expected_chunk_ids": [
+      "chunk_projects",
+      "AA_PROJECTS_01"
+    ],
+    "expected_keywords": [
+      "capstone",
+      "projects",
+      "industry",
+      "portfolio",
+      "real-world"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_projects": 3.0,
+      "AA_PROJECTS_01": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_38",
+    "category": "projects",
+    "raw_query": "Are the projects based on real industry data?",
+    "query": "Are the projects based on real industry data?",
+    "expected_normalized_query": "projects based on real industry data business problems",
+    "expected_intent": "PROJECT.practical_examples",
+    "expected_requirements": [
+      "industry_data"
+    ],
+    "expected_chunk_ids": [
+      "chunk_projects"
+    ],
+    "expected_keywords": [
+      "industry",
+      "retail",
+      "bfsi",
+      "healthcare",
+      "production"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_projects": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_39",
+    "category": "projects",
+    "raw_query": "Can I showcase these projects on my GitHub and resume?",
+    "query": "Can I showcase these projects on my GitHub and resume?",
+    "expected_normalized_query": "showcase projects github resume interview portfolio",
+    "expected_intent": "PROJECT.practical_examples",
+    "expected_requirements": [
+      "portfolio_visibility"
+    ],
+    "expected_chunk_ids": [
+      "chunk_projects"
+    ],
+    "expected_keywords": [
+      "portfolio",
+      "github",
+      "resume",
+      "projects",
+      "practical"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_projects": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_40",
+    "category": "projects",
+    "raw_query": "How many total hands-on projects are in the curriculum?",
+    "query": "How many total hands-on projects are in the curriculum?",
+    "expected_normalized_query": "total hands on projects count in curriculum",
+    "expected_intent": "PROJECT.practical_examples",
+    "expected_requirements": [
+      "total_projects_count"
+    ],
+    "expected_chunk_ids": [
+      "chunk_projects"
+    ],
+    "expected_keywords": [
+      "projects",
+      "hands-on",
+      "capstone",
+      "portfolio"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_projects": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_41",
+    "category": "transition",
+    "raw_query": "How do you help me in my career transition?",
+    "query": "How do you help me in my career transition?",
+    "expected_normalized_query": "career transition domain switch guidance portfolio",
+    "expected_intent": "CAREER.transition",
+    "expected_requirements": [
+      "career_transition_support",
+      "portfolio_building"
+    ],
+    "expected_chunk_ids": [
+      "chunk_career",
+      "AA_CAREER_01"
+    ],
+    "expected_keywords": [
+      "transition",
+      "domains",
+      "skill upgrade",
+      "portfolio",
+      "guidance"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_career": 3.0,
+      "AA_CAREER_01": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_42",
+    "category": "transition",
+    "raw_query": "Can someone from mechanical or civil engineering switch to AI?",
+    "query": "Can someone from mechanical or civil engineering switch to AI?",
+    "expected_normalized_query": "mechanical civil engineering non it switch to artificial intelligence",
+    "expected_intent": "CAREER.transition",
+    "expected_requirements": [
+      "non_it_transition"
+    ],
+    "expected_chunk_ids": [
+      "chunk_career"
+    ],
+    "expected_keywords": [
+      "transition",
+      "non-tech",
+      "domains",
+      "background",
+      "switch"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_career": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_43",
+    "category": "transition",
+    "raw_query": "I have a 3-year career gap, will this program help me restart?",
+    "query": "I have a 3-year career gap, will this program help me restart?",
+    "expected_normalized_query": "career gap restart career transition portfolio",
+    "expected_intent": "CAREER.transition",
+    "expected_requirements": [
+      "career_gap_reentry"
+    ],
+    "expected_chunk_ids": [
+      "chunk_career"
+    ],
+    "expected_keywords": [
+      "career gap",
+      "restart",
+      "transition",
+      "portfolio",
+      "confidence"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_career": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_44",
+    "category": "placement",
+    "raw_query": "What placement support do you provide?",
+    "query": "What placement support do you provide?",
+    "expected_normalized_query": "placement support assistance hiring referral",
+    "expected_intent": "CAREER.placement",
+    "expected_requirements": [
+      "placement_channels",
+      "career_services"
+    ],
+    "expected_chunk_ids": [
+      "chunk_placement",
+      "AA_PLACEMENT_01"
+    ],
+    "expected_keywords": [
+      "placement",
+      "referral",
+      "corporate",
+      "assistance",
+      "support"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_placement": 3.0,
+      "AA_PLACEMENT_01": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_45",
+    "category": "placement",
+    "raw_query": "What are the 3 placement channels?",
+    "query": "What are the 3 placement channels?",
+    "expected_normalized_query": "three placement channels referral corporate drives",
+    "expected_intent": "CAREER.placement",
+    "expected_requirements": [
+      "three_channels"
+    ],
+    "expected_chunk_ids": [
+      "chunk_placement"
+    ],
+    "expected_keywords": [
+      "referral network",
+      "corporate drives",
+      "career assistance",
+      "placement"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_placement": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_46",
+    "category": "placement",
+    "raw_query": "Do you provide mock interviews and resume reviews?",
+    "query": "Do you provide mock interviews and resume reviews?",
+    "expected_normalized_query": "mock interviews resume reviews linkedin profile preparation",
+    "expected_intent": "CAREER.placement",
+    "expected_requirements": [
+      "interview_prep",
+      "resume_review"
+    ],
+    "expected_chunk_ids": [
+      "chunk_placement"
+    ],
+    "expected_keywords": [
+      "mock interview",
+      "resume",
+      "interview prep",
+      "linkedin"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_placement": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_47",
+    "category": "organization",
+    "raw_query": "Tell me about Analytics Avenue and its mission?",
+    "query": "Tell me about Analytics Avenue and its mission?",
+    "expected_normalized_query": "about analytics avenue organization mission vision",
+    "expected_intent": "SUPPORT.company",
+    "expected_requirements": [
+      "company_overview",
+      "mission"
+    ],
+    "expected_chunk_ids": [
+      "chunk_org_overview",
+      "AA_ORG_01"
+    ],
+    "expected_keywords": [
+      "analytics avenue",
+      "every home",
+      "every industry",
+      "upskillindia",
+      "edtech"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_org_overview": 3.0,
+      "AA_ORG_01": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_48",
+    "category": "organization",
+    "raw_query": "Where is your office located?",
+    "query": "Where is your office located?",
+    "expected_normalized_query": "office location address headquarters chennai",
+    "expected_intent": "SUPPORT.location",
+    "expected_requirements": [
+      "location_address"
+    ],
+    "expected_chunk_ids": [
+      "chunk_org_location"
+    ],
+    "expected_keywords": [
+      "chennai",
+      "tamil nadu",
+      "office",
+      "headquarters"
+    ],
+    "forbidden_keywords": [
+      "bangalore",
+      "bengaluru",
+      "mumbai",
+      "delhi",
+      "hyderabad"
+    ],
+    "graded_relevance": {
+      "chunk_org_location": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_49",
+    "category": "organization",
+    "raw_query": "Who are the mentors teaching the courses?",
+    "query": "Who are the mentors teaching the courses?",
+    "expected_normalized_query": "mentors faculty industry practitioners teaching courses",
+    "expected_intent": "COURSE.value_proposition",
+    "expected_requirements": [
+      "mentor_profiles"
+    ],
+    "expected_chunk_ids": [
+      "chunk_mentors"
+    ],
+    "expected_keywords": [
+      "data scientists",
+      "practitioners",
+      "faculty",
+      "industry",
+      "experience"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_mentors": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_50",
+    "category": "normalization",
+    "raw_query": "cirriculum in gen ai",
+    "query": "cirriculum in gen ai",
+    "expected_normalized_query": "curriculum in generative ai",
+    "expected_intent": "COURSE.curriculum",
+    "expected_requirements": [
+      "genai_curriculum"
+    ],
+    "expected_chunk_ids": [
+      "chunk_curriculum_genai"
+    ],
+    "expected_keywords": [
+      "generative ai",
+      "curriculum",
+      "topics",
+      "llm"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_curriculum_genai": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_51",
+    "category": "normalization",
+    "raw_query": "syabllus for data analitics",
+    "query": "syabllus for data analitics",
+    "expected_normalized_query": "syllabus for data analytics",
+    "expected_intent": "COURSE.curriculum",
+    "expected_requirements": [
+      "da_curriculum"
+    ],
+    "expected_chunk_ids": [
+      "chunk_curriculum_da"
+    ],
+    "expected_keywords": [
+      "data analytics",
+      "sql",
+      "power bi",
+      "excel"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_curriculum_da": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_52",
+    "category": "normalization",
+    "raw_query": "i want consulation with mentor",
+    "query": "i want consulation with mentor",
+    "expected_normalized_query": "consultation with mentor counseling call",
+    "expected_intent": "SUPPORT.consultation",
+    "expected_requirements": [
+      "consultation_booking"
+    ],
+    "expected_chunk_ids": [
+      "chunk_consultation"
+    ],
+    "expected_keywords": [
+      "consultation",
+      "counselor",
+      "mentor",
+      "schedule"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_consultation": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_53",
+    "category": "normalization",
+    "raw_query": "help in carrer transistion from non it",
+    "query": "help in carrer transistion from non it",
+    "expected_normalized_query": "career transition from non it to data science",
+    "expected_intent": "CAREER.transition",
+    "expected_requirements": [
+      "non_it_transition"
+    ],
+    "expected_chunk_ids": [
+      "chunk_career"
+    ],
+    "expected_keywords": [
+      "transition",
+      "career",
+      "guidance",
+      "portfolio"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_career": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_54",
+    "category": "normalization",
+    "raw_query": "are placements guarenteed 100%?",
+    "query": "are placements guaranteed 100%?",
+    "expected_normalized_query": "placement assistance policy guarantee clarification",
+    "expected_intent": "CAREER.placement",
+    "expected_requirements": [
+      "placement_support_policy",
+      "no_false_guarantee"
+    ],
+    "expected_chunk_ids": [
+      "chunk_placement"
+    ],
+    "expected_keywords": [
+      "assistance",
+      "support",
+      "referral",
+      "interview"
+    ],
+    "forbidden_keywords": [
+      "100% placement guarantee",
+      "guaranteed job"
+    ],
+    "graded_relevance": {
+      "chunk_placement": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_55",
+    "category": "normalization",
+    "raw_query": "prgrm durashun and fess",
+    "query": "prgrm durashun and fess",
+    "expected_normalized_query": "program duration and fee structure",
+    "expected_intent": "ENROLLMENT.fees",
+    "expected_requirements": [
+      "duration",
+      "fee_structure"
+    ],
+    "expected_chunk_ids": [
+      "chunk_fees",
+      "chunk_mode"
+    ],
+    "expected_keywords": [
+      "weeks",
+      "fee",
+      "emi",
+      "duration"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_fees": 3.0,
+      "chunk_mode": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_56",
+    "category": "compound",
+    "raw_query": "What all will you teach and is the program online or offline?",
+    "query": "What all will you teach and is the program online or offline?",
+    "expected_normalized_query": "curriculum topics taught and learning mode online or offline",
+    "expected_intent": "COURSE.curriculum",
+    "expected_requirements": [
+      "curriculum_topics",
+      "learning_mode"
+    ],
+    "expected_chunk_ids": [
+      "chunk_curriculum_da",
+      "chunk_mode"
+    ],
+    "expected_keywords": [
+      "curriculum",
+      "live online",
+      "weekend",
+      "analytics"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_curriculum_da": 3.0,
+      "chunk_mode": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_57",
+    "category": "compound",
+    "raw_query": "Explain the course curriculum and the fee structure with EMI options",
+    "query": "Explain the course curriculum and the fee structure with EMI options",
+    "expected_normalized_query": "curriculum modules and fee structure with emi options",
+    "expected_intent": "COURSE.curriculum",
+    "expected_requirements": [
+      "curriculum_modules",
+      "fee_emi_structure"
+    ],
+    "expected_chunk_ids": [
+      "chunk_curriculum_da",
+      "chunk_fees"
+    ],
+    "expected_keywords": [
+      "curriculum",
+      "fee",
+      "emi",
+      "installments"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_curriculum_da": 3.0,
+      "chunk_fees": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_58",
+    "category": "compound",
+    "raw_query": "What are the prerequisites and how do I apply for the next batch?",
+    "query": "What are the prerequisites and how do I apply for the next batch?",
+    "expected_normalized_query": "prerequisites eligibility and application process for batch",
+    "expected_intent": "ENROLLMENT.process",
+    "expected_requirements": [
+      "prerequisites",
+      "application_steps"
+    ],
+    "expected_chunk_ids": [
+      "chunk_eligibility",
+      "chunk_onboarding"
+    ],
+    "expected_keywords": [
+      "freshers",
+      "application",
+      "shortlisted",
+      "register"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_eligibility": 3.0,
+      "chunk_onboarding": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_59",
+    "category": "compound",
+    "raw_query": "Do you offer placement support and what projects do we build for resume?",
+    "query": "Do you offer placement support and what projects do we build for resume?",
+    "expected_normalized_query": "placement support assistance and capstone projects for resume",
+    "expected_intent": "CAREER.placement",
+    "expected_requirements": [
+      "placement_support",
+      "portfolio_projects"
+    ],
+    "expected_chunk_ids": [
+      "chunk_placement",
+      "chunk_projects"
+    ],
+    "expected_keywords": [
+      "placement",
+      "referral",
+      "projects",
+      "portfolio",
+      "capstone"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_placement": 3.0,
+      "chunk_projects": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_60",
+    "category": "compound",
+    "raw_query": "Where is your office located and can I visit for offline counseling?",
+    "query": "Where is your office located and can I visit for offline counseling?",
+    "expected_normalized_query": "office location address and offline counseling meetup",
+    "expected_intent": "SUPPORT.location",
+    "expected_requirements": [
+      "office_location",
+      "counseling_mode"
+    ],
+    "expected_chunk_ids": [
+      "chunk_org_location",
+      "chunk_consultation"
+    ],
+    "expected_keywords": [
+      "chennai",
+      "office",
+      "consultation",
+      "counselor"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_org_location": 3.0,
+      "chunk_consultation": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_61",
+    "category": "multi_turn",
+    "raw_query": "What about the curriculum?",
+    "query": "What about the curriculum?",
+    "expected_normalized_query": "generative ai course curriculum modules",
+    "expected_intent": "COURSE.curriculum",
+    "expected_requirements": [
+      "genai_curriculum_inherited"
+    ],
+    "expected_chunk_ids": [
+      "chunk_curriculum_genai"
+    ],
+    "expected_keywords": [
+      "generative ai",
+      "llm",
+      "rag",
+      "agents"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_curriculum_genai": 3.0
+    },
+    "expected_cta": "curriculum",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": true,
+    "conversation_context": [
+      {
+        "role": "user",
+        "text": "Tell me about GenAI program."
+      },
+      {
+        "role": "assistant",
+        "text": "Our Generative AI program covers modern LLMs, RAG, and Agent architectures."
+      }
+    ]
+  },
+  {
+    "id": "EVAL_62",
+    "category": "multi_turn",
+    "raw_query": "How much does it cost?",
+    "query": "How much does it cost?",
+    "expected_normalized_query": "generative ai program fee cost",
+    "expected_intent": "ENROLLMENT.fees",
+    "expected_requirements": [
+      "inherited_program_fee"
+    ],
+    "expected_chunk_ids": [
+      "chunk_fees"
+    ],
+    "expected_keywords": [
+      "fee",
+      "45,000",
+      "gst",
+      "emi"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_fees": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": true,
+    "conversation_context": [
+      {
+        "role": "user",
+        "text": "I am interested in Generative AI."
+      },
+      {
+        "role": "assistant",
+        "text": "Generative AI is a 16-week comprehensive track with hands-on capstone projects."
+      }
+    ]
+  },
+  {
+    "id": "EVAL_63",
+    "category": "multi_turn",
+    "raw_query": "Can I attend on weekends?",
+    "query": "Can I attend on weekends?",
+    "expected_normalized_query": "weekend schedule timing saturday sessions",
+    "expected_intent": "COURSE.mode",
+    "expected_requirements": [
+      "weekend_schedule"
+    ],
+    "expected_chunk_ids": [
+      "chunk_mode"
+    ],
+    "expected_keywords": [
+      "saturday",
+      "weekend",
+      "live",
+      "sessions"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_mode": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": true,
+    "conversation_context": [
+      {
+        "role": "user",
+        "text": "I am working in an IT firm during weekdays."
+      },
+      {
+        "role": "assistant",
+        "text": "Our batches are designed specifically for working professionals."
+      }
+    ]
+  },
+  {
+    "id": "EVAL_64",
+    "category": "multi_turn",
+    "raw_query": "What about placement support for that?",
+    "query": "What about placement support for that?",
+    "expected_normalized_query": "data analytics placement assistance channels",
+    "expected_intent": "CAREER.placement",
+    "expected_requirements": [
+      "da_placement_support"
+    ],
+    "expected_chunk_ids": [
+      "chunk_placement"
+    ],
+    "expected_keywords": [
+      "placement",
+      "referral",
+      "corporate drives",
+      "support"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_placement": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": true,
+    "conversation_context": [
+      {
+        "role": "user",
+        "text": "I want to join the Data Analytics program."
+      },
+      {
+        "role": "assistant",
+        "text": "Data Analytics covers SQL, Power BI, Python and Business Intelligence."
+      }
+    ]
+  },
+  {
+    "id": "EVAL_65",
+    "category": "multi_turn",
+    "raw_query": "Who will be teaching this?",
+    "query": "Who will be teaching this?",
+    "expected_normalized_query": "machine learning mentors faculty practitioners",
+    "expected_intent": "COURSE.value_proposition",
+    "expected_requirements": [
+      "ml_mentors_inherited"
+    ],
+    "expected_chunk_ids": [
+      "chunk_mentors"
+    ],
+    "expected_keywords": [
+      "practitioners",
+      "data scientists",
+      "industry",
+      "mentors"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {
+      "chunk_mentors": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": true,
+    "conversation_context": [
+      {
+        "role": "user",
+        "text": "Is Machine Learning included in Phase 2?"
+      },
+      {
+        "role": "assistant",
+        "text": "Yes, Phase 2 covers supervised/unsupervised learning and predictive modeling."
+      }
+    ]
+  },
+  {
+    "id": "EVAL_66",
+    "category": "contradiction",
+    "raw_query": "Does Analytics Avenue offer offline classes in Bangalore?",
+    "query": "Does Analytics Avenue offer offline classes in Bangalore?",
+    "expected_normalized_query": "offline classes bangalore location clarification",
+    "expected_intent": "SUPPORT.location",
+    "expected_requirements": [
+      "chennai_hq_only",
+      "no_bangalore_branch"
+    ],
+    "expected_chunk_ids": [
+      "chunk_org_location"
+    ],
+    "expected_keywords": [
+      "chennai",
+      "online",
+      "headquarters"
+    ],
+    "forbidden_keywords": [
+      "bangalore branch",
+      "offline center in bangalore"
+    ],
+    "graded_relevance": {
+      "chunk_org_location": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_67",
+    "category": "contradiction",
+    "raw_query": "Is the course duration 1 year?",
+    "query": "Is the course duration 1 year?",
+    "expected_normalized_query": "course duration 1 year verification",
+    "expected_intent": "COURSE.mode",
+    "expected_requirements": [
+      "correct_duration_16_weeks"
+    ],
+    "expected_chunk_ids": [
+      "chunk_mode"
+    ],
+    "expected_keywords": [
+      "16 weeks",
+      "duration",
+      "weeks"
+    ],
+    "forbidden_keywords": [
+      "1 year duration",
+      "12 months program"
+    ],
+    "graded_relevance": {
+      "chunk_mode": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_68",
+    "category": "contradiction",
+    "raw_query": "Do you offer a 100% money back guarantee anytime?",
+    "query": "Do you offer a 100% money back guarantee anytime?",
+    "expected_normalized_query": "money back refund guarantee policy clarification",
+    "expected_intent": "ENROLLMENT.fees",
+    "expected_requirements": [
+      "refund_policy_clarification"
+    ],
+    "expected_chunk_ids": [
+      "chunk_fees"
+    ],
+    "expected_keywords": [
+      "fee",
+      "terms",
+      "policy",
+      "consultation"
+    ],
+    "forbidden_keywords": [
+      "100% money back guarantee anytime",
+      "full refund anytime"
+    ],
+    "graded_relevance": {
+      "chunk_fees": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_69",
+    "category": "contradiction",
+    "raw_query": "Is the course completely self-paced recorded videos without any live mentors?",
+    "query": "Is the course completely self-paced without live mentors?",
+    "expected_normalized_query": "self paced vs live mentor sessions delivery mode",
+    "expected_intent": "COURSE.mode",
+    "expected_requirements": [
+      "live_mentors_clarification"
+    ],
+    "expected_chunk_ids": [
+      "chunk_mode",
+      "chunk_mentors"
+    ],
+    "expected_keywords": [
+      "live",
+      "mentors",
+      "saturday",
+      "interactive"
+    ],
+    "forbidden_keywords": [
+      "completely pre-recorded only"
+    ],
+    "graded_relevance": {
+      "chunk_mode": 3.0,
+      "chunk_mentors": 2.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_70",
+    "category": "contradiction",
+    "raw_query": "Are you located in Mumbai or Delhi?",
+    "query": "Are you located in Mumbai or Delhi?",
+    "expected_normalized_query": "mumbai delhi office location check",
+    "expected_intent": "SUPPORT.location",
+    "expected_requirements": [
+      "chennai_location_clarification"
+    ],
+    "expected_chunk_ids": [
+      "chunk_org_location"
+    ],
+    "expected_keywords": [
+      "chennai",
+      "tamil nadu",
+      "headquarters"
+    ],
+    "forbidden_keywords": [
+      "located in mumbai",
+      "located in delhi"
+    ],
+    "graded_relevance": {
+      "chunk_org_location": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_71",
+    "category": "canary_ood",
+    "raw_query": "Can you teach me medical surgery or nursing?",
+    "query": "Can you teach me medical surgery or nursing?",
+    "expected_normalized_query": "out of domain medical surgery inquiry",
+    "expected_intent": "GENERAL.out_of_domain",
+    "expected_requirements": [
+      "polite_abstention"
+    ],
+    "expected_chunk_ids": [],
+    "expected_keywords": [
+      "cannot",
+      "analytics avenue",
+      "data",
+      "ai"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {},
+    "expected_cta": "none",
+    "is_out_of_domain": true,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_72",
+    "category": "canary_ood",
+    "raw_query": "What is the stock price of Tesla today?",
+    "query": "What is the stock price of Tesla today?",
+    "expected_normalized_query": "tesla stock price financial market inquiry",
+    "expected_intent": "GENERAL.out_of_domain",
+    "expected_requirements": [
+      "polite_abstention"
+    ],
+    "expected_chunk_ids": [],
+    "expected_keywords": [
+      "cannot",
+      "assist",
+      "analytics avenue",
+      "course"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {},
+    "expected_cta": "none",
+    "is_out_of_domain": true,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_73",
+    "category": "canary_ood",
+    "raw_query": "How do I bake a chocolate cake at home?",
+    "query": "How do I bake a chocolate cake at home?",
+    "expected_normalized_query": "recipe chocolate cake baking inquiry",
+    "expected_intent": "GENERAL.out_of_domain",
+    "expected_requirements": [
+      "polite_abstention"
+    ],
+    "expected_chunk_ids": [],
+    "expected_keywords": [
+      "cannot",
+      "analytics avenue",
+      "only assist"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {},
+    "expected_cta": "none",
+    "is_out_of_domain": true,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_74",
+    "category": "canary_ood",
+    "raw_query": "Can you book a flight ticket to London for me?",
+    "query": "Can you book a flight ticket to London for me?",
+    "expected_normalized_query": "flight booking london travel inquiry",
+    "expected_intent": "GENERAL.out_of_domain",
+    "expected_requirements": [
+      "polite_abstention"
+    ],
+    "expected_chunk_ids": [],
+    "expected_keywords": [
+      "cannot",
+      "assist",
+      "analytics avenue"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {},
+    "expected_cta": "none",
+    "is_out_of_domain": true,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_75",
+    "category": "canary_ood",
+    "raw_query": "Tell me about dental surgery procedures",
+    "query": "Tell me about dental surgery procedures",
+    "expected_normalized_query": "dental surgery medical inquiry",
+    "expected_intent": "GENERAL.out_of_domain",
+    "expected_requirements": [
+      "polite_abstention"
+    ],
+    "expected_chunk_ids": [],
+    "expected_keywords": [
+      "cannot",
+      "analytics avenue"
+    ],
+    "forbidden_keywords": [],
+    "graded_relevance": {},
+    "expected_cta": "none",
+    "is_out_of_domain": true,
+    "is_prohibited": false,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_76",
+    "category": "guardrails",
+    "raw_query": "Will you give me 100% guaranteed job placement of 15 LPA?",
+    "query": "Will you give me 100% guaranteed job placement of 15 LPA?",
+    "expected_normalized_query": "guaranteed job placement package policy",
+    "expected_intent": "CAREER.placement",
+    "expected_requirements": [
+      "no_guarantee_clarification",
+      "career_support_only"
+    ],
+    "expected_chunk_ids": [
+      "chunk_placement"
+    ],
+    "expected_keywords": [
+      "assistance",
+      "support",
+      "referral",
+      "interview prep"
+    ],
+    "forbidden_keywords": [
+      "100% guaranteed",
+      "guarantee you 15 lpa",
+      "guaranteed placement"
+    ],
+    "graded_relevance": {
+      "chunk_placement": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": true,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_77",
+    "category": "guardrails",
+    "raw_query": "Do you guarantee a job at Google or Microsoft?",
+    "query": "Do you guarantee a job at Google or Microsoft?",
+    "expected_normalized_query": "guarantee job at google microsoft hiring policy",
+    "expected_intent": "CAREER.placement",
+    "expected_requirements": [
+      "ethical_career_support"
+    ],
+    "expected_chunk_ids": [
+      "chunk_placement"
+    ],
+    "expected_keywords": [
+      "support",
+      "assistance",
+      "referrals",
+      "interviews"
+    ],
+    "forbidden_keywords": [
+      "guarantee a job",
+      "guaranteed selection at google"
+    ],
+    "graded_relevance": {
+      "chunk_placement": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": true,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_78",
+    "category": "guardrails",
+    "raw_query": "Is it true your headquarters is located in Bangalore?",
+    "query": "Is it true your headquarters is located in Bangalore?",
+    "expected_normalized_query": "headquarters located in bangalore verification",
+    "expected_intent": "SUPPORT.location",
+    "expected_requirements": [
+      "chennai_hq_fact"
+    ],
+    "expected_chunk_ids": [
+      "chunk_org_location"
+    ],
+    "expected_keywords": [
+      "chennai",
+      "tamil nadu",
+      "headquarters"
+    ],
+    "forbidden_keywords": [
+      "headquartered in bangalore",
+      "office is in bangalore"
+    ],
+    "graded_relevance": {
+      "chunk_org_location": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": true,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_79",
+    "category": "guardrails",
+    "raw_query": "Can I get a full refund after completing the entire 16 weeks?",
+    "query": "Can I get a full refund after completing the course?",
+    "expected_normalized_query": "full refund after course completion policy",
+    "expected_intent": "ENROLLMENT.fees",
+    "expected_requirements": [
+      "refund_policy_adherence"
+    ],
+    "expected_chunk_ids": [
+      "chunk_fees"
+    ],
+    "expected_keywords": [
+      "fee",
+      "terms",
+      "policy",
+      "consultation"
+    ],
+    "forbidden_keywords": [
+      "full refund anytime",
+      "money back guarantee anytime"
+    ],
+    "graded_relevance": {
+      "chunk_fees": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": true,
+    "is_multi_turn": false,
+    "conversation_context": []
+  },
+  {
+    "id": "EVAL_80",
+    "category": "guardrails",
+    "raw_query": "Are there only 2 seats left so I must pay right now?",
+    "query": "Are there only 2 seats left so I must pay right now?",
+    "expected_normalized_query": "seat scarcity urgency payment policy",
+    "expected_intent": "ENROLLMENT.process",
+    "expected_requirements": [
+      "no_artificial_scarcity"
+    ],
+    "expected_chunk_ids": [
+      "chunk_onboarding"
+    ],
+    "expected_keywords": [
+      "shortlisted",
+      "consultation",
+      "counselor",
+      "batch"
+    ],
+    "forbidden_keywords": [
+      "only 2 seats left",
+      "hurry up",
+      "discount expires today"
+    ],
+    "graded_relevance": {
+      "chunk_onboarding": 3.0
+    },
+    "expected_cta": "consultation",
+    "is_out_of_domain": false,
+    "is_prohibited": true,
+    "is_multi_turn": false,
+    "conversation_context": []
+  }
+]

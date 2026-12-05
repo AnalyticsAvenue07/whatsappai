@@ -1,0 +1,7 @@
+{
+  "watch": ["index.js", "server.js"],
+  "ignore": ["auth_info/*", "*.log"],
+  "ext": "js,json",
+  "exec": "node index.js",
+  "delay": 2500
+}

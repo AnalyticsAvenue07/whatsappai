@@ -1,0 +1,1600 @@
+"""
+TeleCRM Async Webhook endpoint.
+
+Receives push events from TeleCRM and:
+  1. Authenticates the request (HMAC signature or access-token header).
+  2. Validates and logs the full payload.
+  3. Normalises it into a NormalisedLead.
+  4. Persists or updates the lead in the database.
+  5. Dispatches ONE background task that runs concurrently:
+       ALL events  → CRM group notification (CRM_NOTIFICATION only)
+       lead_created → greeting email + greeting WhatsApp (once, idempotent)
+  6. Broadcasts a real-time update over WebSocket.
+
+No polling.  No outbound calls to TeleCRM.
+
+CRITICAL — DB SESSION ISOLATION
+---------------------------------
+FastAPI's Depends(get_db) closes the SQLAlchemy session BEFORE background
+tasks run (it runs in the request context's finally block).  Background
+tasks MUST create their own fresh SessionLocal() instance.  Passing the
+request-scoped `db` session into a background task is a silent bug that
+causes all DB reads/writes in the task to fail on a closed connection.
+
+This file creates all background DB sessions via `_get_fresh_db()`.
+
+BACKGROUND TASK ISOLATION
+--------------------------
+Each background task is fully independent:
+  • Failure of email does NOT stop WhatsApp greeting.
+  • Failure of WhatsApp greeting does NOT stop email.
+  • Failure of either does NOT affect the CRM group notification.
+  • Failure of all three does NOT affect the 200 webhook response.
+  • asyncio.gather() is used so all three run SIMULTANEOUSLY.
+
+GROUP PROTECTION
+----------------
+CRM group messages are sent via WhatsAppService.send_to_group_safe()
+with MessageType.CRM_NOTIFICATION — any other type will be rejected
+at the service layer.  Greeting messages go directly to the lead's
+phone via send_to_phone() and never touch the group.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import traceback
+from datetime import datetime, timezone
+from typing import Any, Dict
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from app import crud, models, schemas
+from app.config import settings
+from app.database import SessionLocal, get_db
+from app.services.email_service import EmailService
+from app.services.message_handler import MessageHandler
+from app.services.telecrm_service import NormalisedLead, TeleCRMService
+from app.services.whatsapp_service import WhatsAppService
+from app.websocket_manager import manager
+
+# ---------------------------------------------------------------------------
+# In-memory webhook health state (Phase 10 + Phase 3 debug extension)
+# ---------------------------------------------------------------------------
+_webhook_health: dict = {
+    "last_webhook_received": None,
+    "last_remote_ip": None,          # Phase 3 — IP that last hit /webhooks/telecrm
+    "last_event_type": None,
+    "last_lead_id": None,
+    "last_auth_result": None,        # Phase 5 — 'success' | 'failed' | 'skipped'
+    "last_auth_failure_reason": None,# Phase 5 — human-readable reason on failure
+    "last_successful_greeting_whatsapp": None,
+    "last_successful_greeting_email": None,
+    "last_successful_crm_notification": None,
+}
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/webhooks", tags=["webhooks"])
+
+# Shared service instances (lightweight — stateless except config references)
+_email_service = EmailService()
+_whatsapp_service = WhatsAppService()
+
+# Strong references to running background tasks to prevent garbage collection
+_running_tasks: set[asyncio.Task] = set()
+
+import collections
+import time
+from app.utils.comm_utils import normalize_phone
+
+def _jid_to_phone(jid: str) -> str:
+    if not jid:
+        return ""
+    if "@" in jid:
+        return jid.split("@")[0]
+    return jid
+
+class UserMessageQueueManager:
+    """
+    Per-user message serialization queue with a global worker pool of exactly 4 workers.
+    Ensures sequential processing of messages per user, while running multiple users concurrently.
+    """
+    def __init__(self):
+        self._global_queue: Optional[asyncio.Queue] = None
+        self._backlogs: dict[str, list] = collections.defaultdict(list)
+        self._processing_users: set[str] = set()
+        self._user_sequences: dict[str, int] = collections.defaultdict(int)
+        self._latest_request_id: dict[str, str] = {}
+        
+        self._workers = []
+        self.num_workers = 4
+        
+        # Metrics
+        self.total_received = 0
+        self.duplicate_count = 0
+        self.dropped_messages = 0
+        self.total_processed = 0
+        
+        self._enqueue_times = {}
+        self._total_wait_time = 0.0
+        self._wait_time_count = 0
+        self._total_processing_time = 0.0
+        self._processing_time_count = 0
+
+    def start(self):
+        """Start the background worker tasks."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._global_queue is None:
+            self._global_queue = asyncio.Queue()
+        if not self._workers:
+            for i in range(self.num_workers):
+                task = asyncio.create_task(self._worker_loop(i))
+                self._workers.append(task)
+                _running_tasks.add(task)
+                task.add_done_callback(_running_tasks.discard)
+            logger.info(f"Started {self.num_workers} global queue workers.")
+
+    def register_inbound(self, user_key: str, request_id: str) -> int:
+        """Assign monotonic sequence and record as latest request for user."""
+        self._user_sequences[user_key] += 1
+        seq = self._user_sequences[user_key]
+        self._latest_request_id[user_key] = request_id
+        return seq
+
+    def is_latest_request(self, user_key: str, request_id: str) -> bool:
+        """Check if request_id is the most recent inbound request for user."""
+        latest = self._latest_request_id.get(user_key)
+        return latest is None or latest == request_id
+
+    def enqueue_message(self, user_key: str, message_coro, request_id: str):
+        """Enqueue a message for processing."""
+        self.total_received += 1
+        enqueue_time = time.time()
+        self._enqueue_times[request_id] = enqueue_time
+        
+        # Ensure workers are running
+        if self._global_queue is None:
+            self._global_queue = asyncio.Queue()
+        if not self._workers:
+            self.start()
+
+        item = (message_coro, request_id, enqueue_time)
+        
+        if user_key in self._processing_users:
+            self._backlogs[user_key].append(item)
+            logger.info(f"[{request_id}] QUEUE_BACKLOGGED | user={user_key} | backlog_size={len(self._backlogs[user_key])}")
+        else:
+            self._processing_users.add(user_key)
+            self._global_queue.put_nowait((user_key, item))
+            logger.info(f"[{request_id}] QUEUE_ENQUEUED | user={user_key}")
+
+    async def _worker_loop(self, worker_id: int):
+        logger.info(f"Queue Worker {worker_id} started.")
+        while True:
+            try:
+                user_key, item = await self._global_queue.get()
+                coro, request_id, enqueue_time = item
+                
+                # Wait metrics
+                wait_time = time.time() - enqueue_time
+                self._total_wait_time += wait_time
+                self._wait_time_count += 1
+                
+                logger.info(f"[{request_id}] TASK_STARTED | worker={worker_id} | user={user_key} | wait_time={wait_time:.3f}s")
+                
+                start_time = time.time()
+                try:
+                    await coro
+                    logger.info(f"[{request_id}] TASK_COMPLETED | worker={worker_id} | user={user_key}")
+                except Exception as e:
+                    self.dropped_messages += 1
+                    logger.error(
+                        f"[{request_id}] TASK_FAILED | worker={worker_id} | user={user_key} | error={e}\n"
+                        + traceback.format_exc()
+                    )
+                finally:
+                    proc_time = time.time() - start_time
+                    self._total_processing_time += proc_time
+                    self._processing_time_count += 1
+                    self.total_processed += 1
+                    
+                    self._enqueue_times.pop(request_id, None)
+                    
+                    # Backlog management for per-user serialization
+                    backlog = self._backlogs[user_key]
+                    if backlog:
+                        next_item = backlog.pop(0)
+                        self._global_queue.put_nowait((user_key, next_item))
+                        logger.info(f"[{request_id}] QUEUE_NEXT_DEQUEUED | user={user_key} | backlog_remaining={len(backlog)}")
+                    else:
+                        self._processing_users.discard(user_key)
+                        self._backlogs.pop(user_key, None)
+                        
+                    self._global_queue.task_done()
+            except asyncio.CancelledError:
+                logger.info(f"Queue Worker {worker_id} cancelled.")
+                break
+            except Exception as ge:
+                logger.error(f"Worker {worker_id} loop error: {ge}")
+                await asyncio.sleep(0.5)
+
+    def stop(self):
+        """Stop background worker tasks."""
+        for task in self._workers:
+            task.cancel()
+            _running_tasks.discard(task)
+        self._workers.clear()
+
+    def get_metrics(self) -> dict:
+        q_len = (self._global_queue.qsize() if self._global_queue else 0) + sum(len(b) for b in self._backlogs.values())
+        oldest_wait = 0.0
+        now = time.time()
+        if self._enqueue_times:
+            oldest_wait = now - min(self._enqueue_times.values())
+            
+        avg_wait = self._total_wait_time / self._wait_time_count if self._wait_time_count > 0 else 0.0
+        avg_proc = self._total_processing_time / self._processing_time_count if self._processing_time_count > 0 else 0.0
+        
+        return {
+            "queue_length": q_len,
+            "oldest_message_wait_time_sec": oldest_wait,
+            "average_wait_time_sec": avg_wait,
+            "average_processing_time_sec": avg_proc,
+            "dropped_messages_count": self.dropped_messages,
+            "duplicate_count": self.duplicate_count,
+            "total_received_count": self.total_received,
+            "total_processed_count": self.total_processed,
+            "active_users_processing": len(self._processing_users),
+        }
+
+_user_queue_manager: Optional[UserMessageQueueManager] = None
+AI_WORKERS_READY = False
+
+
+def initialize_user_queue_manager() -> UserMessageQueueManager:
+    """Initialize and start the global user queue manager at application startup."""
+    global _user_queue_manager, AI_WORKERS_READY
+    if _user_queue_manager is None:
+        _user_queue_manager = UserMessageQueueManager()
+    _user_queue_manager.start()
+    AI_WORKERS_READY = True
+    logger.info("AI_WORKERS_READY | UserMessageQueueManager workers initialized and running")
+    return _user_queue_manager
+
+
+def get_user_queue_manager() -> UserMessageQueueManager:
+    """Return the global UserMessageQueueManager instance."""
+    global _user_queue_manager
+    if _user_queue_manager is None:
+        _user_queue_manager = UserMessageQueueManager()
+    return _user_queue_manager
+
+
+
+
+# ---------------------------------------------------------------------------
+# DB session factory for background tasks
+# ---------------------------------------------------------------------------
+
+def _get_fresh_db() -> Session:
+    """
+    Create a fresh SQLAlchemy session for use inside background tasks.
+
+    WHY THIS EXISTS
+    ---------------
+    FastAPI's Depends(get_db) yields a session that is closed by the
+    generator's finally block when the HTTP request context ends — which
+    happens BEFORE background tasks run.  Any background task that
+    receives the request-scoped session and attempts a DB operation will
+    get a closed/invalid connection.
+
+    Background tasks must always call _get_fresh_db() and manage the
+    session lifecycle themselves (open → use → close in finally).
+    """
+    return SessionLocal()
+
+
+# ---------------------------------------------------------------------------
+# Greeting WhatsApp message template
+# ---------------------------------------------------------------------------
+
+def _build_greeting_whatsapp(name: str, consultant_name: str = "Avy") -> str:
+    """Build the greeting WhatsApp message corresponding to aa_freshlead_welcome_v1."""
+    display_name = name.strip() if name and name.strip() else "there"
+    consultant = consultant_name or "Avy"
+    return (
+        f"*Nationwide Data Engineering + GenAI Program*\n\n"
+        f"Hi {display_name},\n\n"
+        f"At Analytics Avenue, our team of Data Scientists, Data Engineers, and GenAI experts — who have worked with international brands across 11+ sectors — are committed to building the next generation of Data and AI professionals. 🌍\n\n"
+        f"Through our nationwide Data Analytics, Data Engineering, and AI programs, we empower 150+ aspiring professionals every year to gain real opportunities in AI.\n\n"
+        f"To know more about us: 👉 https://analyticsavenue.in\n\n"
+        f"*Do you want to connect with our Chief Data Scientist Panel?*\n"
+        f"Let us know here if you'd like to schedule a call! 😊\n\n"
+        f"Regards,\n"
+        f"{consultant} | Data Consultant\n"
+        f"Analytics Avenue"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Background Task — unified concurrent runner (lead_created ONLY)
+# ---------------------------------------------------------------------------
+
+async def _run_lead_created_tasks(
+    lead: NormalisedLead,
+    db_lead_id: int,
+    telecrm_svc: TeleCRMService,
+    request_id: Optional[str] = None,
+) -> None:
+    """
+    Run all three lead_created actions SIMULTANEOUSLY using asyncio.gather().
+
+    Tasks:
+      1. CRM group notification  → Crm Testing group
+      2. Greeting WhatsApp       → lead's personal phone
+      3. Greeting email          → lead's personal email
+
+    Rules:
+      - A fresh DB session is created inside this task (NOT inherited from request).
+      - Failure of any one task does NOT stop the others.
+      - Each task checks idempotency flags before sending.
+      - All tasks log with structured keys for observability.
+    """
+    timestamp = datetime.now(tz=timezone.utc).isoformat()
+    logger.info(
+        "BACKGROUND_TASK_STARTED | "
+        f"lead_id={lead.lead_id} | "
+        f"event={lead.event_type} | "
+        f"db_id={db_lead_id} | "
+        f"tasks=crm_notification+greeting_whatsapp+greeting_email | "
+        f"timestamp={timestamp}"
+    )
+
+    # Run all three concurrently — failures are caught inside each coroutine
+    results = await asyncio.gather(
+        _task_crm_notification(lead, db_lead_id, "created", telecrm_svc, request_id),
+        _task_greeting_whatsapp(lead, db_lead_id, request_id),
+        _task_greeting_email(lead, db_lead_id, request_id),
+        return_exceptions=True,
+    )
+
+    # Log any unexpected exceptions that leaked through gather
+    task_names = ["crm_notification", "greeting_whatsapp", "greeting_email"]
+    all_ok = True
+    for name, result in zip(task_names, results):
+        if isinstance(result, Exception):
+            all_ok = False
+            logger.error(
+                f"BACKGROUND_TASK_FAILED | "
+                f"task={name} | "
+                f"lead_id={lead.lead_id} | "
+                f"error={result!r} | "
+                f"timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+            )
+
+    status_tag = "BACKGROUND_TASK_COMPLETED" if all_ok else "BACKGROUND_TASK_PARTIALLY_COMPLETED"
+    logger.info(
+        f"{status_tag} | "
+        f"lead_id={lead.lead_id} | "
+        f"timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+    )
+
+
+async def _run_update_tasks(
+    lead: NormalisedLead,
+    db_lead_id: int,
+    db_action: str,
+    telecrm_svc: TeleCRMService,
+    request_id: Optional[str] = None,
+) -> None:
+    """
+    Run CRM notification and Status Automation Engine for non-lead_created events.
+    """
+    timestamp = datetime.now(tz=timezone.utc).isoformat()
+    logger.info(
+        "BACKGROUND_TASK_STARTED | "
+        f"lead_id={lead.lead_id} | "
+        f"event={lead.event_type} | "
+        f"db_id={db_lead_id} | "
+        f"tasks=crm_notification+status_automation | "
+        f"timestamp={timestamp}"
+    )
+    # 1. CRM Notification
+    try:
+        await _task_crm_notification(lead, db_lead_id, db_action, telecrm_svc, request_id)
+    except Exception:
+        logger.error(
+            "BACKGROUND_TASK_FAILED | "
+            f"task=crm_notification | "
+            f"lead_id={lead.lead_id} | "
+            f"timestamp={datetime.now(tz=timezone.utc).isoformat()}\n"
+            + traceback.format_exc()
+        )
+
+    # 2. Status Automation Engine (if status provided)
+    if lead.status:
+        db = _get_fresh_db()
+        try:
+            from app.services.status_automation_engine import StatusAutomationEngine
+            StatusAutomationEngine.process_status_change(
+                db,
+                lead_id=db_lead_id,
+                new_status=lead.status,
+                source="telecrm_webhook",
+            )
+        except Exception:
+            logger.error(
+                "BACKGROUND_TASK_FAILED | "
+                f"task=status_automation | "
+                f"lead_id={lead.lead_id} | "
+                f"timestamp={datetime.now(tz=timezone.utc).isoformat()}\n"
+                + traceback.format_exc()
+            )
+        finally:
+            db.close()
+
+
+
+# ---------------------------------------------------------------------------
+# Individual task coroutines
+# ---------------------------------------------------------------------------
+
+async def _task_crm_notification(
+    lead: NormalisedLead,
+    db_lead_id: int,
+    action: str,
+    telecrm_svc: TeleCRMService,
+    request_id: Optional[str] = None,
+) -> None:
+    """
+    Task 1 — Send CRM_NOTIFICATION to the Crm Testing group and broadcast via WebSocket.
+    Runs for EVERY event type.  NEVER sends greeting/welcome messages.
+
+    FIX BUG#1: Idempotency check — skip if already sent.
+    FIX BUG#2: Mark notification_sent + update Notification.sent_to_whatsapp.
+    NEW: Persist CommunicationEvent record for timeline.
+    """
+    from app.services.notification_router import (
+        CRMNotificationType,
+        resolve_crm_notification_group,
+        get_notification_correlation_id,
+        log_crm_routing,
+    )
+    notif_type = CRMNotificationType.NEW_LEAD if action == "created" or lead.event_type == "lead_created" else CRMNotificationType.LEAD_REPLY
+    target_group = resolve_crm_notification_group(notif_type)
+    cid = get_notification_correlation_id(notif_type, db_lead_id, suffix=request_id)
+    log_crm_routing(notif_type, target_group, db_lead_id, cid)
+
+    # ── FIX BUG#1: Idempotency check — use fresh DB session ───────────────
+    db = _get_fresh_db()
+    try:
+        db_lead = crud.get_lead(db, db_lead_id)
+        if db_lead is None:
+            logger.error(
+                f"CRM_NOTIFICATION_SKIPPED | reason=lead_not_in_db | "
+                f"db_id={db_lead_id} | lead_id={lead.lead_id}"
+            )
+            return
+
+        if db_lead.notification_sent:
+            logger.info(
+                f"CRM_NOTIFICATION_SKIPPED | reason=already_sent | "
+                f"lead_id={lead.lead_id} | event={lead.event_type}"
+            )
+            return
+
+        # ── Send CRM notification ────────────────────────────────────────
+        try:
+            success = await telecrm_svc.send_whatsapp_notification(lead, request_id=request_id)
+            if success:
+                # FIX BUG#1: Mark notification_sent for idempotency
+                crud.mark_notification_sent(db, db_lead_id)
+
+                # FIX BUG#2: Update related Notification record's sent_to_whatsapp flag
+                notif_record = (
+                    db.query(models.Notification)
+                    .filter(
+                        models.Notification.type == lead.event_type
+                    )
+                    .order_by(models.Notification.created_at.desc())
+                    .first()
+                )
+                if notif_record and not notif_record.sent_to_whatsapp:
+                    crud.update_notification_whatsapp_status(db, notif_record.id)
+
+                # NEW: Persist CommunicationEvent for timeline
+                _now = datetime.now(tz=timezone.utc).isoformat()
+                try:
+                    crud.create_communication_event(
+                        db,
+                        schemas.CommunicationEventCreate(
+                            lead_id=db_lead_id,
+                            channel="crm_group",
+                            message_type="CRM_NOTIFICATION",
+                            recipient=target_group,
+                            message=(
+                                f"{lead.event_type.replace('_', ' ').title()}: "
+                                f"{lead.name or lead.lead_id} | "
+                                f"{'Phone: ' + lead.phone if lead.phone else 'no phone'}"
+                            ),
+                            delivery_status="sent",
+                        ),
+                    )
+                except Exception:
+                    logger.warning(
+                        f"CRM_NOTIFICATION_EVENT_PERSIST_FAILED | lead_id={lead.lead_id}\n"
+                        + traceback.format_exc()
+                    )
+
+                # Update health state
+                _webhook_health["last_successful_crm_notification"] = _now
+
+                logger.info(
+                    "CRM_NOTIFICATION_SENT | "
+                    f"lead_id={lead.lead_id} | "
+                    f"event={lead.event_type} | "
+                    f"db_id={db_lead_id} | "
+                    f"notification_sent=True | "
+                    f"timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+                )
+            else:
+                logger.error(
+                    "CRM_NOTIFICATION_FAILED | "
+                    f"lead_id={lead.lead_id} | "
+                    f"event={lead.event_type} | "
+                    "reason=send_returned_false"
+                )
+        except Exception:
+            logger.error(
+                "CRM_NOTIFICATION_FAILED | "
+                f"lead_id={lead.lead_id} | "
+                f"event={lead.event_type} | "
+                f"timestamp={datetime.now(tz=timezone.utc).isoformat()}\n"
+                + traceback.format_exc()
+            )
+    finally:
+        db.close()
+
+    # WebSocket broadcast (independent of notification success, uses own try/except)
+    try:
+        await manager.send_lead_update(db_lead_id, action, lead.to_dict())
+    except Exception:
+        logger.error(
+            f"WebSocket broadcast failed for lead_id={lead.lead_id}:\n"
+            + traceback.format_exc()
+        )
+
+
+async def _task_greeting_whatsapp(
+    lead: NormalisedLead,
+    db_lead_id: int,
+    request_id: Optional[str] = None,
+) -> None:
+    """
+    Task 2 — Send one-time greeting WhatsApp to the lead's personal number.
+
+    Creates its own fresh DB session.  Checks idempotency flag before sending.
+    Only called for lead_created events.
+    """
+    timestamp = datetime.now(tz=timezone.utc).isoformat()
+
+    # ── Idempotency check requires DB — create a fresh session ──────────
+    db = _get_fresh_db()
+    try:
+        db_lead = crud.get_lead(db, db_lead_id)
+        if db_lead is None:
+            logger.error(
+                f"[{request_id}] WELCOME_WHATSAPP_SKIPPED | reason=lead_not_in_db | "
+                f"db_id={db_lead_id} | lead_id={lead.lead_id}"
+            )
+            return
+
+        # GAP-6: Defense-in-depth — historical leads must never receive automated outreach
+        # even through the legacy fallback path (COMMUNICATION_QUEUE_ENABLED=False).
+        if getattr(db_lead, "historical_import", False):
+            logger.info(
+                f"[{request_id}] WELCOME_WHATSAPP_SKIPPED | reason=historical_import | "
+                f"lead_id={lead.lead_id} | phone={lead.phone}"
+            )
+            return
+
+        if db_lead.welcome_whatsapp_sent:
+            logger.info(
+                f"[{request_id}] WELCOME_WHATSAPP_SKIPPED | reason=already_sent | "
+                f"lead_id={lead.lead_id} | phone={lead.phone}"
+            )
+            return
+
+        if not lead.phone:
+            logger.info(
+                f"[{request_id}] WELCOME_WHATSAPP_SKIPPED | reason=no_phone_number | "
+                f"lead_id={lead.lead_id}"
+            )
+            return
+
+        # ── Send greeting ────────────────────────────────────────────────
+        from app.services.knowledge_base import AvyKnowledgeProvider
+        from app.utils.comm_utils import normalize_name
+        consultant_name = AvyKnowledgeProvider.get_consultant_name(db_lead_id)
+        lead_name_clean = normalize_name(lead.name) if lead.name else "there"
+        template_name = getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
+        if template_name == "aa_freshlead_welcome_v1":
+            tmpl_params = [lead_name_clean, consultant_name]
+        elif template_name == "aa_freshlead_day1_followup":
+            tmpl_params = [consultant_name]
+        else:
+            tmpl_params = [lead_name_clean, consultant_name]
+
+        greeting_msg = _build_greeting_whatsapp(lead.name, consultant_name)
+        try:
+            from app.services.outbound_queue import get_outbound_queue, QueuePriority
+            payload = {
+                "phone": lead.phone,
+                "message": greeting_msg,
+                "welcome_whatsapp": True,
+                "lead_id": db_lead_id,
+                "template_name": template_name,
+                "template_params": tmpl_params,
+                "language_code": getattr(settings, "META_GREETING_TEMPLATE_LANGUAGE", "en_US"),
+                "message_version": "1.0",
+                "message_type": "template",
+            }
+            get_outbound_queue().push("whatsapp", payload, request_id, priority=QueuePriority.WELCOME_WHATSAPP)
+            _webhook_health["last_successful_greeting_whatsapp"] = timestamp
+            logger.info(
+                f"[{request_id}] WELCOME_WHATSAPP_QUEUED | "
+                f"lead_id={lead.lead_id} | "
+                f"phone={lead.phone} | "
+                f"template={template_name} | "
+                f"params={tmpl_params}"
+            )
+        except Exception:
+            logger.error(
+                f"[{request_id}] WHATSAPP_FAILED | "
+                f"lead_id={lead.lead_id} | "
+                f"phone={lead.phone} | "
+                f"timestamp={timestamp}\n"
+                + traceback.format_exc()
+            )
+
+    finally:
+        db.close()
+
+
+async def _task_greeting_email(
+    lead: NormalisedLead,
+    db_lead_id: int,
+    request_id: Optional[str] = None,
+) -> None:
+    """
+    Task 3 — Send one-time welcome email to the lead's email address.
+
+    Creates its own fresh DB session.  Checks idempotency flag before sending.
+    Only called for lead_created events.
+    """
+    timestamp = datetime.now(tz=timezone.utc).isoformat()
+
+    # ── Idempotency check requires DB — create a fresh session ──────────
+    db = _get_fresh_db()
+    try:
+        db_lead = crud.get_lead(db, db_lead_id)
+        if db_lead is None:
+            logger.error(
+                f"[{request_id}] WELCOME_EMAIL_SKIPPED | reason=lead_not_in_db | "
+                f"db_id={db_lead_id} | lead_id={lead.lead_id}"
+            )
+            return
+
+        if getattr(db_lead, "historical_import", False):
+            logger.info(
+                f"[{request_id}] WELCOME_EMAIL_SKIPPED | reason=historical_import | "
+                f"lead_id={lead.lead_id}"
+            )
+            return
+
+        if getattr(db_lead, "opted_out", False):
+            logger.info(
+                f"[{request_id}] WELCOME_EMAIL_SKIPPED | reason=opted_out | "
+                f"lead_id={lead.lead_id}"
+            )
+            return
+
+        if getattr(db_lead, "marketing_opted_out", False):
+            logger.info(
+                f"[{request_id}] WELCOME_EMAIL_SKIPPED | reason=marketing_opted_out | "
+                f"lead_id={lead.lead_id}"
+            )
+            return
+
+        if db_lead.welcome_email_sent:
+            logger.info(
+                f"[{request_id}] WELCOME_EMAIL_SKIPPED | reason=already_sent | "
+                f"lead_id={lead.lead_id} | email={lead.email}"
+            )
+            return
+
+        if not lead.email:
+            logger.info(
+                f"[{request_id}] WELCOME_EMAIL_SKIPPED | reason=no_email_address | "
+                f"lead_id={lead.lead_id}"
+            )
+            return
+
+        # ── Send welcome email ───────────────────────────────────────────
+        try:
+            success = await _email_service.send_welcome_email(
+                name=lead.name,
+                email=lead.email,
+                lead_id=db_lead_id,
+            )
+            if success:
+                crud.mark_welcome_email_sent(db, db_lead_id)
+
+                # NEW: Persist CommunicationEvent for timeline
+                try:
+                    crud.create_communication_event(
+                        db,
+                        schemas.CommunicationEventCreate(
+                            lead_id=db_lead_id,
+                            channel="email",
+                            message_type="WELCOME_EMAIL",
+                            recipient=lead.email,
+                            subject="Welcome to Analytics Avenue",
+                            message=f"Welcome email sent to {lead.name or lead.email}",
+                            delivery_status="sent",
+                        ),
+                    )
+                except Exception:
+                    logger.warning(
+                        f"[{request_id}] WELCOME_EMAIL_EVENT_PERSIST_FAILED | lead_id={lead.lead_id}\n"
+                        + traceback.format_exc()
+                    )
+
+                # Update health state
+                _webhook_health["last_successful_greeting_email"] = timestamp
+
+                logger.info(
+                    f"[{request_id}] WELCOME_EMAIL_SENT | "
+                    f"lead_id={lead.lead_id} | "
+                    f"email={lead.email} | "
+                    f"name={lead.name!r} | "
+                    f"timestamp={timestamp}"
+                )
+            else:
+                logger.warning(
+                    f"[{request_id}] EMAIL_FAILED | "
+                    f"lead_id={lead.lead_id} | "
+                    f"email={lead.email} | "
+                    "reason=service_returned_false"
+                )
+        except Exception:
+            logger.error(
+                f"[{request_id}] EMAIL_FAILED | "
+                f"lead_id={lead.lead_id} | "
+                f"email={lead.email} | "
+                f"timestamp={timestamp}\n"
+                + traceback.format_exc()
+            )
+
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# POST /webhooks/telecrm  — main TeleCRM Async webhook receiver
+# ---------------------------------------------------------------------------
+
+@router.post(
+    "/telecrm",
+    summary="TeleCRM Async Event Webhook",
+    description=(
+        "Receives push events from TeleCRM (lead_created, lead_updated, "
+        "lead_assigned, status_changed, followup_added, note_added, "
+        "call_logged, email_sent, lead_deleted, and any future types). "
+        "Authentication is via HMAC-SHA256 signature or access-token header."
+    ),
+    status_code=status.HTTP_200_OK,
+)
+async def telecrm_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """
+    Entry point for all TeleCRM Async webhook events.
+
+    The endpoint ALWAYS returns 200 to acknowledge receipt even when
+    processing fails internally — TeleCRM will retry on non-2xx responses,
+    which could cause duplicate processing.  Errors are logged with full
+    tracebacks.
+
+    Background tasks dispatched:
+      ALL events  : _run_update_tasks()   → CRM group notification
+      lead_created: _run_lead_created_tasks() → CRM notification + email + WhatsApp (concurrent)
+
+    IMPORTANT: background tasks create their OWN fresh DB sessions.
+    The request-scoped `db` session is ONLY used for the synchronous
+    DB upsert before the response is returned.
+    """
+    import uuid
+    request_id = f"wh_{uuid.uuid4().hex[:12]}"
+
+    # ================================================================== #
+    # PHASE 4 — FORENSIC RAW ENTRY LOG (pre-auth, pre-body)              #
+    # This is the ABSOLUTE FIRST line of the handler.                    #
+    # Proves whether TeleCRM is calling the URL at all.                  #
+    # ================================================================== #
+    _phase1_ts = datetime.now(tz=timezone.utc).isoformat()
+    _remote_ip = (
+        request.headers.get("x-forwarded-for", "")
+        or request.headers.get("x-real-ip", "")
+        or (request.client.host if request.client else "unknown")
+    )
+    logger.info(
+        "\n" + "=" * 70 + "\n"
+        "PHASE4_WEBHOOK_HIT — Request received BEFORE any processing\n"
+        f"  TIMESTAMP   : {_phase1_ts}\n"
+        f"  REMOTE_IP   : {_remote_ip}\n"
+        f"  METHOD      : {request.method}\n"
+        f"  URL         : {request.url}\n"
+        "  ALL_HEADERS :\n"
+        + "\n".join(f"    {k}: {v}" for k, v in request.headers.items())
+        + "\n" + "=" * 70
+    )
+
+    # ------------------------------------------------------------------ #
+    # 1. Read raw body (needed for HMAC validation before JSON parsing)   #
+    # ------------------------------------------------------------------ #
+    raw_body: bytes = await request.body()
+
+    # Phase 4 — Log body immediately after read (before any processing)
+    logger.info(
+        f"PHASE4_BODY_READ | bytes={len(raw_body)} | "
+        f"body={raw_body.decode('utf-8', errors='replace')[:2000]!r}"
+    )
+
+    # Normalise headers to lowercase for consistent access
+    headers_lower: Dict[str, str] = {k.lower(): v for k, v in request.headers.items()}
+
+    # ── RAW_WEBHOOK_RECEIVED structured log ──────────────────────────────────
+    global _webhook_health
+    body_preview = raw_body.decode("utf-8", errors="replace")[:500]
+    import json as _json
+    try:
+        _raw_payload = _json.loads(raw_body)
+        _raw_event = (
+            _raw_payload.get("eventName")
+            or _raw_payload.get("event")
+            or _raw_payload.get("eventType")
+            or _raw_payload.get("type")
+            or "<not found>"
+        )
+    except Exception:
+        _raw_event = "<parse error>"
+
+    # Update health tracking state (Phase 3 + 4)
+    _now_ts = datetime.now(tz=timezone.utc).isoformat()
+    _webhook_health["last_webhook_received"] = _now_ts
+    _webhook_health["last_remote_ip"] = _remote_ip
+    _webhook_health["last_event_type"] = _raw_event
+
+    # ── Phase 5 — Token/auth header inspection log (no secrets exposed) ──
+    _auth_header_name = settings.TELECRM_AUTH_HEADER_NAME.lower()
+    _received_token = headers_lower.get(_auth_header_name, "")
+    _expected_token = settings.TELECRM_ACCESS_TOKEN
+    _received_preview = _received_token[:16] + "..." if _received_token else "<missing>"
+    _expected_preview = _expected_token[:16] + "..." if _expected_token else "<not set>"
+    _token_length_match = len(_received_token) == len(_expected_token) if _expected_token else None
+    _hmac_secret_set = bool(settings.TELECRM_WEBHOOK_SECRET)
+
+    logger.info(
+        "PHASE5_AUTH_INSPECT | "
+        f"header_name={_auth_header_name!r} | "
+        f"received_preview={_received_preview} | "
+        f"expected_preview={_expected_preview} | "
+        f"lengths_match={_token_length_match} | "
+        f"hmac_secret_set={_hmac_secret_set} | "
+        "NOTE: Only first 16 chars shown — secrets not exposed"
+    )
+
+    logger.info(
+        "WEBHOOK_RECEIVED | "
+        f"method={request.method} | "
+        f"url={request.url} | "
+        f"remote_ip={_remote_ip} | "
+        f"event={_raw_event!r} | "
+        f"body_bytes={len(raw_body)} | "
+        f"content-type={headers_lower.get('content-type', 'N/A')} | "
+        f"auth-header-present={bool(_received_token)} | "
+        f"body_preview={body_preview!r}"
+    )
+    logger.debug(f"  Full headers: {dict(request.headers)}")
+    logger.debug(f"  Full body   : {raw_body.decode('utf-8', errors='replace')[:2000]}")
+
+    # ------------------------------------------------------------------ #
+    # 2. Guard — is TeleCRM integration enabled?                          #
+    # ------------------------------------------------------------------ #
+    if not settings.TELECRM_ENABLED:
+        logger.info("TeleCRM integration is disabled (TELECRM_ENABLED=false). Ignoring event.")
+        return {"status": "ignored", "reason": "telecrm_disabled"}
+
+    telecrm_svc = TeleCRMService()
+
+    # ------------------------------------------------------------------ #
+    # 3. Authenticate the request                                         #
+    # ------------------------------------------------------------------ #
+    is_authentic: bool
+    if settings.TELECRM_WEBHOOK_SECRET:
+        is_authentic = telecrm_svc.validate_webhook_signature(headers_lower, raw_body)
+    else:
+        is_authentic = telecrm_svc.validate_webhook_token(headers_lower)
+
+    if not is_authentic:
+        # Phase 5 — update debug state with auth failure details
+        _auth_failure_reason = (
+            f"Token mismatch: received={_received_preview} expected={_expected_preview}"
+            if _expected_token else
+            "No TELECRM_ACCESS_TOKEN or TELECRM_WEBHOOK_SECRET configured"
+        )
+        _webhook_health["last_auth_result"] = "failed"
+        _webhook_health["last_auth_failure_reason"] = _auth_failure_reason
+        logger.warning(
+            "WEBHOOK_AUTH_FAILED | "
+            f"reason={_auth_failure_reason} | "
+            f"header_name={_auth_header_name} | "
+            f"received_preview={_received_preview} | "
+            f"expected_preview={_expected_preview} | "
+            f"lengths_match={_token_length_match} | "
+            "ACTION: Verify TELECRM_ACCESS_TOKEN in .env matches TeleCRM dashboard token"
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Webhook authentication failed.",
+        )
+
+    _webhook_health["last_auth_result"] = "success"
+    _webhook_health["last_auth_failure_reason"] = None
+    logger.info("WEBHOOK_AUTH_SUCCESS | request authenticated")
+
+    # ------------------------------------------------------------------ #
+    # 4. Parse JSON payload                                               #
+    # ------------------------------------------------------------------ #
+    try:
+        payload: Dict[str, Any] = await request.json()
+    except Exception:
+        logger.error(
+            "Failed to parse TeleCRM webhook body as JSON:\n" + traceback.format_exc()
+        )
+        return {"status": "error", "reason": "invalid_json"}
+
+    logger.debug(f"Parsed TeleCRM payload keys: {list(payload.keys())}")
+
+    # ------------------------------------------------------------------ #
+    # 5. Normalise payload into NormalisedLead                           #
+    # ------------------------------------------------------------------ #
+    lead: NormalisedLead | None = telecrm_svc.normalise_payload(payload)
+
+    if lead is None:
+        logger.warning(
+            "EVENT_IGNORED | reason=payload_normalisation_failed | "
+            "cannot process event (missing lead_id). Full payload logged above."
+        )
+        return {"status": "skipped", "reason": "no_lead_id"}
+
+    logger.info(
+        "EVENT_DETECTED | "
+        f"event_type={lead.event_type!r} | "
+        f"lead_id={lead.lead_id} | "
+        f"name={lead.name!r} | "
+        f"phone={lead.phone!r} | "
+        f"email={lead.email!r}"
+    )
+    # Update health state with lead_id
+    _webhook_health["last_lead_id"] = lead.lead_id
+
+    # ------------------------------------------------------------------ #
+    # 6. Persist / update lead in database (request-scoped session)       #
+    # ------------------------------------------------------------------ #
+    try:
+        existing_lead = crud.get_lead_by_external_id(db, lead.lead_id)
+
+        if not existing_lead:
+            # GAP-1: Check if initial sync is still in progress.
+            # Leads arriving during the initial sync window are treated as historical
+            # (communication_pending=False, historical_import=True) to prevent accidental
+            # automated outreach to pre-existing contacts.
+            _sync_db = _get_fresh_db()
+            try:
+                sync_state = crud.get_sync_state(_sync_db)
+                _sync_completed = sync_state.initial_sync_completed if sync_state else False
+                _lock_state = getattr(sync_state, "lock_state", "LIVE_MODE") if sync_state else "LIVE_MODE"
+                _is_live_mode = _sync_completed and (_lock_state == "LIVE_MODE")
+            finally:
+                _sync_db.close()
+
+            if not _is_live_mode:
+                # Initial sync or INITIAL_IMPORT_LOCK in progress — treat as historical
+                lead_create = schemas.LeadCreate(
+                    lead_id=lead.lead_id,
+                    name=lead.name or None,
+                    phone=lead.phone or None,
+                    email=lead.email or None,
+                    status=lead.status or "new",
+                    source=lead.source or "telecrm",
+                    data=lead.to_dict(),
+                )
+                db_lead = crud.create_historical_lead(db, lead_create)
+                db_action = "created_historical"
+                logger.info(
+                    "LEAD_CREATED_HISTORICAL_VIA_WEBHOOK | "
+                    f"db_id={db_lead.id} | lead_id={lead.lead_id} | "
+                    f"name={lead.name!r} | phone={lead.phone} | "
+                    f"reason=sync_or_lock_in_progress | lock_state={_lock_state} | "
+                    f"timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+                )
+            else:
+                # Sync completed — this is a genuinely new live lead
+                lead_create = schemas.LeadCreate(
+                    lead_id=lead.lead_id,
+                    name=lead.name or None,
+                    phone=lead.phone or None,
+                    email=lead.email or None,
+                    status=lead.status or "new",
+                    source=lead.source or "telecrm",
+                    data=lead.to_dict(),
+                )
+                db_lead = crud.create_lead(db, lead_create)
+                db_action = "created"
+                logger.info(
+                    "LEAD_CREATED_DB | "
+                    f"db_id={db_lead.id} | "
+                    f"lead_id={lead.lead_id} | "
+                    f"name={lead.name!r} | "
+                    f"phone={lead.phone} | "
+                    f"email={lead.email} | "
+                    f"event_type={lead.event_type} | "
+                    f"timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+                )
+
+            # Create notification record
+            notification = schemas.NotificationBase(
+                type=lead.event_type,
+                title=f"New Lead: {lead.name or lead.lead_id}",
+                message=(
+                    f"TeleCRM event '{lead.event_type}' — "
+                    f"Lead {lead.name or lead.lead_id} "
+                    f"({'phone: ' + lead.phone if lead.phone else 'no phone'})"
+                ),
+                data=lead.to_dict(),
+            )
+            crud.create_notification(db, notification)
+
+        else:
+            # --- Update existing lead ---
+            update_fields: Dict[str, Any] = {}
+            if lead.name:
+                update_fields["name"] = lead.name
+            if lead.phone:
+                update_fields["phone"] = lead.phone
+            if lead.email:
+                update_fields["email"] = lead.email
+            if lead.status:
+                update_fields["status"] = lead.status
+            update_fields["data"] = lead.to_dict()
+
+            db_lead = crud.update_lead(db, existing_lead.id, update_fields)
+            db_action = "updated"
+            logger.info(
+                "LEAD_UPDATED_DB | "
+                f"db_id={existing_lead.id} | "
+                f"lead_id={lead.lead_id} | "
+                f"event_type={lead.event_type} | "
+                f"timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+            )
+
+    except Exception:
+        logger.error(
+            f"LEAD_DB_FAILED | lead_id={lead.lead_id}:\n"
+            + traceback.format_exc()
+        )
+        return {
+            "status": "error",
+            "reason": "database_failure",
+            "lead_id": lead.lead_id,
+        }
+
+    # ------------------------------------------------------------------ #
+    # 7. Dispatch background tasks                                        #
+    #                                                                     #
+    # lead_created → _run_lead_created_tasks()                           #
+    #   Runs 3 concurrent tasks via asyncio.gather():                     #
+    #     • CRM group notification                                        #
+    #     • Greeting WhatsApp to lead's phone                            #
+    #     • Welcome email to lead's email                                 #
+    #                                                                     #
+    # All other events → _run_update_tasks()                             #
+    #   Runs CRM group notification only.                                 #
+    #                                                                     #
+    # IMPORTANT: Background tasks create FRESH DB sessions internally.   #
+    # The request-scoped `db` is NOT passed to background tasks.         #
+    # ------------------------------------------------------------------ #
+
+    db_lead_id = db_lead.id  # capture ID before session potentially closes
+
+    if lead.event_type == "lead_created":
+        if settings.COMMUNICATION_QUEUE_ENABLED:
+            # Only enqueue live (non-historical) leads for automated outreach.
+            # Historical leads created during initial sync must never receive
+            # automated greetings, emails or campaigns (GAP-1 enforcement).
+            if db_action == "created_historical":
+                logger.info(
+                    "COMMUNICATION_QUEUE_SKIPPED_HISTORICAL | "
+                    f"lead_id={lead.lead_id} | db_id={db_lead_id} | "
+                    f"reason=initial_sync_in_progress"
+                )
+            else:
+                import random
+                from datetime import timedelta
+                from app.services.lead_communication_queue import get_lead_comm_queue_service
+                from app.database import SessionLocal as _SL
+                from app import models as _m
+
+                # SCHED-1: Calculate persistent pacing timestamp at enqueue time
+                _eq_db = _SL()
+                _db_eligible = None
+                try:
+                    _last_completed = (
+                        _eq_db.query(_m.LeadCommunicationQueue)
+                        .filter(_m.LeadCommunicationQueue.status.in_(["COMPLETED", "PROCESSING"]))
+                        .order_by(_m.LeadCommunicationQueue.completed_at.desc())
+                        .first()
+                    )
+                    _pending_count = (
+                        _eq_db.query(_m.LeadCommunicationQueue)
+                        .filter(_m.LeadCommunicationQueue.status == "PENDING")
+                        .count()
+                    )
+                    if _last_completed or _pending_count > 0:
+                        _delay = random.uniform(
+                            max(0, settings.COMMUNICATION_DELAY_MIN),
+                            max(0, settings.COMMUNICATION_DELAY_MAX),
+                        )
+                        _base = (
+                            _last_completed.completed_at
+                            if _last_completed and _last_completed.completed_at
+                            else datetime.now(tz=timezone.utc)
+                        )
+                        _db_eligible = _base + timedelta(seconds=_delay)
+                finally:
+                    _eq_db.close()
+
+                try:
+                    from app.services.email_pacing_scheduler import get_email_pacing_scheduler
+                    get_email_pacing_scheduler().enqueue_lead(db_lead_id, request_id)
+                except Exception as email_sched_err:
+                    logger.error(f"[{request_id}] EMAIL_PACING_ENQUEUE_ERROR | lead_id={lead.lead_id} | error={email_sched_err}")
+
+                get_lead_comm_queue_service().enqueue_lead(
+                    db_lead_id, request_id,
+                    next_eligible_send_at=_db_eligible,
+                )
+                logger.info(
+                    "COMMUNICATION_QUEUE_ENQUEUED | "
+                    f"lead_id={lead.lead_id} | db_id={db_lead_id} | "
+                    f"next_eligible_send_at={_db_eligible.isoformat() if _db_eligible else 'immediate'} | "
+                    f"request_id={request_id}"
+                )
+        else:
+            background_tasks.add_task(
+                _run_lead_created_tasks,
+                lead,
+                db_lead_id,
+                telecrm_svc,
+                request_id,
+            )
+            logger.info(
+                "CRM_NOTIFICATION_TRIGGERED | "
+                f"lead_id={lead.lead_id} | "
+                f"tasks=crm_notification+greeting_whatsapp+greeting_email | "
+                f"email={lead.email or 'N/A'} | "
+                f"phone={lead.phone or 'N/A'} | "
+                f"request_id={request_id}"
+            )
+
+    else:
+        background_tasks.add_task(
+            _run_update_tasks,
+            lead,
+            db_lead_id,
+            db_action,
+            telecrm_svc,
+            request_id,
+        )
+        logger.info(
+            "CRM_NOTIFICATION_TRIGGERED | "
+            f"event={lead.event_type} | "
+            f"lead_id={lead.lead_id} | "
+            f"tasks=crm_notification_only | "
+            f"request_id={request_id}"
+        )
+
+    logger.info(
+        f"WEBHOOK_PROCESSED | lead_id={lead.lead_id} "
+        f"db_id={db_lead.id} action={db_action} event={lead.event_type}"
+    )
+
+    return {
+        "status": "success",
+        "event_type": lead.event_type,
+        "lead_id": lead.lead_id,
+        "action": db_action,
+    }
+
+
+# ---------------------------------------------------------------------------
+# POST /webhooks/whatsapp/incoming  — inbound WhatsApp messages
+# ---------------------------------------------------------------------------
+
+@router.post(
+    "/whatsapp/incoming",
+    summary="Incoming WhatsApp Message",
+    description=(
+        "Receives inbound WhatsApp messages from the bridge, processes "
+        "with AI, and replies to the SENDER'S personal number. "
+        "AI responses are NEVER sent to the Crm Testing group. "
+        "Group messages are rejected immediately at this layer."
+    ),
+)
+async def whatsapp_incoming(
+    request: Request,
+) -> Dict[str, str]:
+    """Handle incoming WhatsApp messages from the bridge.
+
+    CRITICAL FIX — DB SESSION ISOLATION
+    ------------------------------------
+    This endpoint previously used background_tasks.add_task() with
+    Depends(get_db).  FastAPI closes the request-scoped DB session BEFORE
+    background tasks run — causing every process_incoming_message() call to
+    crash silently at the lead lookup stage (closed SQLAlchemy connection).
+
+    Fix: Use asyncio.create_task() so the coroutine runs in the same event
+    loop.  MessageHandler.process_incoming_message() creates its OWN fresh
+    SessionLocal() and manages its own session lifecycle.  The request-scoped
+    db is NOT used at all in this endpoint.
+
+    LAYER 2 — GROUP PROTECTION (Defense-in-Depth, second gate)
+    -----------------------------------------------------------
+    Even if the bridge mistakenly forwards a group message, this endpoint
+    checks the ``isGroup`` field and drops it before scheduling any
+    background work.  No AI pipeline runs. No database writes occur.
+    """
+    _recv_ts = datetime.now(tz=timezone.utc).isoformat()
+
+    try:
+        data: Dict[str, Any] = await request.json()
+        message: str = data.get("message", "").strip()
+        from_number: str = data.get("from", "").strip()
+        sender: str = data.get("sender", "unknown")
+        timestamp: str = data.get("timestamp", _recv_ts)
+        message_id: str = data.get("message_id", "").strip()
+
+        # ── LID Identity Resolution fields (forwarded by bridge) ────────────
+        resolved_phone: str = data.get("phone", "").strip()
+        raw_lid: str = data.get("lid", "").strip()
+        resolve_method: str = data.get("resolve_method", "unknown")
+
+        # Generate Request ID for trace logs
+        import uuid
+        request_id = f"wa_{message_id}" if message_id else f"req_{uuid.uuid4().hex[:12]}"
+
+        logger.info(f"[{request_id}] [WEBHOOK_RECEIVED] | timestamp={_recv_ts} | from={from_number} | message_id={message_id}")
+
+        # ── Forensic entry log ──────────────────────────────────────────────
+        logger.info(
+            "\n" + "─" * 60 + "\n"
+            f"[{request_id}] MESSAGE_RECEIVED | Layer 2 — Webhook Entry\n"
+            f"  timestamp      : {_recv_ts}\n"
+            f"  from           : {from_number}\n"
+            f"  message_id     : {message_id}\n"
+            f"  phone          : {resolved_phone or 'NOT_RESOLVED'}\n"
+            f"  lid            : {raw_lid or 'N/A'}\n"
+            f"  resolve_method : {resolve_method}\n"
+            f"  sender         : {sender}\n"
+            f"  msg_preview    : {message[:120]!r}\n"
+            + "─" * 60
+        )
+
+        if not message:
+            logger.info(
+                f"[{request_id}] MESSAGE_EMPTY_IGNORED | from={from_number} | "
+                "reason=empty_message_body"
+            )
+            return {"status": "ignored", "reason": "empty_message"}
+
+        if not from_number:
+            logger.warning(
+                f"[{request_id}] MESSAGE_NO_SENDER | reason=from_number_missing — dropping"
+            )
+            return {"status": "ignored", "reason": "no_sender"}
+
+        # ── LAYER 2: Group protection gate ─────────────────────────────────
+        is_group: bool = bool(data.get("isGroup", False))
+        jid_is_group: bool = from_number.endswith("@g.us")
+
+        if is_group or jid_is_group:
+            logger.warning(
+                f"[{request_id}] GROUP_MESSAGE_IGNORED | Layer 2 group gate\n"
+                f"  timestamp  : {_recv_ts}\n"
+                f"  jid        : {from_number}\n"
+                f"  sender     : {sender}\n"
+                f"  isGroup    : {is_group}\n"
+                f"  jid_suffix : {'@g.us' if jid_is_group else 'N/A'}\n"
+                "  action     : REJECTED — AI pipeline NOT started"
+            )
+            return {"status": "ignored", "reason": "group_message"}
+
+        logger.info(
+            f"[{request_id}] IDENTITY_RESOLVED | bridge identity resolution result\n"
+            f"  jid            : {from_number}\n"
+            f"  phone          : {resolved_phone or 'UNRESOLVED — will use JID fallback'}\n"
+            f"  lid            : {raw_lid or 'N/A'}\n"
+            f"  resolve_method : {resolve_method}"
+        )
+
+        logger.info(
+            f"[{request_id}] INDIVIDUAL_MESSAGE_ACCEPTED | scheduling AI pipeline\n"
+            f"  from={from_number} | phone={resolved_phone or 'JID_FALLBACK'} | sender={sender}"
+        )
+
+        # Consistently resolve and normalize user_key (phone format) to consolidate queues
+        temp_phone = resolved_phone or _jid_to_phone(from_number)
+        user_key = normalize_phone(temp_phone) if temp_phone else from_number
+
+        # ── Immediate Typing Indicator Dispatch Upon Webhook Receipt ──
+        if temp_phone:
+            try:
+                from app.services.whatsapp_client import WhatsAppClient
+                asyncio.create_task(
+                    WhatsAppClient().send_typing_indicator(
+                        to=temp_phone,
+                        is_typing=True,
+                        message_id=message_id or None,
+                        request_id=request_id,
+                    )
+                )
+                logger.info(f"[{request_id}] WEBHOOK_IMMEDIATE_TYPING_SENT | to={temp_phone}")
+            except Exception as _type_err:
+                logger.debug(f"[{request_id}] Webhook early typing indicator dispatch error: {_type_err}")
+
+        logger.info(
+            f"[{request_id}] TASK_CREATED | user={user_key} | from={from_number} | "
+            f"msg_len={len(message)}"
+        )
+
+        # Create initial MessageLifecycle record (RECEIVED and QUEUED)
+        db_lifecycle = SessionLocal()
+        try:
+            from app.services.lifecycle import MessageLifecycleTracker
+            MessageLifecycleTracker.create_lifecycle(
+                db_lifecycle,
+                message_id=message_id,
+                phone=user_key,
+                request_id=request_id,
+                status="RECEIVED"
+            )
+            MessageLifecycleTracker.update_lifecycle(db_lifecycle, request_id, "NORMALIZED")
+            MessageLifecycleTracker.update_lifecycle(db_lifecycle, request_id, "IDENTIFIED")
+            MessageLifecycleTracker.update_lifecycle(db_lifecycle, request_id, "QUEUED")
+        except Exception as le:
+            logger.warning(f"Failed to record message lifecycle: {le}")
+        finally:
+            db_lifecycle.close()
+
+        # Enqueue in the global worker pool
+        _user_queue_manager.enqueue_message(
+            user_key=user_key,
+            message_coro=MessageHandler.process_incoming_message(
+                from_number=from_number,
+                message=message,
+                is_group=False,
+                phone=resolved_phone or None,  # None triggers JID fallback in handler
+                message_id=message_id or None,
+                request_id=request_id,
+            ),
+            request_id=request_id
+        )
+
+        return {"status": "received"}
+
+    except Exception:
+        # IMPORTANT: Always return 200 even on internal errors.
+        # TeleCRM retries on any non-2xx response — a 500 here would cause
+        # duplicate re-deliveries and potentially infinite retry loops.
+        # The error is fully logged; operators should alert on WEBHOOK_INCOMING_ERROR.
+        logger.error(
+            "WEBHOOK_INCOMING_ERROR | unhandled exception — returning 200 to prevent TeleCRM retry:\n"
+            + traceback.format_exc()
+        )
+        return {"status": "error_acknowledged", "detail": "Internal processing error — message acknowledged to prevent retry"}
+
+
+# ---------------------------------------------------------------------------
+# GET /webhooks/debug  — Phase 3: last request debug snapshot
+# ---------------------------------------------------------------------------
+
+@router.get(
+    "/debug",
+    summary="Webhook Debug Snapshot",
+    tags=["webhooks"],
+    description=(
+        "Returns a real-time snapshot of the last webhook request received by "
+        "POST /webhooks/telecrm. Useful for confirming whether TeleCRM is "
+        "actually delivering requests to this server."
+    ),
+)
+async def webhook_debug() -> Dict[str, Any]:
+    """
+    GET /webhooks/debug
+
+    Returns:
+      last_webhook_received  : ISO timestamp of last hit (None = never hit)
+      last_remote_ip         : IP address of the last caller
+      last_event_type        : event name from the last payload
+      last_lead_id           : lead_id extracted from the last payload
+      last_auth_result       : 'success' | 'failed' | 'skipped' | None
+      last_auth_failure_reason : why auth failed (None if success)
+    """
+    return {
+        "last_webhook_received": _webhook_health["last_webhook_received"],
+        "last_remote_ip": _webhook_health["last_remote_ip"],
+        "last_event_type": _webhook_health["last_event_type"],
+        "last_lead_id": _webhook_health["last_lead_id"],
+        "last_auth_result": _webhook_health["last_auth_result"],
+        "last_auth_failure_reason": _webhook_health["last_auth_failure_reason"],
+        "hint": (
+            "If last_webhook_received is None, TeleCRM has never reached this server. "
+            "Check: (1) Is the backend running? (2) Is the tunnel active? "
+            "(3) Is the webhook URL in TeleCRM correct?"
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# POST /webhooks/telecrm/test  — Phase 7: no-auth connectivity test endpoint
+# ---------------------------------------------------------------------------
+
+@router.post(
+    "/telecrm/test",
+    summary="TeleCRM Connectivity Test (No Auth)",
+    tags=["webhooks"],
+    description=(
+        "Temporary test endpoint — NO authentication required. "
+        "Logs the full request body and headers. "
+        "Use this to verify TeleCRM can reach this server before debugging auth issues."
+    ),
+)
+async def telecrm_webhook_test(request: Request) -> Dict[str, Any]:
+    """
+    POST /webhooks/telecrm/test
+
+    No authentication. Logs everything. Use this endpoint in TeleCRM's webhook
+    URL temporarily to prove connectivity without auth complications.
+
+    Once connectivity is confirmed, switch back to /webhooks/telecrm.
+    """
+    _ts = datetime.now(tz=timezone.utc).isoformat()
+    _ip = (
+        request.headers.get("x-forwarded-for", "")
+        or request.headers.get("x-real-ip", "")
+        or (request.client.host if request.client else "unknown")
+    )
+
+    raw_body = await request.body()
+    headers_dict = dict(request.headers)
+
+    import json as _json
+    try:
+        body_parsed = _json.loads(raw_body)
+    except Exception:
+        body_parsed = raw_body.decode("utf-8", errors="replace")
+
+    logger.info(
+        "\n" + "=" * 70 + "\n"
+        "TEST_ENDPOINT_HIT — /webhooks/telecrm/test (NO AUTH) — Phase 7\n"
+        f"  TIMESTAMP   : {_ts}\n"
+        f"  REMOTE_IP   : {_ip}\n"
+        f"  METHOD      : {request.method}\n"
+        f"  URL         : {request.url}\n"
+        "  HEADERS     :\n"
+        + "\n".join(f"    {k}: {v}" for k, v in headers_dict.items())
+        + "\n"
+        f"  BODY ({len(raw_body)} bytes): {raw_body.decode('utf-8', errors='replace')[:3000]!r}\n"
+        + "=" * 70
+    )
+
+    # Update debug health state
+    _webhook_health["last_webhook_received"] = _ts
+    _webhook_health["last_remote_ip"] = _ip
+
+    return {
+        "status": "TEST_RECEIVED",
+        "timestamp": _ts,
+        "remote_ip": _ip,
+        "body_bytes": len(raw_body),
+        "body_preview": raw_body.decode("utf-8", errors="replace")[:500],
+        "message": "This is the no-auth test endpoint. TeleCRM connectivity confirmed.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# GET /webhooks/telecrm/status  — Webhook health monitor (Phase 10)
+# ---------------------------------------------------------------------------
+
+@router.get(
+    "/telecrm/status",
+    summary="TeleCRM Webhook Health Monitor",
+    tags=["webhooks"],
+    description=(
+        "Diagnostics endpoint for the TeleCRM webhook pipeline. "
+        "Returns timestamps of the last received webhook, last successful "
+        "greeting WhatsApp, email, and CRM group notification. "
+        "Also reports live WhatsApp bridge connection status."
+    ),
+)
+async def telecrm_webhook_status(
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """
+    GET /webhooks/telecrm/status
+
+    Returns the current health state of the TeleCRM webhook pipeline:
+      - last_webhook_received              : ISO timestamp of most recent webhook
+      - last_event_type                    : event type of most recent webhook
+      - last_lead_id                       : lead_id from most recent webhook
+      - last_successful_greeting_whatsapp  : ISO timestamp of last welcome WhatsApp sent
+      - last_successful_greeting_email     : ISO timestamp of last welcome email sent
+      - last_successful_crm_notification   : ISO timestamp of last CRM group notification sent
+      - bridge_status                      : 'connected' | 'disconnected'
+      - bridge_group_found                 : true if Crm Testing group is found in bridge
+      - total_leads                        : total leads in database
+      - total_communication_events         : total persisted communication records
+    """
+    import httpx as _httpx
+    from app.models import CommunicationEvent as _CommEvent
+
+    # DB counts
+    total_leads = db.query(models.Lead).count()
+    total_comm  = db.query(_CommEvent).count()
+
+    # Bridge status — check live (non-blocking, 3s timeout)
+    bridge_status = "unknown"
+    bridge_group_found = False
+    try:
+        raw = await _whatsapp_service.get_connection_status()
+        bridge_status = raw
+        if raw == "connected":
+            async with _httpx.AsyncClient() as client:
+                g = await client.get(
+                    f"{_whatsapp_service.bridge_url}/status", timeout=3.0
+                )
+                gdata = g.json()
+                bridge_group_found = bool(gdata.get("groupId"))
+    except Exception:
+        bridge_status = "disconnected"
+
+    return {
+        **_webhook_health,
+        "bridge_status": bridge_status,
+        "bridge_group_found": bridge_group_found,
+        "crm_group_name": settings.CRM_UPDATES_GROUP_NAME,
+        "telecrm_enabled": settings.TELECRM_ENABLED,
+        "total_leads": total_leads,
+        "total_communication_events": total_comm,
+    }

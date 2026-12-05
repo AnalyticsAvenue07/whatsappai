@@ -1,0 +1,150 @@
+#version: '3.8'
+
+# ──────────────────────────────────────────────────────────────────────────────
+# CRM WhatsApp Integration — Docker Compose
+#
+# Services:
+#   postgres        — PostgreSQL 15 database
+#   backend         — FastAPI (Python 3.11), uvicorn, port 8000 (internal only)
+#   whatsapp-bridge — Baileys Node.js bridge, port 3001 (internal only)
+#   frontend        — React SPA served by Nginx, ports 80+443 (public)
+#
+# Startup order:  postgres → backend → whatsapp-bridge → frontend
+#
+# Usage:
+#   First run (QR scan):
+#     docker compose run --rm whatsapp-bridge
+#     (scan QR, press Ctrl+C, then run the full stack)
+#
+#   Normal start:
+#     docker compose up -d --build
+# ──────────────────────────────────────────────────────────────────────────────
+
+networks:
+  # Single shared network — services reach each other by service name
+  crm_network:
+    driver: bridge
+
+volumes:
+  postgres_data:         # Persistent PostgreSQL data
+  whatsapp_auth_data:    # Persistent WhatsApp session (auth_info folder)
+
+services:
+
+  # ── PostgreSQL ──────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    container_name: crm_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:       ${POSTGRES_DB:-crm_whatsapp_db}
+      POSTGRES_USER:     ${POSTGRES_USER:-crm_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD env var is required}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    # DO NOT expose 5432 publicly — internal network only
+    expose:
+      - "5432"
+    networks:
+      - crm_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-crm_user} -d ${POSTGRES_DB:-crm_whatsapp_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  # ── Backend (FastAPI) ───────────────────────────────────────────────────────
+  backend:
+    build: ./backend
+    container_name: crm_backend
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env
+    environment:
+      # Override localhost values from .env with Docker service names
+      DATABASE_URL:         postgresql://${POSTGRES_USER:-crm_user}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-crm_whatsapp_db}
+      WHATSAPP_BRIDGE_URL:  http://whatsapp-bridge:3001
+      # Allow frontend origin (EC2 IP or domain) for CORS
+      CORS_ORIGINS:         '["http://${EC2_PUBLIC_IP:-localhost}", "http://localhost"]'
+      # NOTE: WHATSAPP_VERIFY_TOKEN, WHATSAPP_APP_SECRET, WHATSAPP_CLOUD_ACCESS_TOKEN,
+      # and WHATSAPP_PHONE_NUMBER_ID are intentionally NOT listed here.
+      # They are loaded exclusively from env_file: ./backend/.env above.
+      # Adding them here with ${VAR:-} syntax would cause Docker to override the
+      # env_file values with empty strings whenever the host shell lacks these vars.
+    # DO NOT expose 8000 publicly — Nginx proxies /api/ internally
+    expose:
+      - "8000"
+    volumes:
+      # Persist RAG knowledge base assets (PDFs, FAISS indexes) outside the image
+      - ./backend/knowledge_store:/app/knowledge_store
+      # Persist pre-downloaded ML embedding models across restarts
+      - ./backend/models:/app/models
+    networks:
+      - crm_network
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # ── WhatsApp Bridge (Baileys) ───────────────────────────────────────────────
+  whatsapp-bridge:
+    build: ./whatsapp-bridge
+    container_name: crm_whatsapp_bridge
+    restart: unless-stopped
+    env_file:
+      - ./whatsapp-bridge/.env
+    environment:
+      # Override localhost backend URL with Docker service name
+      BACKEND_URL: http://backend:8000
+      NODE_ENV:    production
+    # DO NOT expose 3001 publicly — backend calls it internally
+    expose:
+      - "3001"
+    volumes:
+      - whatsapp_auth_data:/app/auth_info
+    networks:
+      - crm_network
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # ── Frontend (React → Nginx) ────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        # React bakes env vars at BUILD time — must be the public EC2 IP/domain
+        # /api/ and /ws are proxied by nginx.conf internally (no need for port)
+        REACT_APP_API_URL: http://${EC2_PUBLIC_IP:-localhost}
+        REACT_APP_WS_URL:  ws://${EC2_PUBLIC_IP:-localhost}/ws
+    container_name: crm_frontend
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      # Let's Encrypt TLS certificate (read-only bind-mount from EC2 host).
+      # We mount the FULL /etc/letsencrypt (not just live/) because certbot's
+      # live/ directory contains symlinks into archive/, and Docker bind-mounts
+      # do NOT resolve symlinks across mount boundaries — mounting only live/
+      # would give nginx broken symlinks and fail to load the certificate.
+      # Inside the container the cert is accessible at:
+      #   /etc/nginx/ssl/live/100.56.188.173.nip.io/fullchain.pem
+      #   /etc/nginx/ssl/live/100.56.188.173.nip.io/privkey.pem
+      - /etc/letsencrypt:/etc/nginx/ssl:ro
+    networks:
+      - crm_network
+    depends_on:
+      - backend

@@ -1,0 +1,70 @@
+Dear {{lead_name}},
+Dated on: {{send_date}}
+
+slogans [ "Unemployment ends where skills begin — Data Analytics is the bridge."
+"Arise, learn, and build the career you deserve."
+"Take one skill. Master it. Let it transform your life."
+"Strength comes from learning, confidence comes from action."
+"A focused mind and the right skills can change destiny."
+"The power to rebuild your future is already within you."
+"Great careers are built by people who refuse to stop learning."
+"Believe in your growth. The industry will believe in you."
+"The moment you decide to grow, your future begins to change." ]
+
+Thank you for connecting with Analytics Avenue.
+
+I wanted to personally follow up regarding your interest in our Data Engineering + Generative AI Mentorship Program.
+
+At Analytics Avenue, we are a team of Data Scientists, Data Engineers, and AI Developers across leading MNCs. Over the past year, we have empowered 1,000+ professionals to build industry-ready portfolios and transition into successful Data & AI careers.
+
+Our team's expertise spans industries such as finance, healthcare, marketing, supply chain, semiconductors, retail, education, and asset management.
+
+What You'll Gain:
+• Rebuild Real-Time Industry Projects Used by Companies
+• 1-Month Internship with Practical Experience
+• 1:1 Mentorship from Senior Data Scientists
+• Placement & Career Transition Support
+• Data Engineering + Generative AI Exposure
+• Portfolio-Ready Real-Time Projects
+
+AWARENESS: LINK
+
+How We Help You Build a Career in Data Engineering + GenAI
+
+Module 1 – From Fresher to Job-Ready Professional (90 Days)
+No experience? We help you build real project experience, internship exposure, and interview confidence to start your career.
+
+Module 2 – Switch Your Career into Data & AI (90 Days)
+Designed for working professionals who want to transition into high-growth Data Engineering & Generative AI roles.
+
+Module 3 – Placement-Focused Interview Mastery (60 Days)
+Already learned Data Analytics elsewhere? We help you crack interviews with practical revision, mock interviews, and placement-driven preparation.
+
+Call to Action:
+To proceed further, write in detail about your profile by completing the fields below.
+*Note: Please reply using the "Reply All" option so our team can assist you efficiently.*
+
+Name:
+Qualification:
+Passed Out Year:
+Contact number:
+Whatsapp Number:
+Status: Fresher / Experienced / Unemployed
+Time and Date: To set up the discussion.
+Detailed Note about your profile:
+*Note: Please describe your career goals, current skill level, preferred domain, and what you expect from our Data Science team so that we can provide personalized guidance.*
+
+Resources Shared for Your Reference
+• 📄 Nationwide GenAI Program Brochure – https://edtech.analyticsavenue.in/assets/broucher/nationwide%20program%20Brouchure.pdf
+• LinkedIn Profile of Data Scientist – Subramani
+• Visit Analytics Avenue to explore our programs, alumni success stories, and career outcomes.
+
+We look forward to understanding your career goals and helping you build a personalized roadmap toward a successful career in Data Engineering and Generative AI.
+
+Warm Regards,
+
+Analytics Avenue Team
+Empowering Careers with Data, AI & Innovation
+
+Email Support: support@analyticsavenue.in
+WhatsApp Support: +91 75502 79838

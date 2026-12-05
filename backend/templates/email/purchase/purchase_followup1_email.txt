@@ -1,0 +1,49 @@
+Dear {{First Name}},
+
+Date: {{Date}}
+
+Thank you for attending your one-to-one consultation session with our Senior Data Scientist Team.
+
+Based on your profile, our expert panel has prepared a Personalized Data Prescription to help you build a successful career in Data Engineering & Generative AI.
+
+We have now started allocating batches, mentors, project coordinators, and onboarding support for the upcoming batch. Once your enrollment is confirmed, your seat and mentor allocation will be reserved.
+
+Meet Your Expert Mentors:
+• Subramani — Senior Data Scientist & Project Head (8+ Years – LatentView Analytics & Cognizant)
+• Nishanth — Senior Data Engineer (8+ Years – LatentView Analytics)
+• Kalaivani — Senior Data Engineer (8+ Years – Ford)
+• Bala — Senior Data Scientist & Placement Head (8+ Years – Tiger Analytics)
+• Kishore — Senior Data Scientist & Project Coordinator (8+ Years – Deloitte)
+• Prasanna — Senior BI Developer & Project Coordinator (3+ Years – LatentView Analytics)
+• Achyuth — Data Scientist & Project Coordinator (3+ Years – Cognizant)
+• Vibinraj — Business Analyst & Onboarding Specialist (Analytics Avenue)
+• Rizwan — Research Scholar – IIT Kharagpur (Healthcare & Bio Research)
+
+Our mentors and project coordinators will support you throughout your learning, projects, and placement journey.
+
+Program Benefits:
+✓ 90-Day Placement Planner — Structured roadmap for career transition with placement support.
+✓ Technical Training — SQL, Python, Power BI, Excel, Statistics, Cloud, Data Engineering & Generative AI.
+✓ Industry Projects — Hands-on projects to build a strong portfolio.
+✓ Placement Assistance — Resume building, mock interviews, internal & external hiring support.
+✓ Live + Recorded Learning — Weekend live classes with lifetime access to recordings and learning materials.
+✓ Expert Mentorship — Weekly guidance and progress reviews from industry professionals.
+✓ Research Certificate — 6-Month R&D Experience Certificate upon completion.
+✓ Referral Rewards — Earn ₹2,000 for every successful referral.
+
+Payment Details:
+UPI ID: aard@uco
+Razorpay Link: https://pages.razorpay.com/feelink
+
+Once the payment is completed, kindly share the confirmation screenshot for verification.
+
+Hear From Our Learners:
+• Testimonial 1: Watch here → https://www.instagram.com/reel/DNOB8GbpdN-/
+• Testimonial 2: Watch here → https://www.instagram.com/reel/DM79YoCJj9p/
+
+We are excited to support you in building a successful career in the Data & AI industry.
+
+Best Regards,
+Team Analytics Avenue
+
+Transform Skills into Successful Careers.

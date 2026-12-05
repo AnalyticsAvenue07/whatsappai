@@ -1,0 +1,33 @@
+Dear {{First Name}},
+
+Dated on: {{Insert Date}}
+
+“Action is the foundational key to all success.”
+
+Hope you are doing well. We are following up regarding your 1-on-1 consultation session with our Senior Data Scientist team.
+
+As consultation slots for the upcoming batch are filling up quickly, we want to ensure you receive dedicated guidance from our lead mentors before allocations close.
+
+During This 1-on-1 Session, We Will Review
+
+✓  Comprehensive evaluation of your background & career goals
+✓  Tailored Data Engineering & Generative AI project track mapping
+✓  Real-time enterprise implementation & internship framework
+✓  Placement roadmap and interview readiness strategy
+
+Before attending the session, kindly watch our Podcast Playlist on your Laptop/Desktop for a better understanding of the program structure and career roadmap.
+
+🎧 Podcast Playlist: Watch here → https://www.youtube.com/watch?v=nk6Lx6vqApk&list=PLIwLItohWYlf0cJZjdFD476RDwEmOJz2h
+📄 Brochure: Nationwide GenAI Program Brochure → https://edtech.analyticsavenue.in/assets/broucher/nationwide%20program%20Brouchure.pdf
+
+Contact Information
+Email: support@analyticsavenue.in
+Website: analyticsavenue.in
+WhatsApp: +91 75502 79838
+
+Kindly reply with your convenient timing so we can schedule your Google Meet consultation session.
+
+Best Regards,
+Team Analytics Avenue
+
+Transform Skills into Successful Careers.

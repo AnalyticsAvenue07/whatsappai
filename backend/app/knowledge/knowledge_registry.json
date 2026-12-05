@@ -1,0 +1,34 @@
+{
+  "organization": {
+    "collection": "organization",
+    "folder_name": "Organisation Details",
+    "embedding": "BAAI/bge-m3",
+    "chunking": "hierarchical",
+    "max_tokens": 350,
+    "overlap": 20
+  },
+  "faq": {
+    "collection": "faq",
+    "folder_name": "Faq",
+    "embedding": "BAAI/bge-m3",
+    "chunking": "faq_independent",
+    "max_tokens": 450,
+    "overlap": 0
+  },
+  "email": {
+    "collection": "email",
+    "folder_name": "Email Template",
+    "embedding": "BAAI/bge-m3",
+    "chunking": "email_template",
+    "max_tokens": 450,
+    "overlap": 0
+  },
+  "whatsapp": {
+    "collection": "whatsapp",
+    "folder_name": "Whatsapp Template",
+    "embedding": "BAAI/bge-m3",
+    "chunking": "whatsapp_template",
+    "max_tokens": 450,
+    "overlap": 0
+  }
+}

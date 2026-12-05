@@ -1,0 +1,48 @@
+{% extends "status/base_status.html" %}
+
+{% block content %}
+<p style="margin:0 0 16px 0; font-size:16px; color:#14335C;">Dear <strong>{{ first_name | default('Learner', true) }}</strong>,</p>
+
+<p style="margin:0 0 16px 0; font-size:15px; line-height:1.6; color:#333333;">
+  Thank you for reaching out and taking the first step toward transforming your career with <strong>Analytics Avenue</strong>.
+</p>
+
+<p style="margin:0 0 16px 0; font-size:15px; line-height:1.6; color:#333333;">
+  Our programs are designed with IJISRT-grade academic rigor and industry-aligned depth, curated by Chief Data Scientists and Senior Engineering Leaders. Whether your goal is <strong>Data Engineering, Business Intelligence, or Generative AI</strong>, our hands-on, mentor-led curriculum is structured to help you build enterprise-grade, portfolio-ready capabilities from day one.
+</p>
+
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:20px 0; background-color:#F8FAFC; border-left:4px solid #3AB8E0; border-radius:4px;">
+  <tr>
+    <td style="padding:16px 20px;">
+      <p style="margin:0 0 10px 0; font-size:15px; font-weight:700; color:#14335C;">What Happens Next:</p>
+      <ul style="margin:0; padding-left:20px; font-size:14px; line-height:1.7; color:#444444;">
+        <li><strong>Profile Review:</strong> Our academic advisory panel reviews your professional background and learning objectives.</li>
+        <li><strong>Counselor Discussion:</strong> A dedicated program counselor will contact you shortly to understand your experience and clarify program specializations.</li>
+        <li><strong>Custom Roadmap:</strong> We will help chart a clear, outcome-focused roadmap tailored to your target industry roles.</li>
+      </ul>
+    </td>
+  </tr>
+</table>
+
+<div style="text-align:center; margin:30px 0 20px 0;">
+  <!--[if mso]>
+  <v:roundrect xmlns:v="urn:schemas-microsoft-com:vml" xmlns:w="urn:schemas-microsoft-com:office:word" href="{{ cta_url | default('https://analyticsavenue.in', true) }}" style="height:44px;v-text-anchor:middle;width:240px;" arcsize="12%" stroke="f" fillcolor="#14335C">
+    <w:anchorlock/>
+    <center style="color:#ffffff;font-family:sans-serif;font-size:15px;font-weight:bold;">{{ cta_text | default('Explore the Curriculum', true) }}</center>
+  </v:roundrect>
+  <![endif]-->
+  <!--[if !mso]><!-- -->
+  <a href="{{ cta_url | default('https://analyticsavenue.in', true) }}" class="cta-btn" style="background-color:#14335C; color:#FFFFFF; padding:13px 28px; border-radius:6px; text-decoration:none; font-weight:700; font-size:15px; display:inline-block; letter-spacing:0.3px; box-shadow:0 2px 6px rgba(20,51,92,0.2);">
+    {{ cta_text | default('Explore the Curriculum', true) }}
+  </a>
+  <!--<![endif]-->
+</div>
+
+<p style="margin:20px 0 0 0; font-size:14.5px; line-height:1.6; color:#555555;">
+  We look forward to connecting with you soon.
+</p>
+<p style="margin:12px 0 0 0; font-size:14.5px; color:#333333;">
+  Best Regards,<br>
+  <strong style="color:#14335C;">Team Analytics Avenue</strong>
+</p>
+{% endblock %}

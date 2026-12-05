@@ -1,0 +1,71 @@
+{% extends "status/base_status.html" %}
+
+{% block content %}
+<p style="margin:0 0 16px 0; font-size:16px; color:#14335C;">Dear <strong>{{ first_name | default('Learner', true) }}</strong>,</p>
+
+<p style="margin:0 0 16px 0; font-size:15px; line-height:1.6; color:#333333;">
+  Your 1-on-1 Program Walkthrough and Career Roadmapping session with <strong>Analytics Avenue</strong> has been confirmed!
+</p>
+
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:20px 0; background-color:#F8FAFC; border:1px solid #E2E8F0; border-left:4px solid #3AB8E0; border-radius:6px;">
+  <tr>
+    <td style="padding:18px 20px;">
+      <p style="margin:0 0 10px 0; font-size:15px; font-weight:700; color:#14335C;">Session Overview:</p>
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="font-size:14px; color:#333333; line-height:1.7;">
+        <tr>
+          <td style="width:120px; font-weight:600; color:#555555; vertical-align:top; padding:4px 0;">Date & Time:</td>
+          <td style="padding:4px 0;">
+            {% if presentation_datetime %}
+              <strong>{{ presentation_datetime }}</strong>
+            {% else %}
+              <strong>As scheduled with your academic counselor</strong>
+            {% endif %}
+          </td>
+        </tr>
+        <tr>
+          <td style="font-weight:600; color:#555555; vertical-align:top; padding:4px 0;">Format:</td>
+          <td style="padding:4px 0;">Interactive 1-on-1 Online Consultation</td>
+        </tr>
+      </table>
+    </td>
+  </tr>
+</table>
+
+<p style="margin:0 0 12px 0; font-size:15px; font-weight:700; color:#14335C;">What Will Be Covered:</p>
+<ul style="margin:0 0 20px 0; padding-left:20px; font-size:14px; line-height:1.7; color:#444444;">
+  <li><strong>Curriculum Depth:</strong> Deep-dive into Cloud Data Engineering, LLM / Generative AI engineering, and BI pipelines.</li>
+  <li><strong>Live Project Ecosystem:</strong> Demonstration of enterprise lab environments and LMS project repositories.</li>
+  <li><strong>Career Roadmap:</strong> Personalized strategy mapping your background to target job descriptions.</li>
+  <li><strong>Live Q&A:</strong> Dedicated time to address your questions on batch timings, mentor access, and placement support.</li>
+</ul>
+
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:20px 0; background-color:#EFF6FF; border-radius:6px;">
+  <tr>
+    <td style="padding:14px 18px; font-size:13.5px; color:#1E40AF; line-height:1.6;">
+      💡 <strong>Preparation Tip:</strong> Keep your resume or LinkedIn profile handy, along with any specific questions you have about transitioning into your target roles.
+    </td>
+  </tr>
+</table>
+
+<div style="text-align:center; margin:28px 0 24px 0;">
+  <!--[if mso]>
+  <v:roundrect xmlns:v="urn:schemas-microsoft-com:vml" xmlns:w="urn:schemas-microsoft-com:office:word" href="{{ cta_url | default('https://analyticsavenue.in', true) }}" style="height:44px;v-text-anchor:middle;width:240px;" arcsize="12%" stroke="f" fillcolor="#14335C">
+    <w:anchorlock/>
+    <center style="color:#ffffff;font-family:sans-serif;font-size:15px;font-weight:bold;">{{ cta_text | default('Prepare for Your Session', true) }}</center>
+  </v:roundrect>
+  <![endif]-->
+  <!--[if !mso]><!-- -->
+  <a href="{{ cta_url | default('https://analyticsavenue.in', true) }}" class="cta-btn" style="background-color:#14335C; color:#FFFFFF; padding:13px 28px; border-radius:6px; text-decoration:none; font-weight:700; font-size:15px; display:inline-block; letter-spacing:0.3px; box-shadow:0 2px 6px rgba(20,51,92,0.2);">
+    {{ cta_text | default('Prepare for Your Session', true) }}
+  </a>
+  <!--<![endif]-->
+</div>
+
+<p style="margin:20px 0 0 0; font-size:14.5px; line-height:1.6; color:#555555;">
+  We look forward to an insightful session.
+</p>
+<p style="margin:12px 0 0 0; font-size:14.5px; color:#333333;">
+  Best Regards,<br>
+  <strong style="color:#14335C;">Team Analytics Avenue</strong>
+</p>
+{% endblock %}

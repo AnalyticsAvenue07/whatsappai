@@ -1,0 +1,892 @@
+"""
+TeleCRM Lead Sync Scheduler — Polling Loop.
+
+Runs every TELECRM_PULL_INTERVAL_SECONDS seconds to fetch new/updated leads
+from TeleCRM Sync API and process them.
+
+Architecture:
+  - Asyncio-based background task
+  - Graceful start/stop via lifespan
+  - Exponential backoff on consecutive failures
+  - In-memory health status for /telecrm/status endpoint
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import traceback
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Optional
+
+from app import crud, models
+from app.config import settings
+from app.database import SessionLocal
+from app.services.telecrm_service import TeleCRMSyncService, NormalisedLead
+from app.utils.comm_utils import mask_phone, mask_email
+from app.websocket_manager import manager
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Lead Sync Scheduler
+# ---------------------------------------------------------------------------
+
+class LeadSyncScheduler:
+    """
+    Background scheduler that polls TeleCRM Sync API for new leads.
+
+    Methods:
+      - start() → Start the background polling loop
+      - stop() → Gracefully stop the loop
+      - get_sync_status() → Return health metrics for /telecrm/status endpoint
+    """
+
+    def __init__(self) -> None:
+        self._task: Optional[asyncio.Task] = None
+        self._stop_event: asyncio.Event = asyncio.Event()
+        self._telecrm_service: TeleCRMSyncService = TeleCRMSyncService()
+
+        polling_enabled = getattr(settings, "TELECRM_POLLING_ENABLED", False)
+        # Health state for /telecrm/status endpoint
+        self._sync_health: Dict = {
+            "scheduler_running": False,
+            "polling_enabled": polling_enabled,
+            "polling_status": "ENABLED" if polling_enabled else "DISABLED_BY_CONFIG",
+            "status_message": (
+                "TeleCRM polling is active"
+                if polling_enabled
+                else "TeleCRM polling is paused by configuration (TELECRM_POLLING_ENABLED=false)"
+            ),
+            "last_sync_time": None,
+            "last_successful_sync": None,
+            "total_leads_fetched": 0,
+            "new_leads_found": 0,
+            "last_processed_lead": None,
+            "sync_errors": [],
+            "consecutive_errors": 0,
+            "sync_interval_seconds": settings.TELECRM_PULL_INTERVAL_SECONDS,
+        }
+
+    async def start(self) -> None:
+        """Start the background polling loop."""
+        if not getattr(settings, "TELECRM_POLLING_ENABLED", False):
+            logger.warning(
+                "SCHEDULER_START_ABORTED | TeleCRM polling is disabled by configuration (TELECRM_POLLING_ENABLED=false)"
+            )
+            self._sync_health["scheduler_running"] = False
+            self._sync_health["polling_enabled"] = False
+            self._sync_health["polling_status"] = "DISABLED_BY_CONFIG"
+            self._sync_health["status_message"] = (
+                "TeleCRM polling is paused by configuration (TELECRM_POLLING_ENABLED=false)"
+            )
+            return
+
+        if self._task is not None and not self._task.done():
+            logger.warning("SCHEDULER_ALREADY_RUNNING | skipping start()")
+            return
+
+        logger.info(
+            f"SCHEDULER_STARTING | "
+            f"interval={settings.TELECRM_PULL_INTERVAL_SECONDS}s | "
+            f"lookback={settings.TELECRM_SYNC_LOOKBACK_MINUTES}m"
+        )
+
+        self._stop_event.clear()
+        self._task = asyncio.create_task(self._sync_loop())
+        self._sync_health["scheduler_running"] = True
+        self._sync_health["polling_enabled"] = True
+        self._sync_health["polling_status"] = "ENABLED"
+        self._sync_health["status_message"] = "TeleCRM polling is active"
+
+        logger.info("SCHEDULER_STARTED ✅")
+
+    async def stop(self) -> None:
+        """Gracefully stop the polling loop."""
+        if self._task is None or self._task.done():
+            logger.warning("SCHEDULER_NOT_RUNNING | nothing to stop")
+            return
+
+        logger.info("SCHEDULER_STOPPING...")
+
+        self._stop_event.set()
+        await self._task
+        self._sync_health["scheduler_running"] = False
+        polling_enabled = getattr(settings, "TELECRM_POLLING_ENABLED", False)
+        if not polling_enabled:
+            self._sync_health["polling_status"] = "DISABLED_BY_CONFIG"
+            self._sync_health["status_message"] = (
+                "TeleCRM polling is paused by configuration (TELECRM_POLLING_ENABLED=false)"
+            )
+        else:
+            self._sync_health["polling_status"] = "STOPPED"
+            self._sync_health["status_message"] = "TeleCRM polling scheduler stopped"
+
+        logger.info("SCHEDULER_STOPPED ✅")
+
+    def get_sync_status(self) -> Dict:
+        """Return current sync health status."""
+        polling_enabled = getattr(settings, "TELECRM_POLLING_ENABLED", False)
+        is_running = self._task is not None and not self._task.done()
+
+        if not polling_enabled:
+            polling_status = "DISABLED_BY_CONFIG"
+            status_message = "TeleCRM polling is paused by configuration (TELECRM_POLLING_ENABLED=false)"
+        elif is_running:
+            polling_status = "ENABLED"
+            status_message = "TeleCRM polling is active"
+        else:
+            polling_status = "STOPPED"
+            status_message = "TeleCRM polling scheduler stopped"
+
+        return {
+            **self._sync_health,
+            "scheduler_running": is_running,
+            "polling_enabled": polling_enabled,
+            "polling_status": polling_status,
+            "status_message": status_message,
+            "sync_errors": self._sync_health["sync_errors"][-10:],  # Last 10 errors
+        }
+
+    async def _sync_loop(self) -> None:
+        """Main polling loop — runs every TELECRM_PULL_INTERVAL_SECONDS."""
+        # On first boot, look back TELECRM_SYNC_LOOKBACK_MINUTES
+        since_timestamp = datetime.now(tz=timezone.utc) - timedelta(
+            minutes=settings.TELECRM_SYNC_LOOKBACK_MINUTES
+        )
+
+        while not self._stop_event.is_set():
+            if not getattr(settings, "TELECRM_POLLING_ENABLED", False):
+                self._sync_health["scheduler_running"] = False
+                self._sync_health["polling_enabled"] = False
+                self._sync_health["polling_status"] = "DISABLED_BY_CONFIG"
+                self._sync_health["status_message"] = (
+                    "TeleCRM polling is paused by configuration (TELECRM_POLLING_ENABLED=false)"
+                )
+                logger.warning(
+                    "SCHEDULER_POLL_PAUSED | TeleCRM polling is disabled by configuration (TELECRM_POLLING_ENABLED=false). Loop idling."
+                )
+                try:
+                    await asyncio.wait_for(
+                        self._stop_event.wait(),
+                        timeout=settings.TELECRM_PULL_INTERVAL_SECONDS,
+                    )
+                except asyncio.TimeoutError:
+                    pass
+                continue
+
+            cycle_start = datetime.now(tz=timezone.utc)
+            try:
+                previous_success = self._sync_health.get("last_successful_sync")
+                await self._sync_cycle(since_timestamp)
+                current_success = self._sync_health.get("last_successful_sync")
+
+                # Advance only if this cycle recorded a successful completion.
+                if current_success and current_success != previous_success:
+                    # Keep an overlap so delayed TeleCRM indexing does not
+                    # cause leads to be missed between polling cycles.
+                    since_timestamp = cycle_start - timedelta(minutes=5)
+            except Exception:
+                logger.error(
+                    "SCHEDULER_CYCLE_EXCEPTION:\n" + traceback.format_exc()
+                )
+                self._sync_health["consecutive_errors"] += 1
+                self._sync_health["sync_errors"].append({
+                    "timestamp": datetime.now(tz=timezone.utc).isoformat(),
+                    "error": traceback.format_exc()[:500],
+                })
+
+            # Sleep until next cycle
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(),
+                    timeout=settings.TELECRM_PULL_INTERVAL_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                pass  # Normal timeout — continue to next cycle
+
+        logger.info("SCHEDULER_LOOP_EXITED")
+
+    async def _sync_cycle(self, since_timestamp: datetime) -> None:
+        """Single sync cycle — fetch and process leads with Initial Sync Detection."""
+        if not getattr(settings, "TELECRM_POLLING_ENABLED", False):
+            self._sync_health["polling_enabled"] = False
+            self._sync_health["polling_status"] = "DISABLED_BY_CONFIG"
+            self._sync_health["status_message"] = (
+                "TeleCRM polling is paused by configuration (TELECRM_POLLING_ENABLED=false)"
+            )
+            logger.warning(
+                "TELECRM_SYNC_CYCLE_ABORTED | TeleCRM polling is disabled by configuration (TELECRM_POLLING_ENABLED=false). No records fetched."
+            )
+            return
+
+        import hashlib
+        self._sync_health["last_sync_time"] = datetime.now(tz=timezone.utc).isoformat()
+
+        logger.info(
+            f"TELECRM_POLL_START | since={since_timestamp.isoformat()}"
+        )
+
+        # Check Initial Synchronization / Historical Import Mode
+        db = SessionLocal()
+        is_historical_mode = False
+        token_hash = hashlib.sha256((settings.TELECRM_ACCESS_TOKEN or "").encode()).hexdigest()
+        enterprise_hash = hashlib.sha256((settings.TELECRM_ENTERPRISE_ID or "").encode()).hexdigest()
+        sync_state = None
+        try:
+            sync_state = db.query(models.TeleCRMSyncState).filter(models.TeleCRMSyncState.id == 1).first()
+            if not sync_state:
+                sync_state = models.TeleCRMSyncState(id=1, token_hash=token_hash, enterprise_hash=enterprise_hash, initial_sync_completed=False)
+                db.add(sync_state)
+                db.commit()
+                db.refresh(sync_state)
+
+            total_local_leads = db.query(models.Lead).count()
+
+            # Initial sync triggers if not completed yet, or token changed, or enterprise changed, or DB empty
+            token_changed = sync_state.token_hash != token_hash
+            enterprise_changed = getattr(sync_state, "enterprise_hash", None) != enterprise_hash
+            if not sync_state.initial_sync_completed or enterprise_changed or total_local_leads == 0:
+                is_historical_mode = True
+                crud.set_sync_lock_state(db, "INITIAL_IMPORT_LOCK")
+                logger.info(
+                    f"INITIAL_SYNC_DETECTED | "
+                    f"initial_sync_completed={sync_state.initial_sync_completed} | "
+                    f"token_changed={token_changed} | "
+                    f"enterprise_changed={enterprise_changed} | "
+                    f"local_leads={total_local_leads} | lock_state=INITIAL_IMPORT_LOCK"
+                )
+                logger.info("HISTORICAL_IMPORT_MODE_ENABLED | skipping automated greetings for initial import batch")
+        finally:
+            db.close()
+
+        # Fetch a bounded number of pages with a time overlap.
+        # The DB resolver below remains responsible for deduplication.
+        leads_by_id = {}
+        max_pages = 3
+        for page in range(1, max_pages + 1):
+            page_leads = await self._telecrm_service.get_recent_leads(
+                since_timestamp=since_timestamp,
+                page=page,
+            )
+            for item in page_leads:
+                if item.lead_id:
+                    leads_by_id[item.lead_id] = item
+
+            # Continue through the bounded page window even when a page
+            # has no eligible records; later pages may contain recent leads.
+
+        leads = list(leads_by_id.values())
+        logger.info(
+            f"TELECRM_DISCOVERY_COMPLETE | pages_checked={max_pages} | "
+            f"unique_eligible={len(leads)} | overlap_minutes=5"
+        )
+
+        self._sync_health["total_leads_fetched"] += len(leads)
+
+        # Large Lead Import logging (historical protection only applies during initial watermark sync)
+        historical_import_threshold = int(os.getenv("HISTORICAL_IMPORT_THRESHOLD", "500"))
+        if len(leads) >= historical_import_threshold and not is_historical_mode:
+            logger.info(
+                f"LARGE_LEAD_BATCH_DETECTED | batch_size={len(leads)} | threshold={historical_import_threshold} | "
+                "processing fresh live leads normally via queue"
+            )
+
+        if not leads:
+            logger.info("TELECRM_POLL_COMPLETE | new_leads=0")
+            if is_historical_mode:
+                db = SessionLocal()
+                try:
+                    state = db.query(models.TeleCRMSyncState).filter(models.TeleCRMSyncState.id == 1).first()
+                    if state:
+                        state.initial_sync_completed = True
+                        state.token_hash = token_hash
+                        state.enterprise_hash = enterprise_hash
+                        db.commit()
+                finally:
+                    db.close()
+
+            self._sync_health["last_successful_sync"] = datetime.now(tz=timezone.utc).isoformat()
+            self._sync_health["consecutive_errors"] = 0
+            return
+
+        # Process each lead
+        new_count = 0
+        imported_historical_count = 0
+        for lead in leads:
+            try:
+                is_new = await self._process_lead(lead, is_historical_mode=is_historical_mode)
+                if is_new:
+                    new_count += 1
+                    if is_historical_mode:
+                        imported_historical_count += 1
+            except Exception:
+                logger.error(
+                    f"LEAD_PROCESS_ERROR | lead_id={lead.lead_id}\n"
+                    + traceback.format_exc()
+                )
+
+        if is_historical_mode:
+            logger.info(
+                f"HISTORICAL_LEADS_IMPORTED | total_imported={imported_historical_count} | "
+                f"skipped_communication=True"
+            )
+            db = SessionLocal()
+            try:
+                state = db.query(models.TeleCRMSyncState).filter(models.TeleCRMSyncState.id == 1).first()
+                if state:
+                    state.initial_sync_completed = True
+                    state.lock_state = "LIVE_MODE"
+                    state.token_hash = token_hash
+                    state.enterprise_hash = enterprise_hash
+                    db.commit()
+                # WATERMARK-1: Write immutable sync completion timestamp exactly once
+                crud.set_initial_sync_completed_at(db)
+                logger.info(
+                    f"INITIAL_SYNC_WATERMARK_SET | lock_state=LIVE_MODE | "
+                    f"initial_sync_completed_at={db.query(models.TeleCRMSyncState).filter(models.TeleCRMSyncState.id == 1).first().initial_sync_completed_at}"
+                )
+            finally:
+                db.close()
+
+        logger.info(
+            f"TELECRM_POLL_SUCCESS | fetched={len(leads)} | new={new_count} | updated={len(leads) - new_count}"
+        )
+
+        self._sync_health["new_leads_found"] += new_count
+        self._sync_health["last_successful_sync"] = datetime.now(tz=timezone.utc).isoformat()
+        self._sync_health["consecutive_errors"] = 0
+
+        # Section 31: Audit for stalled customer intake across eligible fresh leads
+        self.audit_customer_intake()
+
+        if leads:
+            self._sync_health["last_processed_lead"] = leads[-1].lead_id
+
+    async def _process_lead(self, lead: NormalisedLead, is_historical_mode: bool = False) -> bool:
+        """
+        Process a single lead — insert or update in DB.
+
+        Returns True if lead is NEW, False if it already existed.
+        """
+        db = SessionLocal()
+        try:
+            norm_phone = None
+            if lead.phone:
+                from app.utils.comm_utils import normalize_phone
+                norm_phone = normalize_phone(lead.phone)
+
+            # TeleCRM records are identified by their immutable external ID.
+            # Do not merge a different TeleCRM record into a historical lead
+            # merely because their phone numbers match. Phone-based canonical
+            # resolution remains available to inbound WhatsApp handlers.
+            existing_lead = crud.get_lead_by_external_id(db, lead.lead_id)
+
+            now_utc = datetime.now(tz=timezone.utc)
+
+            if existing_lead:
+                existing_lead.last_seen_at = now_utc
+                if not existing_lead.first_seen_at:
+                    existing_lead.first_seen_at = existing_lead.created_at or now_utc
+                db.commit()
+
+                logger.info(
+                    f"LEAD_CLASSIFIED | lead_id={lead.lead_id} | classification=EXISTING_LEAD_UPDATE | "
+                    f"status={lead.status or 'Fresh Lead'}"
+                )
+                old_status = existing_lead.status or "Fresh"
+                new_status = lead.status or old_status
+                status_changed = (
+                    old_status.strip().lower() != new_status.strip().lower()
+                )
+
+                # Compare other fields to check if anything changed
+                is_changed = (
+                    existing_lead.name != lead.name or
+                    existing_lead.phone != lead.phone or
+                    existing_lead.email != lead.email or
+                    status_changed or
+                    existing_lead.source != lead.source or
+                    existing_lead.data != lead.raw_payload
+                )
+
+                if is_changed:
+                    # Lead already exists — update fields
+                    update_data = {
+                        "name": lead.name or existing_lead.name,
+                        "phone": lead.phone or existing_lead.phone,
+                        "email": lead.email or existing_lead.email,
+                        "source": lead.source or existing_lead.source,
+                        "data": lead.raw_payload,
+                    }
+
+                    crud.update_lead(db, existing_lead.id, update_data)
+
+                    logger.info(
+                        f"LEAD_UPDATED | lead_id={lead.lead_id} | name={lead.name} | status_changed={status_changed}"
+                    )
+
+                    # Trigger Status Automation Engine if status changed
+                    if status_changed:
+                        from app.services.status_automation_engine import StatusAutomationEngine
+                        StatusAutomationEngine.process_status_change(
+                            db,
+                            lead_id=existing_lead.id,
+                            new_status=new_status,
+                            source="telecrm",
+                        )
+
+                    # Broadcast WebSocket update
+                    await manager.send_lead_update(existing_lead.id, "updated", lead.to_dict())
+
+                    # Seed awareness sequence if lead has valid email and no sequence yet
+                    if update_data.get("email") and not getattr(existing_lead, "historical_import", False):
+                        try:
+                            from app.utils.comm_utils import validate_email
+                            if validate_email(update_data["email"]):
+                                crud.create_awareness_followup_sequence(
+                                    db,
+                                    lead_id=existing_lead.id,
+                                    lead_created_at=existing_lead.created_at or datetime.now(tz=timezone.utc),
+                                    window_start_hour=settings.AWARENESS_SEND_WINDOW_START_HOUR,
+                                    window_end_hour=settings.AWARENESS_SEND_WINDOW_END_HOUR,
+                                )
+                        except Exception:
+                            pass
+                else:
+                    logger.debug(
+                        f"LEAD_SYNC_SKIPPED_NO_CHANGES | lead_id={lead.lead_id}"
+                    )
+
+                # CANONICAL OUTREACH AUDIT & RECONCILIATION FOR EXISTING LEADS:
+                # TeleCRM poll is a continuous sync source. EXISTING_LEAD_UPDATE must not mean "do nothing".
+                # An existing local record whose status is Fresh or whose greeting was never sent must be served.
+                if getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False) and not getattr(existing_lead, "historical_import", False):
+                    try:
+                        import uuid
+                        exist_req_id = f"lc_ex_{uuid.uuid4().hex[:8]}"
+                        from app.services.greeting_service import (
+                            ensure_fresh_lead_greeting,
+                            enqueue_fresh_lead_greeting,
+                            GreetingDecision,
+                        )
+                        decision, ev, reason = ensure_fresh_lead_greeting(existing_lead, db)
+                        if decision in (GreetingDecision.SEND_NEW, GreetingDecision.RETRY_ELIGIBLE):
+                            logger.info(
+                                f"[{exist_req_id}] EXISTING_LEAD_GREETING_ELIGIBLE | lead_id={existing_lead.id} | "
+                                f"external_id={lead.lead_id} | decision={decision.value} | reason={reason}"
+                            )
+                            enqueue_fresh_lead_greeting(existing_lead, db, exist_req_id, decision, existing_event=ev)
+                        elif decision == GreetingDecision.ALREADY_DELIVERED:
+                            # Verify that 4 initial follow-up schedules exist; backfill if missing
+                            active_fus = (
+                                db.query(models.LeadFollowupSchedule)
+                                .filter(
+                                    models.LeadFollowupSchedule.lead_id == existing_lead.id,
+                                    models.LeadFollowupSchedule.followup_type.in_(["INITIAL_5M", "INITIAL_30M", "INITIAL_1H", "INITIAL_6H"]),
+                                )
+                                .all()
+                            )
+                            if not active_fus and existing_lead.greeting_delivered_at and not getattr(existing_lead, "initial_followup_sequence_stopped", False):
+                                from app.services.followup_scheduler import FollowupScheduler, get_followup_scheduler
+                                sched_count = FollowupScheduler.schedule_initial_followups(db, existing_lead.id, existing_lead.greeting_delivered_at, exist_req_id)
+                                if sched_count > 0:
+                                    logger.info(f"[{exist_req_id}] EXISTING_LEAD_FOLLOWUPS_BACKFILLED | lead_id={existing_lead.id} | count={sched_count}")
+                                    try:
+                                        get_followup_scheduler().wake()
+                                    except Exception:
+                                        pass
+                    except Exception as exist_rec_err:
+                        logger.error(f"EXISTING_LEAD_RECONCILE_ERROR | lead_id={existing_lead.id} | error={exist_rec_err}")
+
+                return False  # Not new
+
+            else:
+                import uuid
+                request_id = f"lc_{uuid.uuid4().hex[:12]}"
+                from app.schemas import LeadCreate
+
+                logger.info(f"[{request_id}] LEAD_RECEIVED | external_id={lead.lead_id} | name={lead.name} | phone={mask_phone(lead.phone)} | email={mask_email(lead.email)}")
+                logger.info(f"[{request_id}] LEAD_VALIDATED | lead_id={lead.lead_id} | is_valid=True")
+
+                # Authoritative Historical Lead Determination:
+                cutoff_str = getattr(settings, "FOLLOWUP_ACTIVATION_CUTOFF", "2026-08-26T17:00:00+05:30")
+                try:
+                    cutoff_dt = datetime.fromisoformat(cutoff_str)
+                    if cutoff_dt.tzinfo is None:
+                        cutoff_dt = cutoff_dt.replace(tzinfo=timezone.utc)
+                except Exception:
+                    cutoff_dt = datetime(2026, 8, 26, 11, 30, 0, tzinfo=timezone.utc)
+
+                lead_created = getattr(lead, "created_at", None)
+                if lead_created:
+                    if lead_created.tzinfo is None:
+                        lead_created = lead_created.replace(tzinfo=timezone.utc)
+                    created_before_cutoff = lead_created < cutoff_dt
+                else:
+                    created_before_cutoff = False
+
+                status_raw = str(lead.status or "").strip().lower()
+                fresh_statuses = {"", "fresh", "fresh lead", "new", "new lead"}
+                non_fresh_status = bool(status_raw and status_raw not in fresh_statuses)
+
+                is_historical = (
+                    is_historical_mode
+                    or (settings.INITIAL_SYNC_SKIP_COMMUNICATION and is_historical_mode)
+                    or created_before_cutoff
+                    or non_fresh_status
+                    or (crud.get_sync_lock_state(db) == "INITIAL_IMPORT_LOCK")
+                )
+
+                if is_historical:
+                    logger.info(
+                        f"[{request_id}] LEAD_CLASSIFIED | lead_id={lead.lead_id} | classification=HISTORICAL_LEAD | "
+                        f"status={lead.status or 'Fresh Lead'} | historical=True"
+                    )
+                    new_lead = crud.create_historical_lead(
+                        db,
+                        LeadCreate(
+                            lead_id=lead.lead_id,
+                            name=lead.name,
+                            phone=lead.phone,
+                            email=lead.email,
+                            status=lead.status,
+                            source=lead.source,
+                            data=lead.raw_payload,
+                        ),
+                    )
+                    logger.info(
+                        f"[{request_id}] LEAD_IMPORTED | lead_id={lead.lead_id} | name={lead.name} | "
+                        f"db_id={new_lead.id} | historical_import=True | communication_pending=False"
+                    )
+                    # Broadcast WebSocket NEW_LEAD_RECEIVED event
+                    await manager.send_new_lead_event(lead.to_dict())
+                    return True
+
+                logger.info(
+                    f"[{request_id}] LEAD_CLASSIFIED | lead_id={lead.lead_id} | classification=NEW_FRESH_LEAD | "
+                    f"status={lead.status or 'Fresh Lead'} | historical=False"
+                )
+                logger.info(f"[{request_id}] FRESH_LEAD_DETECTED | lead_id={lead.lead_id} | name={lead.name}")
+                logger.info(f"[{request_id}] FRESH_LEAD_ADMITTED | lead_id={lead.lead_id} | eligible_for_onboarding=True")
+
+                # New live lead — insert into DB with DB-first initial timeline event creation
+                new_lead = crud.create_lead(
+                    db,
+                    LeadCreate(
+                        lead_id=lead.lead_id,
+                        name=lead.name,
+                        phone=lead.phone,
+                        email=lead.email,
+                        status=lead.status,
+                        source=lead.source,
+                        data=lead.raw_payload,
+                    ),
+                )
+                new_lead.first_seen_at = now_utc
+                new_lead.last_seen_at = now_utc
+                db.commit()
+                db.refresh(new_lead)
+
+                logger.info(
+                    f"[{request_id}] LEAD_IMPORTED | lead_id={lead.lead_id} | name={lead.name} | "
+                    f"db_id={new_lead.id} | historical_import=False | communication_pending=True"
+                )
+
+                # Canonically enqueue welcome greeting to OutboundQueue (Lane A: CUSTOMER_META)
+                if (
+                    new_lead.phone
+                    and not getattr(new_lead, "historical_import", False)
+                    and getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False)
+                ):
+                    wa_event = None
+                    try:
+                        from app.models import CommunicationEvent
+                        from app.services.outbound_queue import get_outbound_queue, QueuePriority
+                        from app.services.knowledge_base import AvyKnowledgeProvider
+                        from app.utils.comm_utils import normalize_name
+
+                        wa_event = (
+                            db.query(CommunicationEvent)
+                            .filter(
+                                CommunicationEvent.lead_id == new_lead.id,
+                                CommunicationEvent.message_type == "WELCOME_WHATSAPP",
+                            )
+                            .order_by(CommunicationEvent.id.desc())
+                            .first()
+                        )
+
+                        tmpl_name = getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
+                        consultant_name = AvyKnowledgeProvider.get_consultant_name(new_lead.id) or "Lokha"
+                        candidate_name = normalize_name(new_lead.name) if new_lead.name else "there"
+                        tmpl_params = [candidate_name, consultant_name] if tmpl_name == "aa_freshlead_welcome_v1" else [consultant_name]
+
+                        event_id = wa_event.id if wa_event else None
+                        correlation_id = f"fresh_welcome_{new_lead.id}"
+                        idempotency_key = f"whatsapp:{new_lead.id}:greeting:{correlation_id}"
+
+                        logger.info(
+                            f"[{request_id}] CUSTOMER_INTAKE_DETECTED | lead_id={new_lead.id} | event_id={event_id} | "
+                            f"correlation_id={correlation_id} | idempotency_key={idempotency_key} | "
+                            f"queue_lane=CUSTOMER_WHATSAPP_META | message_type=WELCOME_WHATSAPP | recipient={new_lead.phone}"
+                        )
+                        logger.info(
+                            f"[{request_id}] CUSTOMER_GREETING_CREATED | lead_id={new_lead.id} | event_id={event_id} | "
+                            f"correlation_id={correlation_id} | idempotency_key={idempotency_key} | "
+                            f"queue_lane=CUSTOMER_WHATSAPP_META | message_type=WELCOME_WHATSAPP | recipient={new_lead.phone}"
+                        )
+
+                        payload = {
+                            "lead_id": new_lead.id,
+                            "phone": new_lead.phone,
+                            "recipient": new_lead.phone,
+                            "name": new_lead.name,
+                            "event_id": event_id,
+                            "message_type": "template",
+                            "welcome_whatsapp": True,
+                            "template_name": tmpl_name,
+                            "template_params": tmpl_params,
+                            "queue_lane": "CUSTOMER_WHATSAPP_META",
+                            "correlation_id": correlation_id,
+                            "idempotency_key": idempotency_key,
+                        }
+
+                        outbound_q = get_outbound_queue()
+                        enqueue_ok = outbound_q.push(
+                            "whatsapp",
+                            payload,
+                            correlation_id,
+                            priority=QueuePriority.WELCOME_WHATSAPP,
+                        )
+
+                        if enqueue_ok:
+                            logger.info(
+                                f"[{request_id}] CUSTOMER_GREETING_ENQUEUED | lead_id={new_lead.id} | event_id={event_id} | "
+                                f"correlation_id={correlation_id} | idempotency_key={idempotency_key} | "
+                                f"queue_lane=CUSTOMER_WHATSAPP_META | message_type=WELCOME_WHATSAPP | recipient={new_lead.phone}"
+                            )
+                            logger.info(
+                                f"[{request_id}] CUSTOMER_QUEUE_DEPTH | lead_id={new_lead.id} | "
+                                f"candidate_depth={outbound_q.get_candidate_queue_depth()} | "
+                                f"crm_depth={outbound_q.get_crm_queue_depth()} | total_depth={outbound_q.get_queue_depth()}"
+                            )
+                        else:
+                            logger.error(
+                                f"[{request_id}] CUSTOMER_GREETING_ENQUEUE_FAILED | lead_id={new_lead.id} | event_id={event_id} | "
+                                f"reason=push_returned_false"
+                            )
+                            if wa_event:
+                                wa_event.delivery_status = "QUEUE_ENQUEUE_FAILED"
+                                wa_event.failure_reason = "OutboundQueue.push rejected greeting enqueue"
+                                db.commit()
+                    except Exception as wa_enqueue_err:
+                        logger.error(f"[{request_id}] CUSTOMER_GREETING_ENQUEUE_EXCEPTION | lead_id={new_lead.id} | error={wa_enqueue_err}")
+                        if wa_event:
+                            try:
+                                wa_event.delivery_status = "QUEUE_ENQUEUE_FAILED"
+                                wa_event.failure_reason = f"OutboundQueue.push exception: {wa_enqueue_err}"
+                                db.commit()
+                            except Exception:
+                                pass
+
+                # Atomically enqueue new live lead for 5-minute paced WhatsApp group notification
+                try:
+                    from app.services.lead_notification_scheduler import get_lead_notification_scheduler
+                    get_lead_notification_scheduler().enqueue_notification_in_tx(db, new_lead, lead.raw_payload)
+                    db.commit()
+                except Exception as notif_enqueue_err:
+                    logger.error(f"[{request_id}] LEAD_GROUP_NOTIF_ENQUEUE_ERROR | lead_id={new_lead.lead_id} | error={notif_enqueue_err}")
+
+                # Broadcast WebSocket NEW_LEAD_RECEIVED event
+                await manager.send_new_lead_event(lead.to_dict())
+
+                # Trigger dedicated 3-minute email pacing scheduler for fresh welcome email
+                try:
+                    from app.services.email_pacing_scheduler import get_email_pacing_scheduler
+                    get_email_pacing_scheduler().enqueue_lead(new_lead.id, request_id)
+                except Exception as email_sched_err:
+                    logger.error(f"[{request_id}] EMAIL_PACING_ENQUEUE_ERROR | lead_id={new_lead.lead_id} | error={email_sched_err}")
+
+                # Seed 5-stage awareness email follow-up sequence
+                if new_lead.email:
+                    try:
+                        from app.utils.comm_utils import validate_email
+                        if validate_email(new_lead.email):
+                            crud.create_awareness_followup_sequence(
+                                db,
+                                lead_id=new_lead.id,
+                                lead_created_at=new_lead.created_at or datetime.now(tz=timezone.utc),
+                                window_start_hour=settings.AWARENESS_SEND_WINDOW_START_HOUR,
+                                window_end_hour=settings.AWARENESS_SEND_WINDOW_END_HOUR,
+                            )
+                            logger.info(f"[{request_id}] AWARENESS_SEQUENCE_SEEDED | lead_id={new_lead.lead_id} | db_id={new_lead.id}")
+                    except Exception as aw_sched_err:
+                        logger.error(f"[{request_id}] AWARENESS_SEQUENCE_SEED_ERROR | lead_id={new_lead.lead_id} | error={aw_sched_err}")
+
+                logger.info(
+                    f"[{request_id}] LEAD_INTAKE_SUCCESS | lead_id={new_lead.lead_id} | db_id={new_lead.id} | "
+                    "notification_enqueued_5min_fifo=True | greeting_enqueued_lane_a=True"
+                )
+                return True  # New lead
+
+
+
+
+        finally:
+            db.close()
+
+    def audit_customer_intake(self, db_audit=None):
+        """
+        Audits customer intake across eligible fresh leads.
+        Pre-reconcile audit -> keyset-paginated reconcile auto-heal -> post-reconcile audit.
+        Only emits CUSTOMER_INTAKE_STALLED if still stalled AFTER reconciliation.
+        """
+        if not getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
+            logger.debug("CUSTOMER_INTAKE_AUDIT_SKIPPED | outbound_automation_disabled")
+            return
+
+        own_db = False
+        if db_audit is None:
+            db_audit = SessionLocal()
+            own_db = True
+        try:
+            from app.models import Lead, CommunicationEvent, TeleCRMSyncState
+            from app.services.greeting_service import (
+                reconcile_fresh_lead_outreach_state,
+                count_fresh_lead_eligible,
+                audit_fresh_greeting_eligibility,
+            )
+            from app.services.outbound_queue import get_outbound_queue
+
+            # ── 1. Authoritative eligibility audit (emits FRESH_GREETING_ELIGIBILITY_AUDIT) ──
+            elig_audit = audit_fresh_greeting_eligibility(db_audit)
+            fresh_candidates = elig_audit["eligible"]
+            missing_greeting = elig_audit["missing"]
+
+            outbound_q = get_outbound_queue()
+            cand_depth = outbound_q.get_candidate_queue_depth()
+            cand_sent = getattr(outbound_q, "_customer_sent", 0)
+
+            queued_count = (
+                db_audit.query(CommunicationEvent)
+                .filter(
+                    CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "template"]),
+                    CommunicationEvent.delivery_status.in_(["QUEUED", "PROCESSING"])
+                )
+                .count()
+            )
+
+            # ── 2. Check if intake needs reconciliation auto-heal ─────────────
+            sync_state = db_audit.query(TeleCRMSyncState).filter(TeleCRMSyncState.id == 1).first()
+            if sync_state is None:
+                start_after_id = 0
+            else:
+                start_after_id = getattr(sync_state, "fresh_lead_reconcile_last_id", None) or 0
+
+            # Needs reconciliation if fresh candidates exist and greetings are missing or cursor is mid-cycle
+            needs_heal = fresh_candidates > 0 and (missing_greeting > 0 or start_after_id > 0)
+            result = None
+
+            if needs_heal:
+                logger.info(
+                    f"CUSTOMER_INTAKE_AUDIT_BEFORE_RECONCILE | eligible={fresh_candidates} | "
+                    f"missing={missing_greeting} | queued={queued_count} | queue_depth={cand_depth}"
+                )
+
+                BATCH_SIZE = 50  # bounded per-run, never changed to 1000
+
+                # ── Auto-heal with keyset-paginated reconcile ──────────────────
+                result = reconcile_fresh_lead_outreach_state(
+                    db=db_audit,
+                    batch_size=BATCH_SIZE,
+                    start_after_id=start_after_id,
+                )
+
+                # ── Persist cursor back to DB ──────────────────────────────────
+                new_cursor = result.get("last_processed_id", start_after_id)
+                has_more = result.get("has_more", False)
+                if not has_more:
+                    new_cursor = 0
+                    logger.info(
+                        f"FRESH_GREETING_RECONCILE_CYCLE_COMPLETE | "
+                        f"resetting cursor to 0 for next full pass"
+                    )
+
+                if sync_state is not None:
+                    sync_state.fresh_lead_reconcile_last_id = new_cursor
+                    try:
+                        db_audit.commit()
+                        logger.info(
+                            f"FRESH_GREETING_RECONCILE_CURSOR_SAVED | "
+                            f"new_cursor={new_cursor} | has_more={has_more}"
+                        )
+                    except Exception as cursor_err:
+                        logger.error(f"FRESH_GREETING_RECONCILE_CURSOR_SAVE_FAILED | error={cursor_err}")
+                        db_audit.rollback()
+
+                # ── 3. Post-reconciliation accounting ──────────────────────────
+                post_depth = outbound_q.get_candidate_queue_depth()
+                post_sent = getattr(outbound_q, "_customer_sent", 0)
+                post_queued = (
+                    db_audit.query(CommunicationEvent)
+                    .filter(
+                        CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "template"]),
+                        CommunicationEvent.delivery_status.in_(["QUEUED", "PROCESSING"])
+                    )
+                    .count()
+                )
+                post_elig = audit_fresh_greeting_eligibility(db_audit)
+                post_missing = post_elig["missing"]
+
+                logger.info(
+                    f"CUSTOMER_INTAKE_AUDIT_AFTER_RECONCILE | eligible={post_elig['eligible']} | "
+                    f"missing={post_missing} | queued={post_queued} | queue_depth={post_depth} | "
+                    f"enqueued_this_cycle={result.get('enqueued', 0)}"
+                )
+
+                # ── 4. Only emit CUSTOMER_INTAKE_STALLED if STILL stalled post-reconcile ──
+                if post_elig["eligible"] > 0 and post_missing > 0 and post_depth == 0 and post_sent == 0:
+                    sent_count = (
+                        db_audit.query(CommunicationEvent)
+                        .filter(
+                            CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "template"]),
+                            CommunicationEvent.delivery_status.in_(["SENT", "DELIVERED", "READ"])
+                        )
+                        .count()
+                    )
+                    delivered_count = (
+                        db_audit.query(CommunicationEvent)
+                        .filter(
+                            CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "template"]),
+                            CommunicationEvent.delivery_status.in_(["DELIVERED", "READ"])
+                        )
+                        .count()
+                    )
+                    logger.warning(
+                        f"CUSTOMER_INTAKE_STALLED | number_of_eligible_fresh_leads={post_elig['eligible']} | "
+                        f"number_missing_greeting={post_missing} | number_queued={post_queued} | "
+                        f"number_sent={sent_count} | number_delivered={delivered_count}"
+                    )
+
+            return result
+            return None
+        except Exception as audit_err:
+            logger.error(f"CUSTOMER_INTAKE_AUDIT_ERROR | error={audit_err}")
+            return None
+        finally:
+            if own_db:
+                db_audit.close()
+
+
+# Global singleton instance
+_scheduler: Optional[LeadSyncScheduler] = None
+
+
+def get_scheduler() -> LeadSyncScheduler:
+    """Get the global scheduler instance."""
+    global _scheduler
+    if _scheduler is None:
+        _scheduler = LeadSyncScheduler()
+    return _scheduler

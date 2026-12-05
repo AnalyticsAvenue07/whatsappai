@@ -1,0 +1,11 @@
+💬 *LEAD REPLIED*
+━━━━━━━━━━━━━━━━━━━━
+
+👤 *Name:*    {{lead_name}}
+📱 *Phone:*   {{lead_phone}}
+🕐 *Time:*    {{replied_at}}
+
+📝 *Message:*
+{{message_preview}}
+
+✅ AI Agent activated — conversation in progress.

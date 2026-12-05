@@ -1,0 +1,10 @@
+🔔 *NEW LEAD RECEIVED*
+━━━━━━━━━━━━━━━━━━━━
+
+👤 *Name:*      {{lead_name}}
+📱 *Phone:*     {{lead_phone}}
+📧 *Email:*     {{lead_email}}
+🌐 *Source:*    {{lead_source}}
+🕐 *Created:*   {{created_at}}
+
+📌 *Status:*    {{lead_status}}

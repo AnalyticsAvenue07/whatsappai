@@ -1,0 +1,56 @@
+{% extends "status/base_status.html" %}
+
+{% block content %}
+<p style="margin:0 0 16px 0; font-size:16px; color:#14335C;">Dear <strong>{{ first_name | default('Learner', true) }}</strong>,</p>
+
+<p style="margin:0 0 16px 0; font-size:15px; line-height:1.6; color:#333333;">
+  Thank you for taking the time to attend the 1-on-1 program walkthrough session today with <strong>Analytics Avenue</strong>! It was a pleasure discussing your background and future aspirations.
+</p>
+
+<p style="margin:0 0 16px 0; font-size:15px; line-height:1.6; color:#333333;">
+  Here is a quick recap of the core pillars that set our programs apart:
+</p>
+
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:20px 0; background-color:#F8FAFC; border-left:4px solid #3AB8E0; border-radius:4px;">
+  <tr>
+    <td style="padding:16px 20px;">
+      <ul style="margin:0; padding-left:20px; font-size:14px; line-height:1.8; color:#444444;">
+        <li><strong>Industry-Standard Curriculum:</strong> Intensive hands-on mastery in Modern Data Stack, Apache Spark, Cloud Data Pipelines, and Production LLM architectures.</li>
+        <li><strong>Direct Mentorship:</strong> 1-on-1 weekly guidance from Senior Data Scientists and Lead Engineers from premier MNCs.</li>
+        <li><strong>Verified Project Portfolio:</strong> Build, containerize, and deploy real-time enterprise systems to showcase on GitHub and in interviews.</li>
+        <li><strong>Career Acceleration & Placement:</strong> Dedicated interview prep, resume optimization, and placement assistance.</li>
+      </ul>
+    </td>
+  </tr>
+</table>
+
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:20px 0; background-color:#FFFBEB; border:1px solid #FDE68A; border-radius:6px;">
+  <tr>
+    <td style="padding:14px 18px; font-size:13.5px; color:#92400E; line-height:1.6;">
+      ⚠️ <strong>Upcoming Cohort Notice:</strong> To ensure high-touch mentor attention and dedicated lab support, cohort seats are strictly capped. Registrations for the current cycle are filling rapidly.
+    </td>
+  </tr>
+</table>
+
+<div style="text-align:center; margin:28px 0 24px 0;">
+  <!--[if mso]>
+  <v:roundrect xmlns:v="urn:schemas-microsoft-com:vml" xmlns:w="urn:schemas-microsoft-com:office:word" href="{{ cta_url | default('https://analyticsavenue.in', true) }}" style="height:44px;v-text-anchor:middle;width:260px;" arcsize="12%" stroke="f" fillcolor="#14335C">
+    <w:anchorlock/>
+    <center style="color:#ffffff;font-family:sans-serif;font-size:15px;font-weight:bold;">{{ cta_text | default('Talk to Your Counselor About Enrolling', true) }}</center>
+  </v:roundrect>
+  <![endif]-->
+  <!--[if !mso]><!-- -->
+  <a href="{{ cta_url | default('https://analyticsavenue.in', true) }}" class="cta-btn" style="background-color:#14335C; color:#FFFFFF; padding:13px 28px; border-radius:6px; text-decoration:none; font-weight:700; font-size:15px; display:inline-block; letter-spacing:0.3px; box-shadow:0 2px 6px rgba(20,51,92,0.2);">
+    {{ cta_text | default('Talk to Your Counselor About Enrolling', true) }}
+  </a>
+  <!--<![endif]-->
+</div>
+
+<p style="margin:20px 0 0 0; font-size:14.5px; line-height:1.6; color:#555555;">
+  If you have any remaining questions or want to finalize your enrollment, feel free to reply directly to this email or contact your counselor.
+</p>
+<p style="margin:12px 0 0 0; font-size:14.5px; color:#333333;">
+  Best Regards,<br>
+  <strong style="color:#14335C;">Team Analytics Avenue</strong>
+</p>
+{% endblock %}

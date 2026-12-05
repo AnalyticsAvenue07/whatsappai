@@ -1,0 +1,55 @@
+# Python virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Python caches & tooling
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+!.env.template
+
+# Local databases & logs
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+
+# Backups & patch artifacts (includes *.env.bak)
+backups/
+backups_*/
+*.bak
+*.bak*
+*.backup*
+*.pre-*
+
+# Runtime caches & pre-downloaded ML models
+cache/
+models/
+
+# Generated KMS evaluation runs & runtime analytics
+knowledge_store/eval_runs/
+knowledge_store/kms_analytics.json
+
+# Generated email previews, scratch dumps & probe outputs
+preview_outputs/
+out_email_preview.html
+sample_outputs.txt
+scratch_*.txt
+telecrm_probe_results_*.json
+telecrm_auth_crack_*.json
+telecrm_push_probe_*.json
+templates/email.zip

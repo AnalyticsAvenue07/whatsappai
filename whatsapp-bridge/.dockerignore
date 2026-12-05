@@ -1,0 +1,13 @@
+# Dependencies — always reinstalled from package.json
+node_modules/
+npm-debug.log
+
+# Environment file — injected at runtime via docker-compose env_file
+.env
+
+# WhatsApp session data — mapped as a named volume from the host
+# Never bake auth_info into the image (session is tied to a specific device)
+auth_info/
+
+# Dev-only
+nodemon.json

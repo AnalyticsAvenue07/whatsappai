@@ -1,0 +1,16 @@
+{
+  "collection": "organization",
+  "version": "7.2.0-retrieval-remediated",
+  "file_hashes": {
+    "AA NationwideGenAI Brochure 2026 Final.pdf": "af0e88a88a9bdb2dc30a07333535cdc1",
+    "Analytics_Avenue_Website_Knowledge_Base.pdf": "81325829a787749e67579d3da09ef8e2"
+  },
+  "last_updated": "2026-08-30T13:15:51Z",
+  "chunk_count": 83,
+  "embedding_model": "BAAI/bge-m3",
+  "chunking_strategy": "semantic",
+  "source_files": [
+    "AA NationwideGenAI Brochure 2026 Final.pdf",
+    "Analytics_Avenue_Website_Knowledge_Base.pdf"
+  ]
+}

@@ -1,0 +1,16 @@
+*Nationwide Data Engineering + GenAI Program*
+
+Hi {{lead_name}},
+
+At Analytics Avenue, our team of Data Scientists, Data Engineers, and GenAI experts — who have worked with international brands across 11+ sectors — are committed to building the next generation of Data and AI professionals. 🌍
+
+Through our nationwide Data Analytics, Data Engineering, and AI programs, we empower 150+ aspiring professionals every year to gain real opportunities in AI.
+
+To know more about us: 👉 https://analyticsavenue.in
+
+*Do you want to connect with our Chief Data Scientist Panel?*
+Let us know here if you'd like to schedule a call! 😊
+
+Regards,
+{{consultant_name}} | Data Consultant
+Analytics Avenue

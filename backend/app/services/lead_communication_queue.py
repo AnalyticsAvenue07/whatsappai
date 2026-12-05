@@ -1,0 +1,996 @@
+"""
+Lead Communication Queue Service — Production-grade FIFO Outbound Pacing.
+
+Ensures leads fetched from TeleCRM or received via Webhooks are processed
+sequentially with a configurable interval (e.g. 5 minutes) between leads to
+prevent mass outbound WhatsApp/email bursts.
+
+Architecture & Resilience:
+  - Persistent queue table: `lead_communication_queue` (survives restarts)
+  - Inter-lead lock: `JobLock`
+  - Observability: Structured logging for all queue transitions
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+import traceback
+from datetime import datetime, timedelta, timezone
+from typing import Dict, Optional
+
+from app import crud, models, schemas
+from app.config import settings
+from app.database import SessionLocal
+from app.services.lead_processor import process_new_lead
+from app.services.telecrm_service import NormalisedLead
+from app.utils.comm_utils import validate_email, mask_phone
+from app.utils.lock_manager import DBLockManager
+
+
+from app.services.whatsapp_client import get_whatsapp_client
+
+logger = logging.getLogger(__name__)
+
+
+class LeadCommunicationQueueService:
+    """
+    Service for enqueueing leads and managing the sequential communication worker.
+    """
+
+    def __init__(self) -> None:
+        self._worker_task: Optional[asyncio.Task] = None
+        self._stop_event: asyncio.Event = asyncio.Event()
+        self._wake_event: asyncio.Event = asyncio.Event()
+        self.max_attempts: int = 3
+
+    async def start(self) -> None:
+        """Start the background worker loop."""
+        if not settings.COMMUNICATION_QUEUE_ENABLED:
+            logger.warning("LEAD_COMMUNICATION_QUEUE_DISABLED | skipping worker start")
+            return
+
+        if self._worker_task is not None and not self._worker_task.done():
+            logger.warning("LEAD_COMMUNICATION_WORKER_ALREADY_RUNNING")
+            return
+
+        logger.info(
+            f"LEAD_COMMUNICATION_WORKER_STARTING | "
+            f"interval_minutes={settings.COMMUNICATION_INTERVAL_MINUTES} | "
+            f"max_parallel={settings.MAX_PARALLEL_COMMUNICATIONS}"
+        )
+
+        self._stop_event.clear()
+        self._worker_task = asyncio.create_task(self._worker_loop())
+        logger.info("LEAD_COMMUNICATION_WORKER_STARTED ✅")
+
+    async def stop(self) -> None:
+        """Gracefully stop the background worker loop."""
+        if self._worker_task is None or self._worker_task.done():
+            return
+
+        logger.info("LEAD_COMMUNICATION_WORKER_STOPPING...")
+        self._stop_event.set()
+        self._wake_event.set()
+        await self._worker_task
+        logger.info("LEAD_COMMUNICATION_WORKER_STOPPED ✅")
+
+    def enqueue_lead(
+        self,
+        db_lead_id: int,
+        correlation_id: str,
+        trigger_source: str = "telecrm_sync",
+        next_eligible_send_at: Optional[datetime] = None,
+        priority: int = 1,
+    ) -> Optional[models.LeadCommunicationQueue]:
+        """
+        Enqueue a lead into the durable communication queue with Priority Isolation.
+        Priority 1 = Fresh Lead (Immediate execution, Highest Priority).
+        Priority 2 = Recovery / Historical Task (Low Priority, Time-Gated).
+        Idempotent — returns existing entry if already enqueued.
+        """
+        if not getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
+            logger.warning(
+                f"QUEUE_ENQUEUE_SKIPPED | lead_id={db_lead_id} | correlation_id={correlation_id} | "
+                f"reason=outbound_automation_disabled | trigger_source={trigger_source}"
+            )
+            return None
+
+        db = SessionLocal()
+        try:
+            lead = crud.get_lead(db, db_lead_id)
+            if not lead:
+                logger.warning(
+                    f"QUEUE_ENQUEUE_SKIPPED | lead_id={db_lead_id} | correlation_id={correlation_id} | "
+                    f"reason=lead_not_found | trigger_source={trigger_source}"
+                )
+                return None
+
+            entry = crud.enqueue_lead_communication(
+                db, db_lead_id, correlation_id,
+                next_eligible_send_at=next_eligible_send_at,
+                priority=priority,
+            )
+            depth = crud.get_communication_queue_depth(db)
+            now_iso = datetime.now(tz=timezone.utc).isoformat()
+            queue_name = "fresh_queue" if priority == 1 else "recovery_queue"
+
+            logger.info(
+                f"LEAD_CREATED | lead_id={entry.lead_id} | correlation_id={entry.correlation_id} | "
+                f"priority={priority} | trigger_source={trigger_source} | timestamp={now_iso}"
+            )
+            logger.info(
+                f"QUEUE_ADMITTED | lead_id={entry.lead_id} | correlation_id={entry.correlation_id} | "
+                f"queue_name={queue_name} | priority={priority} | queue_position={entry.queue_position} | "
+                f"worker_id=worker_01 | trigger_source={trigger_source} | queue_depth={depth} | "
+                f"next_eligible_send_at={next_eligible_send_at.isoformat() if next_eligible_send_at else 'immediate'} | "
+                f"timestamp={now_iso}"
+            )
+
+            # Signal worker that a new item is available
+            self._wake_event.set()
+            return entry
+
+        finally:
+            db.close()
+
+    async def _worker_loop(self) -> None:
+        """
+        Main worker loop — Priority-isolated queue execution:
+        Fresh Lead Queue (priority=1) ALWAYS preempts Recovery Queue (priority=2).
+        Enforces worker concurrency = 1 via DB lock.
+        """
+        from app.services.bridge_readiness import get_bridge_readiness_watcher
+        from app.services.outbound_pacer import get_outbound_pacer
+
+        now_iso = datetime.now(tz=timezone.utc).isoformat()
+        worker_lock_key = "lead_comm_worker_singleton"
+        worker_id = "worker_01"
+        was_paused_health = False
+
+        # Check for in-flight items that need restart recovery
+        db = SessionLocal()
+        try:
+            processing_items = (
+                db.query(models.LeadCommunicationQueue)
+                .filter(models.LeadCommunicationQueue.status == "PROCESSING")
+                .all()
+            )
+            for proc_item in processing_items:
+                lead = crud.get_lead(db, proc_item.lead_id)
+                already_sent = False
+                is_proc_greeting = (proc_item.correlation_id or "").startswith("notif_greeting_") or getattr(proc_item, "task_category", "") == "GREETING"
+                if is_proc_greeting:
+                    if lead and lead.welcome_whatsapp_sent:
+                        already_sent = True
+                    else:
+                        comm_ev_wa = (
+                            db.query(models.CommunicationEvent)
+                            .filter(
+                                models.CommunicationEvent.lead_id == proc_item.lead_id,
+                                models.CommunicationEvent.channel == "whatsapp",
+                                models.CommunicationEvent.delivery_status.in_(["SENT", "DELIVERED", "READ", "COMPLETED"])
+                            )
+                            .first()
+                        )
+                        if comm_ev_wa:
+                            already_sent = True
+
+                if already_sent:
+                    crud.update_communication_queue_status(db, proc_item.id, status="COMPLETED")
+                    logger.info(
+                        f"QUEUE_RECOVERED | lead_id={proc_item.lead_id} | correlation_id={proc_item.correlation_id} | "
+                        f"comm_event_id=None | retry_count={proc_item.attempts} | queue_position={proc_item.queue_position} | "
+                        f"worker_id={worker_id} | action=marked_completed_already_sent | timestamp={now_iso}"
+                    )
+                else:
+                    proc_item.status = "PENDING"
+                    proc_item.next_eligible_send_at = datetime.now(tz=timezone.utc)
+                    db.commit()
+                    logger.info(
+                        f"QUEUE_RECOVERED | lead_id={proc_item.lead_id} | correlation_id={proc_item.correlation_id} | "
+                        f"comm_event_id=None | retry_count={proc_item.attempts} | queue_position={proc_item.queue_position} | "
+                        f"worker_id={worker_id} | action=reset_to_pending | timestamp={now_iso}"
+                    )
+        except Exception as rec_err:
+            logger.error(f"QUEUE_RECOVERY_ERROR | error={rec_err}")
+        finally:
+            db.close()
+
+        while not self._stop_event.is_set():
+            # 0. Safety Switch Guard
+            if not getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
+                await asyncio.sleep(5.0)
+                continue
+
+            # Step 1: Ensure worker concurrency = 1
+            db = SessionLocal()
+            worker_locked = False
+            try:
+                worker_locked = await DBLockManager.acquire_job_lock(db, worker_lock_key, ttl_seconds=60, timeout_seconds=1)
+                if not worker_locked:
+                    logger.debug(f"QUEUE_LOCK_BUSY | worker_id={worker_id} | key={worker_lock_key}")
+                    await asyncio.sleep(5.0)
+                    continue
+            finally:
+                db.close()
+
+            try:
+                # Step 2: WhatsApp Bridge Status Check (non-blocking for email channel)
+                watcher = get_bridge_readiness_watcher()
+                if not watcher.is_ready() or not watcher.is_stabilized():
+                    if not was_paused_health:
+                        remaining_stab = watcher.remaining_stabilization_seconds()
+                        logger.info(
+                            f"WHATSAPP_BRIDGE_STABILIZING | worker_id={worker_id} | "
+                            f"status={watcher.get_status()} | remaining_seconds={int(remaining_stab)} | "
+                            "email channel will continue processing independently"
+                        )
+                        was_paused_health = True
+                elif was_paused_health:
+                    logger.info(
+                        f"WHATSAPP_BRIDGE_READY | worker_id={worker_id} | timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+                    )
+                    was_paused_health = False
+
+                # Step 3: Fetch next queue item by Priority (Priority 1 = Fresh Lead, Priority 2 = Recovery)
+                db = SessionLocal()
+                next_item = None
+                earliest_next_eligible = None
+                try:
+                    next_item = crud.get_next_pending_communication(db)
+                    if not next_item:
+                        earliest_next_eligible = crud.get_earliest_next_eligible(db)
+                finally:
+                    db.close()
+
+                if not next_item:
+                    if earliest_next_eligible:
+                        wait_secs = max(0.0, (earliest_next_eligible - datetime.now(tz=timezone.utc)).total_seconds())
+                        logger.info(
+                            f"QUEUE_TIME_GATED | lead_id=None | comm_event_id=None | retry_count=0 | "
+                            f"queue_position=0 | worker_id={worker_id} | execution_time=0.0s | "
+                            f"next_eligible_send_at={earliest_next_eligible.isoformat()} | "
+                            f"waiting_seconds={int(wait_secs)} | timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+                        )
+                        try:
+                            await asyncio.wait_for(self._stop_event.wait(), timeout=min(wait_secs, 15.0))
+                        except asyncio.TimeoutError:
+                            pass
+                    else:
+                        logger.info(
+                            f"QUEUE_IDLE | lead_id=None | comm_event_id=None | retry_count=0 | "
+                            f"queue_position=0 | worker_id={worker_id} | execution_time=0.0s | "
+                            f"depth=0 | timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+                        )
+                        self._wake_event.clear()
+                        try:
+                            await asyncio.wait_for(self._wake_event.wait(), timeout=15.0)
+                        except asyncio.TimeoutError:
+                            pass
+                    continue
+
+                item_priority = getattr(next_item, "priority", 1)
+                queue_name = "fresh_queue" if item_priority == 1 else "recovery_queue"
+
+                # Preemption check: If dequeued item is a recovery task, double check if a fresh lead arrived
+                if item_priority > 1:
+                    db_pre = SessionLocal()
+                    try:
+                        if crud.has_pending_fresh_leads(db_pre):
+                            logger.info(
+                                f"RECOVERY_QUEUE_PAUSED | worker_id={worker_id} | reason=fresh_lead_arrived | "
+                                f"timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+                            )
+                            continue
+                    finally:
+                        db_pre.close()
+
+                if item_priority == 1:
+                    logger.info(
+                        f"FRESH_QUEUE_SELECTED | lead_id={next_item.lead_id} | correlation_id={next_item.correlation_id} | "
+                        f"comm_event_id=None | priority=1 | retry_count={next_item.attempts} | queue_position={next_item.queue_position} | "
+                        f"worker_id={worker_id} | execution_time=0.0s | timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+                    )
+
+                logger.info(
+                    f"QUEUE_SELECTED | lead_id={next_item.lead_id} | correlation_id={next_item.correlation_id} | "
+                    f"queue_name={queue_name} | priority={item_priority} | retry_count={next_item.attempts} | queue_position={next_item.queue_position} | "
+                    f"worker_id={worker_id} | execution_time=0.0s | timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+                )
+
+                # Step 4: Rate Limiting & Safety Check
+                db = SessionLocal()
+                allowed = True
+                retry_seconds = 60
+                try:
+                    allowed, reason, retry_seconds = get_outbound_pacer().check_rate_limits(db, next_item.lead_id)
+                finally:
+                    db.close()
+
+                if not allowed:
+                    logger.info(
+                        f"QUEUE_PAUSED | lead_id={next_item.lead_id} | correlation_id={next_item.correlation_id} | "
+                        f"queue_position={next_item.queue_position} | worker_id={worker_id} | "
+                        f"reason=daily_safety_or_rate_limit | retry_in={retry_seconds}s | timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+                    )
+                    try:
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=float(retry_seconds or 60))
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+
+                # Step 5: Process lead item synchronously
+                processed_ok = await self._process_queue_item(next_item, worker_id=worker_id)
+
+                db_item_status = "PENDING"
+                db_chk = SessionLocal()
+                try:
+                    chk_entry = db_chk.query(models.LeadCommunicationQueue).filter(
+                        models.LeadCommunicationQueue.id == next_item.id
+                    ).first()
+                    if chk_entry:
+                        db_item_status = chk_entry.status
+                finally:
+                    db_chk.close()
+
+                if processed_ok or db_item_status in ["COMPLETED", "FAILED", "SKIPPED_HISTORICAL", "EXPIRED", "SKIPPED_BRIDGE_RECOVERY"]:
+                    # Step 6: SCHED-1 — Cascade eligibility timestamps to remaining recovery queue items (priority > 1)
+                    min_delay = max(0, settings.COMMUNICATION_DELAY_MIN)
+                    max_delay = max(min_delay, settings.COMMUNICATION_DELAY_MAX)
+
+                    db = SessionLocal()
+                    first_eligible = None
+                    try:
+                        first_eligible = crud.cascade_queue_eligibility(
+                            db,
+                            completed_lead_id=next_item.lead_id,
+                            min_delay_secs=min_delay,
+                            max_delay_secs=max_delay,
+                        )
+                    finally:
+                        db.close()
+
+                    if first_eligible and item_priority > 1:
+                        wait_secs = max(0.0, (first_eligible - datetime.now(tz=timezone.utc)).total_seconds())
+                        logger.info(
+                            f"NEXT_TASK_SELECTED | lead_id={next_item.lead_id} | comm_event_id=None | "
+                            f"retry_count={next_item.attempts} | queue_position={next_item.queue_position} | "
+                            f"worker_id={worker_id} | execution_time=0.0s | "
+                            f"next_eligible_send_at={first_eligible.isoformat()} | wait_seconds={int(wait_secs)} | "
+                            f"timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+                        )
+                        if wait_secs > 0:
+                            sleep_end = time.time() + wait_secs
+                            while time.time() < sleep_end and not self._stop_event.is_set():
+                                # Check if a fresh lead arrived during recovery wait
+                                db_chk_fresh = SessionLocal()
+                                try:
+                                    if crud.has_pending_fresh_leads(db_chk_fresh):
+                                        logger.info(
+                                            f"RECOVERY_QUEUE_PAUSED | worker_id={worker_id} | reason=fresh_lead_arrived_during_wait | "
+                                            f"timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+                                        )
+                                        break
+                                finally:
+                                    db_chk_fresh.close()
+
+                                chunk = min(5.0, sleep_end - time.time())
+                                try:
+                                    await asyncio.wait_for(self._stop_event.wait(), timeout=chunk)
+                                except asyncio.TimeoutError:
+                                    pass
+                                db_renew = SessionLocal()
+                                try:
+                                    DBLockManager.acquire_job_lock(db_renew, worker_lock_key, ttl_seconds=60, timeout_seconds=1)
+                                except Exception:
+                                    pass
+                                finally:
+                                    db_renew.close()
+                    else:
+                        logger.info(
+                            f"QUEUE_IDLE | lead_id={next_item.lead_id} | comm_event_id=None | retry_count=0 | "
+                            f"queue_position=0 | worker_id={worker_id} | execution_time=0.0s | "
+                            f"no_remaining_pending_items=True | timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+                        )
+
+            finally:
+                if worker_locked:
+                    db = SessionLocal()
+                    try:
+                        DBLockManager.release_job_lock(db, worker_lock_key)
+                        logger.debug(f"QUEUE_LOCK_RELEASED | worker_id={worker_id} | key={worker_lock_key}")
+                    except Exception:
+                        pass
+                    finally:
+                        db.close()
+
+    async def _process_queue_item(self, item: models.LeadCommunicationQueue, worker_id: str = "worker_01") -> bool:
+        """
+        Process a single queued lead item end-to-end with Post-Send Safety.
+        Returns True if completed successfully or safely skipped, False if transient error.
+        """
+        start_time = time.time()
+        lead_id = item.lead_id
+        correlation_id = item.correlation_id
+        queue_position = item.queue_position
+        lock_key = f"lead_comm_lock_{lead_id}"
+        now_iso = datetime.now(tz=timezone.utc).isoformat()
+
+        # Step 1: Acquire lead lock
+        db = SessionLocal()
+        try:
+            lock_acquired = await DBLockManager.acquire_job_lock(db, lock_key, ttl_seconds=600, timeout_seconds=2)
+            if not lock_acquired:
+                logger.warning(
+                    f"QUEUE_LOCK_BUSY | lead_id={lead_id} | correlation_id={correlation_id} | "
+                    f"comm_event_id=None | retry_count={item.attempts} | queue_position={queue_position} | "
+                    f"worker_id={worker_id} | execution_time=0.0s | timestamp={now_iso}"
+                )
+                return False
+
+            crud.update_communication_queue_status(db, item.id, status="PROCESSING", increment_attempts=True)
+            logger.info(
+                f"QUEUE_LOCKED | lead_id={lead_id} | correlation_id={correlation_id} | "
+                f"comm_event_id=None | retry_count={item.attempts} | queue_position={queue_position} | "
+                f"worker_id={worker_id} | execution_time=0.0s | timestamp={now_iso}"
+            )
+        finally:
+            db.close()
+
+        # Step 2: Queue Validation & Historical Lead Check
+        db = SessionLocal()
+        try:
+            exp_at = item.expires_at.replace(tzinfo=timezone.utc) if item.expires_at and item.expires_at.tzinfo is None else item.expires_at
+            if exp_at and datetime.now(tz=timezone.utc) >= exp_at:
+                crud.update_communication_queue_status(db, item.id, status="EXPIRED", error="QUEUE_TTL_EXPIRED_MANUAL_FOLLOWUP_REQUIRED")
+                exec_time = time.time() - start_time
+                logger.warning(
+                    f"QUEUE_ITEM_EXPIRED | lead_id={lead_id} | correlation_id={correlation_id} | "
+                    f"comm_event_id=None | retry_count={item.attempts} | queue_position={queue_position} | "
+                    f"worker_id={worker_id} | execution_time={exec_time:.2f}s | expires_at={exp_at.isoformat()} | status=EXPIRED | timestamp={now_iso}"
+                )
+                DBLockManager.release_job_lock(db, lock_key)
+                return True
+
+            db_lead = crud.get_lead(db, lead_id)
+            if not db_lead:
+                crud.update_communication_queue_status(db, item.id, status="FAILED", error="Lead not found in DB")
+                DBLockManager.release_job_lock(db, lock_key)
+                return False
+
+            comm_ev = (
+                db.query(models.CommunicationEvent)
+                .filter(
+                    models.CommunicationEvent.lead_id == lead_id,
+                    models.CommunicationEvent.channel == "whatsapp",
+                )
+                .order_by(models.CommunicationEvent.created_at.desc())
+                .first()
+            )
+            if not comm_ev:
+                comm_ev = (
+                    db.query(models.CommunicationEvent)
+                    .filter(models.CommunicationEvent.lead_id == lead_id)
+                    .order_by(models.CommunicationEvent.created_at.desc())
+                    .first()
+                )
+            comm_event_id = comm_ev.id if comm_ev else item.id
+
+            norm_lead = NormalisedLead(
+                lead_id=db_lead.lead_id,
+                name=db_lead.name or "",
+                phone=db_lead.phone or "",
+                email=db_lead.email or "",
+                source=db_lead.source or "",
+                status=db_lead.status or "Fresh Lead",
+                raw_payload=db_lead.data or {},
+            )
+
+            if getattr(db_lead, "historical_import", False):
+                crud.update_communication_queue_status(db, item.id, status="SKIPPED_HISTORICAL", error="Historical lead - automated greeting skipped")
+                exec_time = time.time() - start_time
+                logger.info(
+                    f"HISTORICAL_TASK_SKIPPED | lead_id={lead_id} | comm_event_id={comm_event_id} | queue_position={queue_position} | "
+                    f"worker_id={worker_id} | execution_time={exec_time:.2f}s | reason=historical_import | timestamp={now_iso}"
+                )
+                logger.info(
+                    f"QUEUE_SKIPPED_HISTORICAL | lead_id={lead_id} | correlation_id={correlation_id} | "
+                    f"comm_event_id={comm_event_id} | retry_count={item.attempts} | queue_position={queue_position} | "
+                    f"worker_id={worker_id} | execution_time={exec_time:.2f}s | reason=historical_import | timestamp={now_iso}"
+                )
+                DBLockManager.release_job_lock(db, lock_key)
+                return True
+
+            # Recovery Watermark Check: evaluate queue item creation timestamp against recovery watermark
+            rec_watermark, rec_gen = crud.get_recovery_watermark(db)
+            item_created = item.created_at
+            if item_created and item_created.tzinfo is None:
+                item_created = item_created.replace(tzinfo=timezone.utc)
+
+            is_before_watermark = False
+            if rec_watermark and item_created:
+                if item_created < rec_watermark:
+                    is_before_watermark = True
+
+            if is_before_watermark:
+                is_hist = getattr(db_lead, "historical_import", False) if db_lead else False
+                is_opted_out = getattr(db_lead, "opted_out", False) if db_lead else False
+                already_sent = getattr(db_lead, "welcome_whatsapp_sent", False) if db_lead else False
+                if is_hist or is_opted_out or already_sent:
+                    crud.update_communication_queue_status(db, item.id, status="SKIPPED_BRIDGE_RECOVERY", error="Created before recovery watermark - automated WhatsApp onboarding skipped")
+                    exec_time = time.time() - start_time
+                    delta_to_watermark = (rec_watermark - item_created).total_seconds() if rec_watermark and item_created else 999.0
+                    if abs(delta_to_watermark) <= 60.0:
+                        logger.warning(
+                            f"HISTORICAL_TASK_SKIPPED_NEAR_WATERMARK_WARNING | lead_id={lead_id} | comm_event_id={comm_event_id} | "
+                            f"item_created={item_created.isoformat() if item_created else 'none'} | "
+                            f"recovery_watermark={rec_watermark.isoformat() if rec_watermark else 'none'} | "
+                            f"delta_seconds={delta_to_watermark:.2f}s | action=skipped_historical_near_watermark"
+                        )
+
+                    logger.info(
+                        f"HISTORICAL_TASK_SKIPPED | lead_id={lead_id} | comm_event_id={comm_event_id} | queue_position={queue_position} | "
+                        f"worker_id={worker_id} | recovery_generation={rec_gen} | recovery_watermark={rec_watermark.isoformat() if rec_watermark else 'none'} | "
+                        f"execution_time={exec_time:.2f}s | reason=created_before_recovery_watermark | timestamp={now_iso}"
+                    )
+                    logger.info(
+                        f"QUEUE_SKIPPED | lead_id={lead_id} | correlation_id={correlation_id} | "
+                        f"comm_event_id={comm_event_id} | retry_count={item.attempts} | queue_position={queue_position} | "
+                        f"worker_id={worker_id} | execution_time={exec_time:.2f}s | reason=created_before_recovery_watermark | timestamp={now_iso}"
+                    )
+                    # Channel isolation: Email can still proceed if email not sent
+                    email_fallback_allowed = (
+                        db_lead is not None
+                        and not getattr(db_lead, "historical_import", False)
+                        and not getattr(db_lead, "opted_out", False)
+                        and not getattr(db_lead, "marketing_opted_out", False)
+                        and norm_lead.email
+                        and validate_email(norm_lead.email)
+                        and not db_lead.welcome_email_sent
+                    )
+                    if email_fallback_allowed:
+                        try:
+                            from app.services.email_service import EmailService
+                            email_svc = EmailService()
+                            email_sent = await email_svc.send_welcome_email(
+                                name=norm_lead.name,
+                                email=norm_lead.email,
+                                source=norm_lead.source,
+                                created_date="",
+                                lead_id=lead_id,
+                            )
+                            if email_sent:
+                                crud.mark_welcome_email_sent(db, lead_id)
+                            else:
+                                logger.warning(
+                                    f"Email fallback not marked sent because service returned False: "
+                                    f"lead_id={lead_id}"
+                                )
+                        except Exception as em_err:
+                            logger.warning(f"Email fallback send error on recovery skip: {em_err}")
+                    DBLockManager.release_job_lock(db, lock_key)
+                    return True
+                else:
+                    logger.info(
+                        f"RECOVERY_ELIGIBLE_BUT_OLDER_THAN_WATERMARK | lead_id={lead_id} | "
+                        f"comm_event_id={comm_event_id} | item_created={item_created.isoformat() if item_created else 'none'} | "
+                        f"recovery_watermark={rec_watermark.isoformat() if rec_watermark else 'none'} | "
+                        f"recovery_generation={rec_gen} | action=recover"
+                    )
+                    logger.info(f"RECOVERY_TASK_RESTORED | lead_id={lead_id} | comm_event_id={comm_event_id}")
+
+            logger.info(
+                f"TASK_ELIGIBLE | lead_id={lead_id} | correlation_id={correlation_id} | queue_position={queue_position} | worker_id={worker_id}"
+            )
+            logger.info(
+                f"TASK_PROCESSING | lead_id={lead_id} | correlation_id={correlation_id} | queue_position={queue_position} | worker_id={worker_id}"
+            )
+
+            is_greeting_task = correlation_id.startswith("notif_greeting_") or getattr(item, "task_category", "") == "GREETING"
+
+            already_sent = False
+            if is_greeting_task:
+                already_sent = db_lead.welcome_whatsapp_sent
+                if not already_sent:
+                    comm_ev_wa = (
+                        db.query(models.CommunicationEvent)
+                        .filter(
+                            models.CommunicationEvent.lead_id == lead_id,
+                            models.CommunicationEvent.channel == "whatsapp",
+                            models.CommunicationEvent.delivery_status.in_(["SENT", "DELIVERED", "READ", "COMPLETED"])
+                        )
+                        .first()
+                    )
+                    if comm_ev_wa:
+                        already_sent = True
+
+            if already_sent:
+                crud.update_communication_queue_status(db, item.id, status="COMPLETED")
+                exec_time = time.time() - start_time
+                logger.info(
+                    f"QUEUE_SKIPPED | lead_id={lead_id} | correlation_id={correlation_id} | "
+                    f"comm_event_id={comm_event_id} | retry_count={item.attempts} | queue_position={queue_position} | "
+                    f"worker_id={worker_id} | execution_time={exec_time:.2f}s | reason=welcome_whatsapp_already_sent | timestamp={now_iso}"
+                )
+                DBLockManager.release_job_lock(db, lock_key)
+                return True
+        finally:
+            db.close()
+
+        # Step 3: Execute Task (GREETING vs ONBOARDING)
+        try:
+            is_greeting_task = correlation_id.startswith("notif_greeting_") or getattr(item, "task_category", "") == "GREETING"
+
+            if is_greeting_task:
+                # ── CANDIDATE GREETING TASK (PATH B) via Meta Cloud API ──────────
+                db = SessionLocal()
+                try:
+                    db_lead = crud.get_lead(db, lead_id)
+                    if not db_lead or not db_lead.phone:
+                        crud.update_communication_queue_status(db, item.id, status="FAILED", error="Lead or phone missing for greeting")
+                        DBLockManager.release_job_lock(db, lock_key)
+                        return True
+
+                    if db_lead.welcome_whatsapp_sent:
+                        crud.update_communication_queue_status(db, item.id, status="COMPLETED")
+                        logger.info(f"GREETING_SKIPPED_ALREADY_SENT | lead_id={lead_id} | correlation_id={correlation_id}")
+                        DBLockManager.release_job_lock(db, lock_key)
+                        return True
+
+                    from app.services.knowledge_base import AvyKnowledgeProvider
+                    from app.utils.comm_utils import normalize_name, normalize_phone
+                    from app.services.whatsapp_client import (
+                        get_whatsapp_client,
+                        MetaCloudAPIError,
+                        MetaRecipientNotAllowlistedError,
+                        MetaTemplateNotFoundError,
+                    )
+
+                    from app.schemas import GreetingDispatchPayload
+                    consultant_name = AvyKnowledgeProvider.get_consultant_name(lead_id) or "Lokha"
+                    display_name = normalize_name(db_lead.name) if db_lead.name else "there"
+                    clean_phone = normalize_phone(db_lead.phone) if db_lead.phone else ""
+                    tmpl_name = getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
+                    tmpl_lang = getattr(settings, "META_GREETING_TEMPLATE_LANGUAGE", "en_US")
+                    resolved_params = [display_name, consultant_name] if tmpl_name == "aa_freshlead_welcome_v1" else [consultant_name]
+
+                    # Find and atomically claim CommunicationEvent
+                    comm_ev = db.query(models.CommunicationEvent).filter(
+                        models.CommunicationEvent.lead_id == lead_id,
+                        models.CommunicationEvent.channel == "whatsapp",
+                        models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
+                    ).order_by(models.CommunicationEvent.created_at.desc()).first()
+
+                    if comm_ev:
+                        claimed, comm_ev, claim_reason = crud.claim_communication_event_for_send(db, comm_ev.id, worker_id=correlation_id)
+                        if not claimed:
+                            if claim_reason == "already_delivered":
+                                crud.update_communication_queue_status(db, item.id, status="COMPLETED")
+                                logger.info(f"GREETING_DUPLICATE_DISPATCH_BLOCKED | lead_id={lead_id} | event_id={comm_ev.id} | status={comm_ev.delivery_status}")
+                                DBLockManager.release_job_lock(db, lock_key)
+                                return True
+                            elif claim_reason == "concurrent_send_in_progress":
+                                logger.warning(f"GREETING_DUPLICATE_DISPATCH_BLOCKED | lead_id={lead_id} | event_id={comm_ev.id} | reason=concurrent_in_flight")
+                                DBLockManager.release_job_lock(db, lock_key)
+                                return False
+
+                    dispatch_payload = GreetingDispatchPayload(
+                        lead_id=lead_id,
+                        recipient=clean_phone,
+                        template_name=tmpl_name,
+                        template_params=resolved_params,
+                        language=tmpl_lang,
+                        correlation_id=correlation_id,
+                        event_id=comm_ev.id if comm_ev else None,
+                    )
+
+                    logger.info(
+                        f"[{correlation_id}] GREETING_PARAMS_FINAL_DISPATCH | event_id={dispatch_payload.event_id} | "
+                        f"lead_id={lead_id} | template={tmpl_name} | params={dispatch_payload.template_params} | "
+                        f"params_count={len(dispatch_payload.template_params)}"
+                    )
+                    logger.info(
+                        f"GREETING_META_PRECHECK | lead_id={lead_id} | phone={clean_phone} | "
+                        f"candidate_phone_normalized=true | template={tmpl_name} | language={tmpl_lang}"
+                    )
+                    logger.info(f"GREETING_ELIGIBLE | lead_id={lead_id} | correlation_id={correlation_id}")
+                    logger.info(
+                        f"GREETING_META_DISPATCHING | lead_id={lead_id} | phone={clean_phone} | "
+                        f"template={tmpl_name} | language={tmpl_lang} | transport=cloud_api | correlation_id={correlation_id}"
+                    )
+
+                    wa_client = get_whatsapp_client()
+                    try:
+                        import inspect
+                        send_tmpl = getattr(wa_client, "send_template", None)
+                        if callable(send_tmpl) and inspect.iscoroutinefunction(send_tmpl):
+                            meta_res = await wa_client.send_template(
+                                to=dispatch_payload.recipient,
+                                template_name=dispatch_payload.template_name,
+                                template_params=dispatch_payload.template_params,
+                                language_code=dispatch_payload.language,
+                                request_id=dispatch_payload.correlation_id,
+                                lead_id=lead_id,
+                                event_id=dispatch_payload.event_id,
+                                message_type="WELCOME_WHATSAPP",
+                            )
+                        else:
+                            meta_res = await wa_client.send_message(
+                                to=dispatch_payload.recipient,
+                                message="",
+                                template_name=dispatch_payload.template_name,
+                                template_params=dispatch_payload.template_params,
+                                language_code=dispatch_payload.language,
+                                request_id=dispatch_payload.correlation_id,
+                                lead_id=lead_id,
+                                event_id=dispatch_payload.event_id,
+                                message_type="WELCOME_WHATSAPP",
+                            )
+                        if isinstance(meta_res, dict) and (meta_res.get("status") == "skipped" or not meta_res.get("success", True)):
+                            skip_reason = meta_res.get("reason") or meta_res.get("error") or "skipped"
+                            logger.warning(f"GREETING_META_SKIPPED | lead_id={lead_id} | reason={skip_reason}")
+                            db_lead.welcome_whatsapp_sent = False
+                            db_lead.whatsapp_status = "SKIPPED"
+                            if comm_ev:
+                                comm_ev.delivery_status = "SKIPPED"
+                                comm_ev.whatsapp_status = "SKIPPED"
+                                comm_ev.failure_reason = f"Skipped: {skip_reason}"
+                            db.commit()
+                            crud.update_communication_queue_status(db, item.id, status="SKIPPED", error=skip_reason)
+                            DBLockManager.release_job_lock(db, lock_key)
+                            return True
+
+                        wamid = meta_res.get("wamid") if isinstance(meta_res, dict) else getattr(meta_res, "wamid", None)
+                        now_sent = datetime.now(tz=timezone.utc)
+                        db_lead.welcome_whatsapp_sent = True
+                        db_lead.welcome_sent_at = now_sent
+                        db_lead.greeting_sent_at = now_sent
+                        db_lead.last_proactive_message_at = now_sent
+                        db_lead.whatsapp_status = "SENT"
+                        db_lead.conversation_state = "WAITING_FOR_CANDIDATE_REPLY"
+
+                        # Update CommunicationEvent
+                        comm_ev = db.query(models.CommunicationEvent).filter(
+                            models.CommunicationEvent.lead_id == lead_id,
+                            models.CommunicationEvent.channel == "whatsapp",
+                            models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
+                        ).order_by(models.CommunicationEvent.created_at.desc()).first()
+                        if comm_ev:
+                            comm_ev.delivery_status = "SENT"
+                            comm_ev.whatsapp_status = "SENT"
+                            comm_ev.wamid = wamid
+                            comm_ev.sent_at = now_sent
+                            comm_ev.template_name = tmpl_name
+                            comm_ev.template_params = dispatch_payload.template_params
+                            if wamid:
+                                logger.info(f"WAMID_STORED | event_id={comm_ev.id} | lead_id={lead_id} | wamid={wamid}")
+                            try:
+                                from app.services.lead_processor import _build_greeting_whatsapp
+                                comm_ev.message = _build_greeting_whatsapp(db_lead.name, lead_id, getattr(db_lead, "source", ""))
+                            except Exception:
+                                pass
+                        db.commit()
+                        # Initial follow-ups are strictly scheduled upon confirmed DELIVERED webhook, not HTTP 200
+
+                        if wamid:
+                            try:
+                                rendered_greeting = comm_ev.message if (comm_ev and comm_ev.message) else f"Template: {tmpl_name}"
+                                crud.create_conversation(
+                                    db,
+                                    schemas.ConversationCreate(
+                                        lead_id=lead_id,
+                                        message=rendered_greeting,
+                                        response=None,
+                                        direction="outgoing",
+                                        whatsapp_message_id=wamid,
+                                        prompt_version="v1-template",
+                                    ),
+                                )
+                                db.commit()
+                                logger.info(
+                                    f"GREETING_CONVERSATION_SAVED | lead_id={lead_id} | "
+                                    f"wamid={wamid} | template={tmpl_name} | length={len(rendered_greeting)}"
+                                )
+                            except Exception as conv_err:
+                                logger.warning(
+                                    f"GREETING_CONVERSATION_SAVE_WARN | lead_id={lead_id} | "
+                                    f"wamid={wamid} | error={conv_err}"
+                                )
+
+                        crud.update_communication_queue_status(db, item.id, status="COMPLETED")
+                        DBLockManager.release_job_lock(db, lock_key)
+
+                        logger.info(
+                            f"GREETING_META_SUCCESS | lead_id={lead_id} | correlation_id={correlation_id} | "
+                            f"wamid={wamid} | phone={mask_phone(clean_phone)}"
+                        )
+                        logger.info(
+                            f"GREETING_META_ACCEPTED | lead_id={lead_id} | correlation_id={correlation_id} | "
+                            f"wamid={wamid} | phone={mask_phone(clean_phone)}"
+                        )
+                        logger.info(f"GREETING_SENT | lead_id={lead_id} | phone={mask_phone(clean_phone)} | transport=cloud_api")
+                        logger.info(
+                            f"WAITING_FOR_CANDIDATE_REPLY | lead_id={lead_id} | phone={mask_phone(clean_phone)} | "
+                            f"state_updated=WAITING_FOR_CANDIDATE_REPLY"
+                        )
+                        return True
+
+                    except MetaRecipientNotAllowlistedError as allow_err:
+                        logger.error(
+                            f"GREETING_META_PERMANENT_FAILURE | lead_id={lead_id} | correlation_id={correlation_id} | "
+                            f"reason=RECIPIENT_NOT_ALLOWED | code=131030 | status_code={allow_err.status_code} | error={allow_err}"
+                        )
+                        db_lead.welcome_whatsapp_sent = False
+                        db_lead.whatsapp_status = "FAILED"
+                        comm_ev = db.query(models.CommunicationEvent).filter(
+                            models.CommunicationEvent.lead_id == lead_id,
+                            models.CommunicationEvent.channel == "whatsapp",
+                            models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
+                        ).order_by(models.CommunicationEvent.created_at.desc()).first()
+                        if comm_ev:
+                            comm_ev.delivery_status = "FAILED"
+                            comm_ev.whatsapp_status = "FAILED"
+                            comm_ev.failure_reason = "RECIPIENT_NOT_ALLOWED (131030)"
+                        db.commit()
+                        crud.update_communication_queue_status(db, item.id, status="FAILED", error="RECIPIENT_NOT_ALLOWED (131030)")
+                        DBLockManager.release_job_lock(db, lock_key)
+                        return True
+                    except MetaTemplateNotFoundError as tmpl_err:
+                        logger.error(
+                            f"GREETING_META_PERMANENT_FAILURE | lead_id={lead_id} | correlation_id={correlation_id} | "
+                            f"reason=TEMPLATE_NOT_FOUND | code=132001 | status_code={tmpl_err.status_code} | error={tmpl_err}"
+                        )
+                        db_lead.welcome_whatsapp_sent = False
+                        db_lead.whatsapp_status = "FAILED"
+                        comm_ev = db.query(models.CommunicationEvent).filter(
+                            models.CommunicationEvent.lead_id == lead_id,
+                            models.CommunicationEvent.channel == "whatsapp",
+                            models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
+                        ).order_by(models.CommunicationEvent.created_at.desc()).first()
+                        if comm_ev:
+                            comm_ev.delivery_status = "FAILED"
+                            comm_ev.whatsapp_status = "FAILED"
+                            comm_ev.failure_reason = "TEMPLATE_NOT_FOUND (132001)"
+                        db.commit()
+                        crud.update_communication_queue_status(db, item.id, status="FAILED", error="TEMPLATE_NOT_FOUND (132001)")
+                        DBLockManager.release_job_lock(db, lock_key)
+                        return True
+                    except MetaCloudAPIError as meta_err:
+                        err_code = meta_err.error_data.get("error", {}).get("code")
+                        is_perm = err_code in (131030, 132001)
+                        log_tag = "GREETING_META_PERMANENT_FAILURE" if is_perm else "GREETING_META_RETRYABLE_FAILURE"
+                        logger.error(
+                            f"{log_tag} | lead_id={lead_id} | correlation_id={correlation_id} | "
+                            f"status_code={meta_err.status_code} | code={err_code} | error={meta_err}"
+                        )
+                        db_lead.welcome_whatsapp_sent = False
+                        db_lead.whatsapp_status = "FAILED"
+                        comm_ev = db.query(models.CommunicationEvent).filter(
+                            models.CommunicationEvent.lead_id == lead_id,
+                            models.CommunicationEvent.channel == "whatsapp",
+                            models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
+                        ).order_by(models.CommunicationEvent.created_at.desc()).first()
+                        if comm_ev:
+                            comm_ev.delivery_status = "FAILED"
+                            comm_ev.whatsapp_status = "FAILED"
+                            comm_ev.failure_reason = str(meta_err)
+                        db.commit()
+                        crud.update_communication_queue_status(db, item.id, status="FAILED", error=str(meta_err))
+                        DBLockManager.release_job_lock(db, lock_key)
+                        return True
+                    except Exception as send_err:
+                        logger.error(
+                            f"GREETING_META_RETRYABLE_FAILURE | lead_id={lead_id} | correlation_id={correlation_id} | "
+                            f"error={send_err}"
+                        )
+                        db_lead.welcome_whatsapp_sent = False
+                        db_lead.whatsapp_status = "FAILED"
+                        comm_ev = db.query(models.CommunicationEvent).filter(
+                            models.CommunicationEvent.lead_id == lead_id,
+                            models.CommunicationEvent.channel == "whatsapp",
+                            models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
+                        ).order_by(models.CommunicationEvent.created_at.desc()).first()
+                        if comm_ev:
+                            comm_ev.delivery_status = "FAILED"
+                            comm_ev.whatsapp_status = "FAILED"
+                            comm_ev.failure_reason = str(send_err)
+                        db.commit()
+                        crud.update_communication_queue_status(db, item.id, status="FAILED", error=str(send_err))
+                        DBLockManager.release_job_lock(db, lock_key)
+                        return True
+                finally:
+                    db.close()
+
+            else:
+                # ── GENERAL ONBOARDING TASK ──────────────────────────────────────
+                # Ensure lead is enqueued in EmailPacingScheduler for 3-minute sequential email pacing
+                if norm_lead.email and validate_email(norm_lead.email) and not db_lead.welcome_email_sent:
+                    try:
+                        from app.services.email_pacing_scheduler import get_email_pacing_scheduler
+                        get_email_pacing_scheduler().enqueue_lead(lead_id, correlation_id)
+                    except Exception as email_sched_err:
+                        logger.error(f"EMAIL_PACING_ENQUEUE_ERROR | lead_id={lead_id} | error={email_sched_err}")
+
+                # Execute secondary lead onboarding tasks (WhatsApp greeting, CRM group notification, Awareness init)
+                try:
+                    item_priority = getattr(item, "priority", 1)
+                    logger.info(
+                        f"FRESH_QUEUE_DISPATCH_ATTEMPT | lead_id={lead_id} | correlation_id={correlation_id} | "
+                        f"priority={item_priority} | trigger_action=process_new_lead | timestamp={now_iso}"
+                    )
+                    await process_new_lead(norm_lead, lead_id, request_id=correlation_id)
+                except Exception as post_proc_err:
+                    logger.error(f"POST_SEND_PROCESS_ERROR_IGNORED | lead_id={lead_id} | error={post_proc_err}")
+
+                # Step 5: Mark Queue Item COMPLETED
+                db = SessionLocal()
+                try:
+                    crud.update_communication_queue_status(db, item.id, status="COMPLETED")
+                    DBLockManager.release_job_lock(db, lock_key)
+                finally:
+                    db.close()
+
+                exec_time = time.time() - start_time
+                comp_iso = datetime.now(tz=timezone.utc).isoformat()
+                logger.info(
+                    f"QUEUE_TASK_HANDLED | lead_id={lead_id} | correlation_id={correlation_id} | "
+                    f"comm_event_id={comm_event_id} | retry_count={item.attempts} | queue_position={queue_position} | "
+                    f"worker_id={worker_id} | execution_time={exec_time:.2f}s | timestamp={comp_iso}"
+                )
+                return True
+
+        except Exception as exc:
+            err_trace = traceback.format_exc()
+            exec_time = time.time() - start_time
+            db = SessionLocal()
+            try:
+                fresh_item = db.query(models.LeadCommunicationQueue).filter(
+                    models.LeadCommunicationQueue.id == item.id
+                ).first()
+
+                curr_attempts = fresh_item.attempts if fresh_item else 1
+                if curr_attempts < self.max_attempts:
+                    backoff_secs = 10 * (2 ** (curr_attempts - 1))
+                    next_retry_at = datetime.now(tz=timezone.utc) + timedelta(seconds=backoff_secs)
+
+                    if fresh_item:
+                        fresh_item.status = "PENDING"
+                        fresh_item.next_eligible_send_at = next_retry_at
+                        fresh_item.last_error = str(exc)
+                        db.commit()
+
+                    fail_iso = datetime.now(tz=timezone.utc).isoformat()
+                    logger.warning(
+                        f"QUEUE_RETRY | lead_id={lead_id} | correlation_id={correlation_id} | "
+                        f"comm_event_id={comm_event_id} | queue_position={queue_position} | worker_id={worker_id} | "
+                        f"retry_count={curr_attempts}/{self.max_attempts} | error={exc} | "
+                        f"next_retry_in={backoff_secs}s | execution_time={exec_time:.2f}s | timestamp={fail_iso}"
+                    )
+                    DBLockManager.release_job_lock(db, lock_key)
+                    return False
+                else:
+                    crud.update_communication_queue_status(db, item.id, status="FAILED", error=str(exc))
+                    fail_iso = datetime.now(tz=timezone.utc).isoformat()
+                    logger.error(
+                        f"QUEUE_FAILED | lead_id={lead_id} | correlation_id={correlation_id} | "
+                        f"comm_event_id={comm_event_id} | retry_count={curr_attempts}/{self.max_attempts} | queue_position={queue_position} | "
+                        f"worker_id={worker_id} | execution_time={exec_time:.2f}s | error={exc} | timestamp={fail_iso}\n{err_trace}"
+                    )
+                    DBLockManager.release_job_lock(db, lock_key)
+                    return False
+            finally:
+                db.close()
+
+
+# Global singleton instance
+_comm_queue_service: Optional[LeadCommunicationQueueService] = None
+
+
+def get_lead_comm_queue_service() -> LeadCommunicationQueueService:
+    """Get the global LeadCommunicationQueueService singleton."""
+    global _comm_queue_service
+    if _comm_queue_service is None:
+        _comm_queue_service = LeadCommunicationQueueService()
+    return _comm_queue_service

@@ -1,0 +1,22 @@
+{
+  "collection": "faq",
+  "version": "7.2.0-retrieval-remediated",
+  "file_hashes": {
+    "FAQ 2026.pdf": "9ea127ce6ed3c89b27419abd81a5e092",
+    "Major FQQs for automation.pdf": "32e79dc65425aed44cfcc4b093824bfd",
+    "VS_Major FAQS for Automation.pdf": "1895e794bb5af8b4d3cfeee71fcbacbd",
+    "What's app QC.pdf": "42ffea2f29cbb8eb2779515c171ed273",
+    "Whats app Chatbot Document.pdf": "34fbe2e7090e4829e8d28175722bfea0"
+  },
+  "last_updated": "2026-08-30T13:19:36Z",
+  "chunk_count": 267,
+  "embedding_model": "BAAI/bge-m3",
+  "chunking_strategy": "semantic",
+  "source_files": [
+    "FAQ 2026.pdf",
+    "Major FQQs for automation.pdf",
+    "VS_Major FAQS for Automation.pdf",
+    "What's app QC.pdf",
+    "Whats app Chatbot Document.pdf"
+  ]
+}

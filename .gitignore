@@ -1,0 +1,48 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+!.env.template
+
+# OS & IDE / Editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.qodo/
+
+# Logs & runtime process files
+*.log
+*.pid
+
+# Python caches & test coverage
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local SQLite / test databases
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Deployment & manual backups
+backups/
+backups_*/
+*.bak
+*.bak*
+*.backup*
+*.pre-*
+
+# Root-level TeleCRM probe outputs
+telecrm_probe_results_*.json
+telecrm_auth_crack_*.json
+telecrm_push_probe_*.json

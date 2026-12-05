@@ -1,0 +1,13 @@
+# Dependencies — always reinstalled from package.json
+node_modules/
+npm-debug.log
+
+# Build output (CRA)
+build/
+
+# Environment file — passed at build time via docker-compose args
+.env
+
+# IDE / OS artifacts
+.DS_Store
+.vscode/

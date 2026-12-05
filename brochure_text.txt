@@ -1,0 +1,672 @@
+=== Page 1 ===
+India's Most Successful
+Data Engineering Integrated Gen AI 
+with our Experience Data Scientist   
+Empowered 1,000+ Data Aspirants Across India
+"Give us 90–120 days — we'll make you
+the candidate every company wants"
+1,000+
+Professionals
+Empowered
+100+
+Real-World
+Business Projects
+90–120
+Days to
+Job-Ready
+1,000+
+Total Course
+Enrollments
+Comprehensive industry-aligned analytics education
+Real-time hands-on project training in 09+ sectors
+Freelancing gigs + 3-mode structured job placement
+1,000+
+Career
+Transitions
+2,000+
+Consultations
+All Over India
+https://analyticsavenue.in
+supportteam@analyticsavenue.in
++91 75502 79838
+
+
+=== Page 2 ===
+COMPANY OVERVIEW
+Who We Are
+Analytics Avenue – AI Company 
+At Analytics Avenue, we empower individuals and businesses by making data analytics and AI a core capability for 
+the modern world.Through scalable EdTech platforms and advanced consulting solutions, we enable smarter 
+decisions, automation, and continuous upskilling. Backed by global industry expertise, we partner with organizations 
+to drive AI transformation and build future-ready talent ecosystems.
+Collaborated with 15+ Global Brands, Delivering high-impact data strategies and intelligent AI-driven solutions  
+1,000+
+Data Aspirants
+20+
+Global Clients
+2,000+
+Consultations
+India's
+Most Promising 
+Firm
+India's first integrated Data Analytics EdTech & IT solutions company — bridging skill gaps and transforming careers nationally
+
+
+=== Page 3 ===
+LEADERSHIP
+Subramani
+Data Scientist & Founder
+Analytics Avenue & AI Company 
+Visionary Leader Driving
+Data-Driven Innovation
+CAREER TIMELINE
+2018–2020 Data Scientist — Cognizant
+2021–2023 Senior Data Scientist — LatentView Analytics
+2023–Now Founder & Chief Data Scientist — Analytics Avenue LLP
+DOMAIN EXPERTISE
+Marketing Analytics Telemetry Analytics Financial Services
+Automobile Analytics EdTech Crypto & Asset Mgmt
+"Unemployment is India's silent pandemic. Data Analytics is my weapon of change."  – Subramani
+"Guided 100+ professionals  •  Empowered 25+ international brands  •  Guest Speaker at 25+ engineering colleges  •        +9175502 79838"
+
+
+=== Page 4 ===
+OUR MENTORS
+Meet Our Expert Mentors
+All mentors are active MNC professionals — they bring live tools, live projects & current market intelligence
+1 BI & Analytics Manager
+8+ Years  |  MNC – BFSI & SaaS
+KEY 
+FOCUS:
+Enterprise reporting, real-time 
+dashboards, AI-integrated BI
+SKILLS:
+Power BI  |  DAX  |  Dashboard 
+Design  |  Copilot AI  |  Azure 
+Synapse
+SECTOR: SaaS, BFSI
+Trained 500+ BI developer 
+Nijj
+2 Data Engineer
+6+ Years  |  MNC – Supply Chain & Cloud
+KEY 
+FOCUS:
+Cloud data architecture, pipeline 
+automation, scalable ETL
+SKILLS: SQL  |  Databricks  |  AWS Glue  |  
+Apache Spark  |  ETL Pipelines
+SECTOR: Supply Chain, Logistics, Retail
+Trained 1000 + Students 
+Mentors are not just trainers — they are current industry practitioners who assign real tasks, review real outputs & open real doors
+PRASANNA NISHANTH 
+
+=== Page 5 ===
+OUR MENTORS
+Meet Our Expert Mentors
+All mentors are active MNC professionals — they bring live tools, live projects & current market intelligence
+3 AI / GenAI Specialist
+3+ Years  |  MNC – Automobile & Telemetry
+KEY 
+FOCUS:
+GenAI product development, 
+autonomous AI agents, MLOps
+SKILLS: LangChain  |  LLMs  |  MLOps  |  
+TensorFlow  |  Claude 
+SECTOR: Automobile, Telemetry, 
+Manufacturing
+CERT: TensorFlow Developer, Google 
+Cloud AI
+4 Senior Data Scientist
+7+ Years  |  Cognizant / BFSI & Retail
+KEY 
+FOCUS:
+Customer analytics, churn 
+modelling, fraud detection
+SKILLS: ML  |  Predictive Modelling  |  
+Python  |  Gen AI
+SECTOR: BFSI, Retail, E-commerce
+CERT: IBM Data Science, Cognizant 
+Certified
+Mentors are not just trainers — they are current industry practitioners who assign real tasks, review real outputs & open real doors
+DEEPAK RAJ BALA 
+
+=== Page 6 ===
+OUR MENTORS
+Meet Our Expert Mentors
+All mentors are active MNC professionals — they bring live tools, live projects & current market intelligence
+5 Data Science Lead
+6+ Years  |  MNC – EdTech & E-commerce
+KEY 
+FOCUS:
+Business intelligence, market 
+analytics, stakeholder reporting
+SKILLS:
+Tableau  |  Analytics Strategy  |  
+Stakeholder Mgmt  |  Agile  |  
+Power BI
+SECTOR: EdTech, E-commerce, Fintech
+CERT: Tableau Desktop Specialist, Agile BA
+6 Bio Research Analyst 
+9+ Years  | MNC – Biotechnology Researcher
+KEY 
+FOCUS:
+Advanced statistics, causal 
+inference, global client delivery
+SKILLS: Statistical Modelling  |  R  |  Python  
+|  Causal AI  |  A/B Testing
+SECTOR: International – BFSI, Healthcare, 
+Retail
+CERT: Stanford ML, R Programming 
+Specialist
+Mentors are not just trainers — they are current industry practitioners who assign real tasks, review real outputs & open real doors
+KISHORE RIZWAN 
+AHMED
+
+=== Page 7 ===
+STRATEGY MODULE
+Learning Pathway to Career Readiness
+Structured to transform complete beginners into job-ready data professionals. Proven with 1,000+ candidates.
+Structured to transform complete beginners into job-ready data professionals. Proven with 1,000+ successful candidates across India
+
+
+=== Page 8 ===
+INDUSTRIAL PROJECTS
+Built By our previous successful data aspirants  
+Recreate 4+ expert-built projects across 9+ sectors. Add 2 cloud certifications. Be production-ready.
+Marketing Analytics
+Multi-channel attribution, CRM 
+analytics, social media ROI dashboards
+Telemetry Analytics
+IoT sensor pipelines, anomaly detection 
+& predictive maintenance for 
+manufacturing
+Supply Chain Analytics
+Demand forecasting, inventory 
+optimisation & supplier performance 
+reporting
+Automobile Analytics
+Vehicle diagnostics, fleet management 
+& predictive service scheduling
+Healthcare Analytics
+Patient vitals dashboard, hospital 
+operations & clinical outcome 
+intelligence
+Financial Analytics
+Revenue tracking, churn prediction & 
+risk exposure modeling for BFSI
+Bioinformatics
+Genomic data pipelines, drug discovery 
+models & biological pattern analysis
+Gen AI Projects
+Custom GPT/LLM apps, RAG pipelines, 
+automated reporting & AI workflows
+Structural Analytics
+NLP sentiment scoring, text 
+classification & social listening 
+dashboards
+🎓 2 Certifications Included: AWS / GCP / Databricks / Snowflake  •  Projects built by senior Data Scientists with 6–9 years experience
+
+
+=== Page 9 ===
+INDUSTRIAL PROJECTS
+Built By our previous successful data aspirants  
+🎓 2 Certifications Included: AWS / GCP / Databricks / Snowflake  •  Projects built by senior Data Scientists with 6–9 years experience
+Marketing 
+Analytics
+
+
+=== Page 10 ===
+INDUSTRIAL PROJECTS
+Built By our previous successful data aspirants  
+🎓 2 Certifications Included: AWS / GCP / Databricks / Snowflake  •  Projects built by senior Data Scientists with 6–9 years experience
+Telemetry Analytics
+
+
+=== Page 11 ===
+INDUSTRIAL PROJECTS
+Built By our previous successful data aspirants  
+🎓 2 Certifications Included: AWS / GCP / Databricks / Snowflake  •  Projects built by senior Data Scientists with 6–9 years experience
+Supply Chain Analytics
+
+
+=== Page 12 ===
+INDUSTRIAL PROJECTS
+Built By our previous successful data aspirants  
+🎓 2 Certifications Included: AWS / GCP / Databricks / Snowflake  •  Projects built by senior Data Scientists with 6–9 years experience
+Automobile Analytics
+
+
+=== Page 13 ===
+INDUSTRIAL PROJECTS
+Built By our previous successful data aspirants  
+🎓 2 Certifications Included: AWS / GCP / Databricks / Snowflake  •  Projects built by senior Data Scientists with 6–9 years experience
+Healthcare Analytics
+
+
+=== Page 14 ===
+INDUSTRIAL PROJECTS
+Built By our previous successful data aspirants  
+🎓 2 Certifications Included: AWS / GCP / Databricks / Snowflake  •  Projects built by senior Data Scientists with 6–9 years experience
+Financial Analytics
+
+
+=== Page 15 ===
+INDUSTRIAL PROJECTS
+Built By our previous successful data aspirants  
+🎓 2 Certifications Included: AWS / GCP / Databricks / Snowflake  •  Projects built by senior Data Scientists with 6–9 years experience
+Bioinformatics
+
+
+=== Page 16 ===
+INDUSTRIAL PROJECTS
+Built By our previous successful data aspirants  
+🎓 2 Certifications Included: AWS / GCP / Databricks / Snowflake  •  Projects built by senior Data Scientists with 6–9 years experience
+GenAI Projects 
+
+
+=== Page 17 ===
+PLACEMENT OPPORTUNITIES
+3 Modes of Placement Opportunities
+Diverse pathways engineered to maximise your chances of landing the right role at the right company
+MODE 01 — Organic Job Calls
+We set up profiles across 9 exclusive, low-
+competition portals that attract high-quality 
+placement opportunities with far less noise 
+than traditional job boards.
+9+ secret high-signal low-competition portals
+Expert profile optimisation & keyword strategy
+Direct recruiter connects & interview scheduling
+Higher shortlist rate vs. Naukri/LinkedIn postings
+MODE 02 — Project Acquisition
+As a growing IT analytics startup, we acquire 
+live projects from overseas and domestic 
+clients — giving candidates real deliverables 
+that directly prove their skills to hirers.
+Live domestic & overseas project allocations
+Project selection sessions with expert review
+Real deliverables for your portfolio
+Shortlisting advantage: show your work, not just 
+resume
+MODE 03 — Referral Programs
+Professional referral support from industry 
+experts — our 5,000+ data community across 
+India provides MNC referrals, peer connections, 
+and job updates that strengthen your 
+application success.
+5,000+ data professionals in our community
+MNC referral drives every month
+Internal job updates before they go public
+Weekend placement connects & mock GD rounds
+"Our 3-mode approach gives every candidate multiple simultaneous pathways — maximising the speed and quality of placement"
+
+
+=== Page 18 ===
+Our Program 
+"Our 3-mode approach gives every candidate multiple simultaneous pathways — maximising the speed and quality of placement"
+
+
+=== Page 19 ===
+PROGRAM MODULE — PYTHON
+Python for
+Data Analytics
+Duration: 6 Weeks
+Mode: Live + Recorded
+Level: Beginner → Advanced
+Salary: ₹5–18 LPA
+Roles: Data Analyst  •  Python Developer  •  ML Analyst
+Python for Data Analytics
+CORE CURRICULUM
+Python fundamentals, data structures & OOP
+Pandas & NumPy — data manipulation & analysis
+Data cleaning, wrangling & preprocessing pipelines
+Matplotlib, Seaborn & Plotly — visual storytelling
+Top 50 EDA techniques — statistical analysis, 
+hypothesis testing & data storytelling
+Scikit-learn ML intro — regression, classification, 
+clustering
+Git & GitHub — portfolio & version control
+Advanced project portfolio: Customer 
+Segmentation, Time Forecasting Models, ML 
+Applications & EDA-based business projects
+2026 TRENDS & AI INTEGRATION
+Copilot AI inside Jupyter — auto-generates Python code 
+from prompts
+PyTorch now more popular than TensorFlow (2025 
+Google Trends)
+GenAI integration growing 3x faster than classical ML 
+libraries
+Python + Snowflake/BigQuery = most in-demand stack in 
+2026
+AutoML (H2O.ai, DataRobot) — analysts now build 
+models without PhD
+LangChain & LlamaIndex — Python is the #1 GenAI 
+language
+Data Engineer + AI skills = ₹12–25 LPA packages at MNCs
+Market: 34% job growth forecast by 2032 (US BLS)  •  India: 11M data jobs by 2026  •  Python appears in 1 in 3 data analyst j ob postings
+Avg. salary with AI skills: ₹8–18 LPA  (+60% uplift)
+
+=== Page 20 ===
+PROGRAM MODULE — SQL
+SQL for
+Data Analytics
+Duration: 6 Weeks
+Mode: Live + Recorded
+Level: Beginner → Advanced
+Salary: ₹4–12 LPA
+Roles: SQL Dev  •  Data Engineer  •  Database engineer 
+Senior cloud SQL roles: ₹4 - 12 LPA
+SQL for Data Analytics
+CORE CURRICULUM
+SQL basics — SELECT, WHERE, GROUP BY, ORDER 
+BY
+Advanced queries — JOINs, CTEs, subqueries, 
+window functions
+Query optimisation & performance tuning
+Analytical data modelling & warehouse schema 
+design
+ETL/ELT pipeline concepts & data transformation
+Cloud SQL — BigQuery, Snowflake, Redshift, 
+Azure SQL
+SQL Bank: 500+ practice questions —
+fundamentals to advanced + case study 
+walkthroughs
+Domain specific Projects 
+2026 TRENDS & AI INTEGRATION
+Natural Language SQL — Microsoft Copilot writes SQL 
+from plain English questions
+Google BigQuery ML: build ML models with just SQL 
+commands, no Python needed
+Snowflake Intelligence — query & act on data by asking 
+questions in natural language
+60%+ enterprise workloads now on cloud — SQL + 
+AWS/GCP = critical skill combo
+50%+ global developers still use SQL-based systems —
+demand never declining
+Real-time SQL streaming with Apache Kafka + Spark SQL 
+— next frontier
+Cloud-focused SQL roles: ₹18–30 LPA at Wipro, TCS, 
+Fractal, Sigmoid
+SQL appears in virtually every data analyst job posting in India  •  Entry: ₹4–8 LPA  •  Mid: ₹10–18 LPA  •  Senior cloud: ₹20 LPA+
+
+
+=== Page 21 ===
+PROGRAM MODULE — POWER BI
+Power BI for
+Data Visualisation
+Duration: 5 Weeks
+Mode: Live + Recorded
+Level: Beginner → Advanced
+Salary: ₹7–20 LPA
+Roles: Data Analyst  •  BI Developer  •  Power BI Dev
+AI-skilled BI analysts: ₹4 – 12 LPA 
+Power BI for Data Visualisation
+CORE CURRICULUM
+Data visualisation fundamentals & chart selection 
+principles
+Power BI Desktop — data modelling, DAX & 
+relationships
+Executive dashboard design & business 
+storytelling
+Advanced DAX — time intelligence, calculated 
+tables, KPIs
+Data connectors — SQL, Excel, SharePoint, APIs, 
+cloud sources
+Enterprise BI design & semantic data modelling
+3 sector projects — Retail, Healthcare, Finance 
+dashboards
+Power BI Service — publish, schedule & manage 
+reports
+2026 TRENDS & AI INTEGRATION
+Microsoft Copilot in Power BI — builds dashboards from 
+natural language prompts
+AI Insights: anomaly detection, key influencers & smart 
+narratives built-in
+Tableau Pulse & Looker AI auto-generate data narratives 
+for executives
+Power BI + Azure Synapse — real-time streaming 
+analytics at enterprise scale
+Self-service BI: marketing managers now build own 
+dashboards — no IT needed
+AutoML inside Power BI — predict outcomes without 
+writing a single line of code
+BI Analysts with AI skills: ₹12–20 LPA — fastest-growing 
+analytics role 2026
+Power BI is embedded in 85%+ Indian MNCs  •  Copilot AI transforms how dashboards are built  •  Strong demand in BFSI, Healthcare & E-commerce
+
+
+=== Page 22 ===
+PROGRAM MODULE — ML & GEN AI
+Machine Learning &
+Generative AI
+Duration: 8 Weeks
+Mode: Live + Recorded
+Level: Intermediate → Adv
+Salary: ₹10–35 LPA
+Roles: AI Engineer  •  GenAI Dev  •  ML Engineer
+GenAI roles: ₹18–50 LPA  •  Fastest growing career 2026
+ML & Generative AI
+CORE CURRICULUM
+AI & ML foundations — supervised, unsupervised 
+& reinforcement
+LLMs — GPT, Gemini, Claude — architecture & 
+applications
+Prompt engineering & RAG (Retrieval-
+Augmented Generation)
+LangChain, LlamaIndex & vector database 
+integration
+Building custom GenAI products & AI-powered 
+workflows
+Top 6 ML models used by International Brand 
+Hugging Face, Fine-tuning & open-source LLM 
+deployment
+Production-ready GenAI application — domain-
+specific, end-to-end delivery with business 
+insights & presentation-ready output
+2026 MARKET INTELLIGENCE
+GenAI growing 3× faster than classical ML libraries —
+PyTorch now #1 AI framework
+Agentic AI — autonomous agents that plan, execute & 
+verify entire workflows
+RAG evolving beyond vector search → graph-aware, 
+hybrid & multimodal retrieval
+AI factories: Procter & Gamble, Intuit building internal 
+GenAI operating systems
+Prompt engineering is the fastest ROI skill for any data 
+professional in 2026
+35% CAGR in data + AI sector — 5–7 lakh openings in 
+Bengaluru & Hyderabad
+GenAI Developer salary: ₹18–50 LPA  •  MLOps: ₹20–35 
+LPA at top MNCs
+Data Science platform market: $676 billion by 2034 (CAGR 16.2%)  •  GenAI + ML = highest paying data career in India 2026
+
+
+=== Page 23 ===
+HIRING LANDSCAPE 2026
+Companies Actively Hiring Data Talent
+India will create 11 million data & analytics jobs by 2026 — opportunities are everywhere
+₹3–6 LPA
+Fresher
+(0–2 yrs)
+₹8–15 LPA
+Mid Level
+(2–5 yrs)
+₹15–35 LPA
+Senior
+(5+ yrs)
+₹18–50 LPA
+GenAI Specialist
+TOP COMPANIES HIRING RIGHT NOW
+TCS
+ Infosys
+ Wipro
+ HCL
+ Analytics Avenue 
+ Accenture
+Cognizant
+ LTIMindtree
+ Mphasis
+ Hexaware
+ Zoho
+ Freshworks
+LatentView
+ Tiger Analytics
+ Mu Sigma
+ TheMathCompany
+ Sigmoid
+ Fractal
+Data Analyst  •  BI Developer  •  SQL Developer  •  Data Engineer  •  ML Engineer  •  AI Specialist  •  Product Analyst  •  GenAI Developer
+https://analyticsavenue.in |  supportteam@analyticsavenue.in   |            +91 75502 79838  |
+
+
+=== Page 24 ===
+ONBOARDING & PLACEMENT JOURNEY
+Your Journey With Us
+A structured 8-step process from registration to your dream data role
+1 Register
+Complete registration & attend 
+presentation with our data 
+expert panel
+2 Connect
+One-to-one to get your data 
+prescription and kickstart your 
+journey 
+3 Demo & Onboard
+Attend 2 free demo sessions,
+→ complete Payment get 
+materials access 
+4 Learn & Build
+Stick to your goal sheet, get 
+mentor allocation & complete 
+tasks every week
+5 Projects
+Join domain expert sessions —
+kick-start your allocated industry 
+projects
+6 Certify
+Complete 2 industry 
+certifications: AWS, GCP, 
+Databricks or Snowflake
+7 Placement Prep
+Set-up your portfolio in 5+ 
+different Engines 
+8 Get Placed
+3-mode placement: Organic job 
+calls, project acquisition & 
+referral network
+"5,000+ enrollments received  •  100 candidates shortlisted per year for expert internship  •  Strong data analytics community across India"
+
+
+=== Page 25 ===
+GUEST LECTURES & WORKSHOPS
+Our Proud Moments (2022–2025)
+From engineering colleges to corporate boardrooms — building India's data ecosystem
+50+
+Engineering Colleges
+as Guest Speakers
+10K+
+Students Addressed
+Across India
+200+
+AI Depts Established
+in Colleges (2022–25)
+5+
+Faculty Development
+Programs (FDP)
+PROGRAMS & ACTIVITIES DELIVERED
+Online internships for engineering students
+ AI value-added programs for elective courses
+ Corporate training & upskilling programs
+Online AI courses delivered pan-India
+ Faculty Development Programs (FDP) 
+nationwide
+ Hiring drives with open GDs and assessments
+Industry collaboration — real projects to 
+students
+ Guest seminars at IITs, NITs & tier-2 colleges
+ 5,000+ community members across data 
+channels
+"Addressed 10,000+ students  • Gain 3-5 Years data engineering to crack interview 
+
+
+=== Page 26 ===
+e
+Data Analyst  •  BI Developer  •  SQL Developer  •  Data Engineer  •  ML Engineer  •  AI Specialist  •  Product Analyst  •  GenAI Developer
+https://analyticsavenue.in |  supportteam@analyticsavenue.in  |            +91 75502 79838  |
+R E V I E W S
+
+
+=== Page 27 ===
+e
+Data Analyst  •  BI Developer  •  SQL Developer  •  Data Engineer  •  ML Engineer  •  AI Specialist  •  Product Analyst  •  GenAI Developer
+R E V I E W S  
+https://analyticsavenue.in |  supportteam@analyticsavenue.in  |            +91 75502 79838  |
+
+
+=== Page 28 ===
+e
+Data Analyst  •  BI Developer  •  SQL Developer  •  Data Engineer  •  ML Engineer  •  AI Specialist  •  Product Analyst  •  GenAI Developer
+R E V I E W S  
+https://analyticsavenue.in |  supportteam@analyticsavenue.in  |            +91 75502 79838  |
+
+
+=== Page 29 ===
+e
+Data Analyst  •  BI Developer  •  SQL Developer  •  Data Engineer  •  ML Engineer  •  AI Specialist  •  Product Analyst  •  GenAI Developer
+R E V I E W S  
+https://analyticsavenue.in |  supportteam@analyticsavenue.in  |            +91 75502 79838  |
+
+
+=== Page 30 ===
+e
+Data Analyst  •  BI Developer  •  SQL Developer  •  Data Engineer  •  ML Engineer  •  AI Specialist  •  Product Analyst  •  GenAI Developer
+R E V I E W S  
+https://analyticsavenue.in |  supportteam@analyticsavenue.in  |            +91 75502 79838  |
+
+
+=== Page 31 ===
+e
+Data Analyst  •  BI Developer  •  SQL Developer  •  Data Engineer  •  ML Engineer  •  AI Specialist  •  Product Analyst  •  GenAI Developer
+R E V I E W S  
+https://analyticsavenue.in |  supportteam@analyticsavenue.in  |            +91 75502 79838  |
+
+
+=== Page 32 ===
+GUEST LECTURES & WORKSHOPS
+Our Achievements (2022–2025)
+"Addressed 10,000+ students  • our CEO is Recognized as Tamil Nadu’s Top AI speaker  
+
+
+=== Page 33 ===
+ONBOARDING & PLACEMENT JOURNEY
+Your Journey With Us
+"5,000+ enrollments received  •  100 candidates shortlisted per year for expert internship  •  Strong data analytics community across India"
+
+
+=== Page 34 ===
+e
+Data Analyst  •  BI Developer  •  SQL Developer  •  Data Engineer  •  ML Engineer  •  AI Specialist  •  Product Analyst  •  GenAI Developer
+Honours 
+https://analyticsavenue.in |  supportteam@analyticsavenue.in  |            +91 75502 79838  |
+
+
+=== Page 35 ===
+e
+Data Analyst  •  BI Developer  •  SQL Developer  •  Data Engineer  •  ML Engineer  •  AI Specialist  •  Product Analyst  •  GenAI Developer
+Honours 
+https://analyticsavenue.in |  supportteam@analyticsavenue.in  |            +91 75502 79838  |
+
+
+=== Page 36 ===
+CONTACT US
+Let’s Build Something Smarter
+Reach out and begin your data analytics journey today
+WEBSITE EMAIL
+supportteam@analyticsavenue.in
+Whatsapp 
++91 75502 79838
+5,000+ Enrollments  |  100 Candidates Placed/Year  |  Pan-India Analytics Community
+Data Analyst  |  BI Developer  |  SQL Developer  |  Data Engineer  |  ML Engineer  |  AI Specialist  |  Product Analyst  |  GenAI Developer
+https://analyticsavenue.in
+https://analyticsavenue.in |  supportteam@analyticsavenue.in  |         +91 75502 79838  |
+
+

@@ -1,0 +1,32 @@
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Virtual environments — never goes into the image
+venv/
+.venv/
+env/
+
+# Environment file — injected at runtime via docker-compose env_file
+.env
+
+# Test / debug scripts — not needed in production
+telecrm_auth_crack*.json
+telecrm_probe_results*.json
+telecrm_push_probe*.json
+test_*.py
+forensic_*.py
+webhook_inspector.py
+sample_outputs.txt
+
+# IDE / OS artifacts
+.vscode/
+.idea/
+__MACOSX/
+*.DS_Store
+
+# Alembic migration state (not source code)
+migrations/versions/__pycache__/
