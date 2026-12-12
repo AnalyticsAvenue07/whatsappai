@@ -107,6 +107,23 @@ class LeadCommunicationQueueService:
                 )
                 return None
 
+            if getattr(lead, "historical_import", False):
+                logger.info(
+                    f"QUEUE_ENQUEUE_SKIPPED | lead_id={db_lead_id} | correlation_id={correlation_id} | "
+                    f"reason=historical_import | trigger_source={trigger_source}"
+                )
+                return None
+
+            if correlation_id.startswith("notif_greeting_"):
+                from app.services.consent_service import evaluate_lead_consent
+                wa_consent = evaluate_lead_consent(db, lead, "whatsapp", lead_id=db_lead_id)
+                if not wa_consent.allowed:
+                    logger.info(
+                        f"QUEUE_ENQUEUE_SKIPPED | lead_id={db_lead_id} | correlation_id={correlation_id} | "
+                        f"reason={wa_consent.reason} | trigger_source={trigger_source}"
+                    )
+                    return None
+
             entry = crud.enqueue_lead_communication(
                 db, db_lead_id, correlation_id,
                 next_eligible_send_at=next_eligible_send_at,

@@ -424,6 +424,11 @@ class LeadSyncScheduler:
 
                     crud.update_lead(db, existing_lead.id, update_data)
 
+                    # Sync explicit TeleCRM consent updates/revocations before status/awareness/followup dispatch
+                    if not getattr(existing_lead, "historical_import", False):
+                        from app.services.consent_service import ConsentService
+                        ConsentService.sync_explicit_consent_from_payload(db, existing_lead, lead.raw_payload)
+
                     logger.info(
                         f"LEAD_UPDATED | lead_id={lead.lead_id} | name={lead.name} | status_changed={status_changed}"
                     )
@@ -463,6 +468,10 @@ class LeadSyncScheduler:
                         except Exception:
                             pass
                 else:
+                    # Idempotent consent check even if top-level lead columns were unchanged
+                    if not getattr(existing_lead, "historical_import", False) and isinstance(lead.raw_payload, dict):
+                        from app.services.consent_service import ConsentService
+                        ConsentService.sync_explicit_consent_from_payload(db, existing_lead, lead.raw_payload)
                     logger.debug(
                         f"LEAD_SYNC_SKIPPED_NO_CHANGES | lead_id={lead.lead_id}"
                     )
@@ -596,6 +605,11 @@ class LeadSyncScheduler:
                 new_lead.last_seen_at = now_utc
                 db.commit()
                 db.refresh(new_lead)
+
+                # Persist explicit documented TeleCRM consent (grant or denial) immediately at intake
+                if not getattr(new_lead, "historical_import", False):
+                    from app.services.consent_service import ConsentService
+                    ConsentService.sync_explicit_consent_from_payload(db, new_lead, lead.raw_payload)
 
                 logger.info(
                     f"[{request_id}] LEAD_IMPORTED | lead_id={lead.lead_id} | name={lead.name} | "

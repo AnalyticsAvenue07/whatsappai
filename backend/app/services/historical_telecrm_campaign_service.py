@@ -508,6 +508,12 @@ class HistoricalTeleCRMCampaignService:
 
         # 3. Inspect imported TeleCRM lead.data / fields for documented channel consent
         raw_data = lead.data if isinstance(getattr(lead, "data", None), dict) else {}
+        if (
+            isinstance(raw_data.get("raw_payload"), dict)
+            and "fields" not in raw_data
+            and "consent" not in raw_data
+        ):
+            raw_data = raw_data["raw_payload"]
         fields = raw_data.get("fields", {}) if isinstance(raw_data.get("fields"), dict) else {}
         nested_consent = raw_data.get("consent", {}) if isinstance(raw_data.get("consent"), dict) else {}
 
@@ -581,6 +587,41 @@ class HistoricalTeleCRMCampaignService:
                 consent_timestamp=ts_iso_val,
                 evidence_ref=evidence_ref,
             )
+
+        # Detect conflicting or ambiguous consent signals across nested & flat TeleCRM keys
+        channel_keys = (
+            ("email_consent", "email_opt_in", "marketing_email_consent", "consent_email", "email_marketing_consent", "newsletter_consent")
+            if channel == "email"
+            else ("whatsapp_consent", "whatsapp_opt_in", "wa_consent", "marketing_whatsapp_consent", "consent_whatsapp", "whatsapp_marketing_consent")
+        )
+        observed_parsed: List[Optional[bool]] = []
+        cn_val = nested_consent.get(channel)
+        if cn_val is not None:
+            if isinstance(cn_val, dict):
+                raw_cn = cn_val.get("granted", cn_val.get("opt_in", cn_val.get("status")))
+                observed_parsed.append(_parse_bool_consent(raw_cn) if raw_cn is not None else None)
+            else:
+                observed_parsed.append(_parse_bool_consent(cn_val))
+        for container in (fields, raw_data):
+            for key in channel_keys:
+                if key in container and container[key] is not None:
+                    observed_parsed.append(_parse_bool_consent(container[key]))
+
+        if observed_parsed:
+            if any(v is None for v in observed_parsed):
+                return ConsentEvaluation(
+                    channel=channel,
+                    status="UNAVAILABLE_PENDING_REVIEW",
+                    granted=False,
+                    exclusion_reason="AMBIGUOUS_CONSENT_VALUE",
+                )
+            if True in observed_parsed and False in observed_parsed:
+                return ConsentEvaluation(
+                    channel=channel,
+                    status="DENIED",
+                    granted=False,
+                    exclusion_reason="CONFLICTING_CONSENT_SIGNALS",
+                )
 
         # 3a. Nested consent.<channel>
         channel_nested = nested_consent.get(channel)
@@ -683,10 +724,12 @@ class HistoricalTeleCRMCampaignService:
         consent_timestamp: datetime,
         evidence_reference: Optional[str] = None,
         recorded_by: Optional[str] = None,
+        revoked_at: Optional[datetime] = None,
     ) -> models.LeadConsentRecord:
         """
         Persist explicit, provenance-backed recipient consent evidence.
         Requires non-empty consent_source and explicit consent_timestamp.
+        Idempotent when identical state is re-recorded; logs transition history in AuditLog.
         """
         if channel not in MARKETING_CHANNELS:
             raise ValueError(f"Unsupported consent channel: {channel}")
@@ -700,34 +743,89 @@ class HistoricalTeleCRMCampaignService:
             raise ValueError(f"Lead {lead_id} not found")
 
         ts_utc = _to_utc(consent_timestamp)
+        src_clean = consent_source.strip()
+        ev_clean = str(evidence_reference).strip() if evidence_reference and str(evidence_reference).strip() else None
+        granted_bool = bool(consent_granted)
+        target_revoked_at = None if granted_bool else (_to_utc(revoked_at) or ts_utc)
+
         existing = (
             db.query(models.LeadConsentRecord)
             .filter(
                 models.LeadConsentRecord.lead_id == lead_id,
                 models.LeadConsentRecord.channel == channel,
             )
+            .order_by(models.LeadConsentRecord.id.desc())
             .first()
         )
         if existing:
-            existing.consent_granted = bool(consent_granted)
-            existing.consent_source = consent_source.strip()
+            prev_ts = _to_utc(existing.consent_timestamp)
+            prev_rev = _to_utc(existing.revoked_at)
+            same_rev_state = (prev_rev is None and granted_bool) or (
+                not granted_bool and prev_rev is not None and (revoked_at is None or prev_rev == target_revoked_at)
+            )
+            if (
+                bool(existing.consent_granted) == granted_bool
+                and (existing.consent_source or "") == src_clean
+                and prev_ts == ts_utc
+                and (existing.evidence_reference or None) == ev_clean
+                and same_rev_state
+            ):
+                return existing
+
+            prev_snapshot = {
+                "consent_granted": bool(existing.consent_granted),
+                "consent_source": existing.consent_source,
+                "consent_timestamp": prev_ts.isoformat() if prev_ts else None,
+                "evidence_reference": existing.evidence_reference,
+                "revoked_at": prev_rev.isoformat() if prev_rev else None,
+            }
+            event_type = (
+                "CONSENT_REVOKED"
+                if (existing.consent_granted and not granted_bool)
+                else ("CONSENT_UPDATED" if granted_bool else "CONSENT_DENIED")
+            )
+            existing.consent_granted = granted_bool
+            existing.consent_source = src_clean
             existing.consent_timestamp = ts_utc
-            existing.evidence_reference = evidence_reference
+            existing.evidence_reference = ev_clean
             existing.recorded_by = recorded_by
-            existing.revoked_at = None if consent_granted else datetime.now(tz=timezone.utc)
+            existing.revoked_at = None if granted_bool else target_revoked_at
             rec = existing
         else:
+            prev_snapshot = None
+            event_type = "CONSENT_GRANTED" if granted_bool else "CONSENT_DENIED"
             rec = models.LeadConsentRecord(
                 lead_id=lead_id,
                 channel=channel,
-                consent_granted=bool(consent_granted),
-                consent_source=consent_source.strip(),
+                consent_granted=granted_bool,
+                consent_source=src_clean,
                 consent_timestamp=ts_utc,
-                evidence_reference=evidence_reference,
+                evidence_reference=ev_clean,
                 recorded_by=recorded_by,
-                revoked_at=None if consent_granted else datetime.now(tz=timezone.utc),
+                revoked_at=target_revoked_at,
             )
             db.add(rec)
+
+        db.add(
+            models.AuditLog(
+                event_type=event_type,
+                lead_id=lead_id,
+                phone=getattr(lead, "phone", None),
+                details={
+                    "channel": channel,
+                    "previous": prev_snapshot,
+                    "new": {
+                        "consent_granted": granted_bool,
+                        "consent_source": src_clean,
+                        "consent_timestamp": ts_utc.isoformat() if ts_utc else None,
+                        "evidence_reference": ev_clean,
+                        "recorded_by": recorded_by,
+                        "revoked_at": rec.revoked_at.isoformat() if rec.revoked_at else None,
+                    },
+                },
+                severity="info" if granted_bool else "warning",
+            )
+        )
         db.commit()
         db.refresh(rec)
         return rec

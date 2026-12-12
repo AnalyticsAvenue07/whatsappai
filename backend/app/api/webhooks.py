@@ -1089,6 +1089,9 @@ async def telecrm_webhook(
                 )
                 db_lead = crud.create_lead(db, lead_create)
                 db_action = "created"
+                if not getattr(db_lead, "historical_import", False):
+                    from app.services.consent_service import ConsentService
+                    ConsentService.sync_explicit_consent_from_payload(db, db_lead, lead.raw_payload)
                 logger.info(
                     "LEAD_CREATED_DB | "
                     f"db_id={db_lead.id} | "
@@ -1128,6 +1131,9 @@ async def telecrm_webhook(
 
             db_lead = crud.update_lead(db, existing_lead.id, update_fields)
             db_action = "updated"
+            if not getattr(db_lead, "historical_import", False):
+                from app.services.consent_service import ConsentService
+                ConsentService.sync_explicit_consent_from_payload(db, db_lead, lead.raw_payload)
             logger.info(
                 "LEAD_UPDATED_DB | "
                 f"db_id={existing_lead.id} | "
@@ -1212,22 +1218,43 @@ async def telecrm_webhook(
                 finally:
                     _eq_db.close()
 
-                try:
-                    from app.services.email_pacing_scheduler import get_email_pacing_scheduler
-                    get_email_pacing_scheduler().enqueue_lead(db_lead_id, request_id)
-                except Exception as email_sched_err:
-                    logger.error(f"[{request_id}] EMAIL_PACING_ENQUEUE_ERROR | lead_id={lead.lead_id} | error={email_sched_err}")
+                from app.services.consent_service import evaluate_lead_consent
+                wa_ok = evaluate_lead_consent(db, db_lead, "whatsapp", lead_id=db_lead_id).allowed
+                em_ok = evaluate_lead_consent(db, db_lead, "email", lead_id=db_lead_id).allowed
 
-                get_lead_comm_queue_service().enqueue_lead(
-                    db_lead_id, request_id,
-                    next_eligible_send_at=_db_eligible,
-                )
-                logger.info(
-                    "COMMUNICATION_QUEUE_ENQUEUED | "
-                    f"lead_id={lead.lead_id} | db_id={db_lead_id} | "
-                    f"next_eligible_send_at={_db_eligible.isoformat() if _db_eligible else 'immediate'} | "
-                    f"request_id={request_id}"
-                )
+                if em_ok:
+                    try:
+                        from app.services.email_pacing_scheduler import get_email_pacing_scheduler
+                        get_email_pacing_scheduler().enqueue_lead(db_lead_id, request_id)
+                    except Exception as email_sched_err:
+                        logger.error(f"[{request_id}] EMAIL_PACING_ENQUEUE_ERROR | lead_id={lead.lead_id} | error={email_sched_err}")
+
+                if wa_ok or em_ok:
+                    get_lead_comm_queue_service().enqueue_lead(
+                        db_lead_id, request_id,
+                        next_eligible_send_at=_db_eligible,
+                    )
+                    logger.info(
+                        "COMMUNICATION_QUEUE_ENQUEUED | "
+                        f"lead_id={lead.lead_id} | db_id={db_lead_id} | "
+                        f"next_eligible_send_at={_db_eligible.isoformat() if _db_eligible else 'immediate'} | "
+                        f"request_id={request_id}"
+                    )
+                else:
+                    # Keep internal CRM group notification active without creating candidate outbound queues
+                    background_tasks.add_task(
+                        _task_crm_notification,
+                        lead,
+                        db_lead_id,
+                        db_action,
+                        telecrm_svc,
+                        request_id,
+                    )
+                    logger.info(
+                        "COMMUNICATION_QUEUE_SKIPPED_NO_CONSENT | "
+                        f"lead_id={lead.lead_id} | db_id={db_lead_id} | "
+                        f"crm_notification_triggered=True | request_id={request_id}"
+                    )
         else:
             background_tasks.add_task(
                 _run_lead_created_tasks,

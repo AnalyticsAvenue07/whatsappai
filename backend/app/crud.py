@@ -28,6 +28,9 @@ def create_lead(db: Session, lead: schemas.LeadCreate):
     db.refresh(db_lead)
 
     if not getattr(db_lead, "historical_import", False):
+        if isinstance(getattr(db_lead, "data", None), dict):
+            from app.services.consent_service import ConsentService
+            ConsentService.sync_explicit_consent_from_payload(db, db_lead, db_lead.data)
         create_initial_communication_events_transaction(db, db_lead.id)
         db.refresh(db_lead)
 
@@ -561,64 +564,69 @@ def create_initial_communication_events_transaction(db: Session, lead_id: int) -
 
     events = []
     from app.config import settings
+    from app.services.consent_service import evaluate_lead_consent
+    from app.services.meta_template_registry import MetaTemplateRegistry
+
     outbound_enabled = getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False)
 
-    # 1. Welcome Email (Priority 2)
+    # 1. Welcome Email (Priority 2) — requires explicit email consent
     if db_lead.email and outbound_enabled:
-        e_email = create_initial_communication_event(
-            db,
-            lead_id=lead_id,
-            channel="email",
-            message_type="WELCOME_EMAIL",
-            recipient=db_lead.email,
-            subject="Welcome to Analytics Avenue",
-            message=f"Welcome email queued for {db_lead.name or db_lead.email}",
-            delivery_status="QUEUED",
-            template_name="welcome_v2",
-            message_version="2.0",
-            priority=2,
-            queue_lane="CUSTOMER_EMAIL",
-        )
-        if e_email:
-            events.append(e_email)
-            db_lead.email_status = "QUEUED"
-
-    # 2. Welcome WhatsApp (Priority 1)
-    if db_lead.phone and outbound_enabled:
-        from app.config import settings
-        from app.services.knowledge_base import AvyKnowledgeProvider
-        from app.utils.comm_utils import normalize_name
-        consultant_name = AvyKnowledgeProvider.get_consultant_name(lead_id) or "Lokha"
-        candidate_name = normalize_name(db_lead.name) if db_lead.name else "there"
-        tmpl_name = getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
-        tmpl_params = [candidate_name, consultant_name] if tmpl_name == "aa_freshlead_welcome_v1" else [consultant_name]
-
-        logger.info(
-            f"[lead_{lead_id}] GREETING_PARAMS_CREATED | event_id=None | lead_id={lead_id} | "
-            f"template={tmpl_name} | params={tmpl_params} | params_count={len(tmpl_params)}"
-        )
-
-        e_wa = create_initial_communication_event(
-            db,
-            lead_id=lead_id,
-            channel="whatsapp",
-            message_type="WELCOME_WHATSAPP",
-            recipient=db_lead.phone,
-            message=f"Welcome WhatsApp queued for {db_lead.name or db_lead.phone}",
-            delivery_status="QUEUED",
-            template_name=tmpl_name,
-            template_params=tmpl_params,
-            message_version="1.0",
-            priority=1,
-            queue_lane="CUSTOMER_WHATSAPP_META",
-        )
-        if e_wa:
-            events.append(e_wa)
-            db_lead.whatsapp_status = "QUEUED"
-            logger.info(
-                f"[{e_wa.id}] GREETING_PARAMS_PERSISTED | event_id={e_wa.id} | lead_id={lead_id} | "
-                f"template={tmpl_name} | params={e_wa.template_params} | params_count={len(e_wa.template_params) if e_wa.template_params else 0}"
+        email_consent = evaluate_lead_consent(db, db_lead, "email", lead_id=lead_id)
+        if email_consent.allowed:
+            e_email = create_initial_communication_event(
+                db,
+                lead_id=lead_id,
+                channel="email",
+                message_type="WELCOME_EMAIL",
+                recipient=db_lead.email,
+                subject="Welcome to Analytics Avenue",
+                message=f"Welcome email queued for {db_lead.name or db_lead.email}",
+                delivery_status="QUEUED",
+                template_name="welcome_v2",
+                message_version="2.0",
+                priority=2,
+                queue_lane="CUSTOMER_EMAIL",
             )
+            if e_email:
+                events.append(e_email)
+                db_lead.email_status = "QUEUED"
+
+    # 2. Welcome WhatsApp (Priority 1) — requires explicit WhatsApp consent
+    if db_lead.phone and outbound_enabled:
+        wa_consent = evaluate_lead_consent(db, db_lead, "whatsapp", lead_id=lead_id)
+        if wa_consent.allowed:
+            tmpl_name = (
+                getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
+                or "aa_freshlead_welcome_v1"
+            ).strip()
+            spec, tmpl_params = MetaTemplateRegistry.extract_parameters_for_template(tmpl_name, db_lead)
+
+            logger.info(
+                f"[lead_{lead_id}] GREETING_PARAMS_CREATED | event_id=None | lead_id={lead_id} | "
+                f"template={tmpl_name} | params={tmpl_params} | params_count={len(tmpl_params)}"
+            )
+
+            e_wa = create_initial_communication_event(
+                db,
+                lead_id=lead_id,
+                channel="whatsapp",
+                message_type="WELCOME_WHATSAPP",
+                recipient=db_lead.phone,
+                message=f"Welcome WhatsApp queued for {db_lead.name or db_lead.phone}",
+                delivery_status="QUEUED",
+                template_name=tmpl_name,
+                template_params=tmpl_params,
+                message_version="1.0",
+                priority=1,
+                queue_lane="CUSTOMER_WHATSAPP_META",
+            )
+            if e_wa:
+                events.append(e_wa)
+                db_lead.whatsapp_status = "QUEUED"
+                logger.info(
+                    f"[{e_wa.id}] GREETING_PARAMS_PERSISTED | event_id={e_wa.id} | lead_id={lead_id} | "
+                    f"template={tmpl_name} | params={e_wa.template_params} | params_count={len(e_wa.template_params) if e_wa.template_params else 0}"
+                )
 
     # 3. CRM Group Notification (Priority 5)
     from app.config import settings

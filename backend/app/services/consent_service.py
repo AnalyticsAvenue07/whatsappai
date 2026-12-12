@@ -170,6 +170,71 @@ class ConsentService:
         return cls.evaluate_channel_consent(db, target_lead, norm_channel, require_provenance=require_provenance)
 
     @classmethod
+    def _suppress_channel_queues(cls, db: Session, lead_id: int, channel: Optional[str], reason: str) -> None:
+        """Cancel/suppress pending follow-ups, awareness emails, and communication queues."""
+        if not channel:
+            crud.cancel_all_lead_followup_sequences(db, lead_id, reason=reason)
+        elif str(channel).lower() == "whatsapp":
+            crud.cancel_lead_followups(
+                db,
+                lead_id,
+                followup_types=[
+                    "INITIAL_5M", "INITIAL_30M", "INITIAL_1H", "INITIAL_6H",
+                    "POST_CONVERSATION_15M", "POST_CONVERSATION_1H",
+                    "POST_CONVERSATION_1D", "POST_CONVERSATION_3D", "POST_CONVERSATION_5D",
+                    "MEMORY",
+                ],
+                reason=reason,
+            )
+            crud.cancel_lead_status_followups(db, lead_id, reason=reason)
+        elif str(channel).lower() == "email":
+            db.query(models.LeadFollowupSchedule).filter(
+                models.LeadFollowupSchedule.lead_id == lead_id,
+                models.LeadFollowupSchedule.followup_type.like("STATUS_EMAIL%"),
+                models.LeadFollowupSchedule.status.in_(["PENDING", "DEFERRED", "PROCESSING"]),
+            ).update(
+                {
+                    models.LeadFollowupSchedule.status: "CANCELLED",
+                    models.LeadFollowupSchedule.cancel_reason: reason,
+                },
+                synchronize_session=False,
+            )
+            db.query(models.LeadEmailFollowup).filter(
+                models.LeadEmailFollowup.lead_id == lead_id,
+                models.LeadEmailFollowup.status == "pending",
+                models.LeadEmailFollowup.sent_at.is_(None),
+            ).update(
+                {
+                    models.LeadEmailFollowup.status: "skipped_opted_out",
+                    models.LeadEmailFollowup.error_detail: f"Suppressed: {reason}",
+                },
+                synchronize_session=False,
+            )
+            db.query(models.EmailPacingQueue).filter(
+                models.EmailPacingQueue.lead_id == lead_id,
+                models.EmailPacingQueue.status.in_(["QUEUED", "SCHEDULED"]),
+            ).update(
+                {
+                    models.EmailPacingQueue.status: "CANCELLED",
+                    models.EmailPacingQueue.last_error: f"Suppressed: {reason}",
+                },
+                synchronize_session=False,
+            )
+
+        if not channel or str(channel).lower() == "whatsapp":
+            comm_q = db.query(models.LeadCommunicationQueue).filter(
+                models.LeadCommunicationQueue.lead_id == lead_id,
+                models.LeadCommunicationQueue.status.in_(["PENDING", "PROCESSING", "RETRY"]),
+            )
+            comm_q.update(
+                {
+                    models.LeadCommunicationQueue.status: "SUPPRESSED",
+                    models.LeadCommunicationQueue.last_error: f"Suppressed: {reason}",
+                },
+                synchronize_session=False,
+            )
+
+    @classmethod
     def sync_explicit_consent_from_payload(
         cls,
         db: Session,
@@ -177,20 +242,57 @@ class ConsentService:
         payload: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
-        Persist explicit LeadConsentRecord rows ONLY when an incoming intake/webhook
-        payload contains explicit affirmative consent AND valid consent_source AND
-        valid parseable consent_timestamp. Never fabricates missing provenance.
+        Persist explicit LeadConsentRecord rows ONLY when an incoming TeleCRM intake/update
+        payload contains an explicit grant or denial with genuine source and timestamp
+        provenance.
+
+        Guarantees:
+        - Historical imports (`lead.historical_import=True`) are never granted consent.
+        - Evidence references, sources, and timestamps are preserved verbatim from TeleCRM
+          and are NEVER fabricated.
+        - Conflicting or ambiguous consent signals fail closed (never grant).
+        - Updates and explicit revocations on existing records are applied cleanly and
+          audited, while stale/replayed grants never overwrite an existing revocation.
+        - Repeated identical payloads are strictly idempotent.
         """
+        if not lead or not getattr(lead, "id", None):
+            return {}
+
+        if getattr(lead, "historical_import", False):
+            return {}
+
         raw = payload if isinstance(payload, dict) else (lead.data if isinstance(getattr(lead, "data", None), dict) else {})
+        if (
+            isinstance(raw.get("raw_payload"), dict)
+            and "fields" not in raw
+            and "consent" not in raw
+        ):
+            raw = raw["raw_payload"]
         fields = raw.get("fields", {}) if isinstance(raw.get("fields"), dict) else {}
         nested = raw.get("consent", {}) if isinstance(raw.get("consent"), dict) else {}
         recorded: Dict[str, Any] = {}
 
-        if not getattr(lead, "id", None):
-            return recorded
+        # Honor explicit TeleCRM opt-out booleans (never infer consent from their absence)
+        explicit_global_optout = _parse_bool_consent(
+            fields.get("opted_out") if fields.get("opted_out") is not None else raw.get("opted_out")
+        )
+        explicit_mkt_optout = _parse_bool_consent(
+            fields.get("marketing_opted_out") if fields.get("marketing_opted_out") is not None else raw.get("marketing_opted_out")
+        )
+        if explicit_global_optout is True:
+            if not getattr(lead, "opted_out", False):
+                cls.record_opt_out(db, lead.id, opt_out_type="all", reason="telecrm_opted_out_flag")
+            recorded["opted_out"] = True
+        elif explicit_mkt_optout is True:
+            if not getattr(lead, "marketing_opted_out", False):
+                cls.record_opt_out(db, lead.id, opt_out_type="marketing", reason="telecrm_marketing_opted_out_flag")
+            recorded["marketing_opted_out"] = True
+
+        consented_channels = fields.get("consented_channels")
+        if consented_channels is None:
+            consented_channels = raw.get("consented_channels")
 
         for channel in ("whatsapp", "email"):
-            # Skip if already has an active LeadConsentRecord
             existing = (
                 db.query(models.LeadConsentRecord)
                 .filter(
@@ -200,32 +302,59 @@ class ConsentService:
                 .order_by(models.LeadConsentRecord.id.desc())
                 .first()
             )
-            if existing is not None:
-                continue
 
             ch_nested = nested.get(channel)
-            granted_val: Optional[bool] = None
-            src_val: Optional[str] = None
+            keys = (
+                ("email_consent", "email_opt_in", "marketing_email_consent", "consent_email", "email_marketing_consent", "newsletter_consent")
+                if channel == "email"
+                else ("whatsapp_consent", "whatsapp_opt_in", "wa_consent", "marketing_whatsapp_consent", "consent_whatsapp", "whatsapp_marketing_consent")
+            )
+
+            observed_values: list[Optional[bool]] = []
+            src_raw: Any = None
             ts_raw: Any = None
+            rev_raw: Any = None
+            ev_raw: Any = None
 
             if isinstance(ch_nested, dict):
-                granted_val = _parse_bool_consent(ch_nested.get("granted", ch_nested.get("opt_in", ch_nested.get("status"))))
-                src_raw = ch_nested.get("source")
-                src_val = str(src_raw).strip() if src_raw is not None and str(src_raw).strip() else None
-                ts_raw = ch_nested.get("timestamp") or ch_nested.get("at")
-            else:
-                keys = (
-                    ("email_consent", "email_opt_in", "marketing_email_consent", "consent_email", "email_marketing_consent", "newsletter_consent")
-                    if channel == "email"
-                    else ("whatsapp_consent", "whatsapp_opt_in", "wa_consent", "marketing_whatsapp_consent", "consent_whatsapp", "whatsapp_marketing_consent")
+                raw_val = ch_nested.get("granted", ch_nested.get("opt_in", ch_nested.get("status")))
+                if raw_val is not None:
+                    observed_values.append(_parse_bool_consent(raw_val))
+                elif ch_nested:
+                    observed_values.append(None)
+                src_raw = ch_nested.get("source") or ch_nested.get("consent_source")
+                ts_raw = ch_nested.get("timestamp") or ch_nested.get("at") or ch_nested.get("consent_timestamp")
+                rev_raw = ch_nested.get("revoked_at")
+                ev_raw = (
+                    ch_nested.get("evidence_reference")
+                    or ch_nested.get("evidence_ref")
+                    or ch_nested.get("proof_id")
+                    or ch_nested.get("consent_id")
+                    or ch_nested.get("form_submission_id")
+                    or ch_nested.get("proof_url")
                 )
-                for container in (fields, raw):
-                    for key in keys:
-                        if key in container and container[key] is not None:
-                            granted_val = _parse_bool_consent(container[key])
-                            break
-                    if granted_val is not None:
-                        break
+            elif ch_nested is not None:
+                observed_values.append(_parse_bool_consent(ch_nested))
+
+            for container in (fields, raw):
+                for key in keys:
+                    if key in container and container[key] is not None:
+                        observed_values.append(_parse_bool_consent(container[key]))
+
+            if not observed_values and isinstance(consented_channels, (list, tuple, set)):
+                normalized_channels = {str(c).strip().lower() for c in consented_channels}
+                if channel in normalized_channels:
+                    observed_values.append(True)
+
+            if not observed_values:
+                continue
+
+            is_ambiguous = any(v is None for v in observed_values)
+            has_true = True in observed_values
+            has_false = False in observed_values
+            is_conflicting = has_true and has_false
+
+            if src_raw is None:
                 src_raw = (
                     fields.get(f"{channel}_consent_source")
                     or raw.get(f"{channel}_consent_source")
@@ -234,7 +363,9 @@ class ConsentService:
                     or fields.get("opt_in_source")
                     or raw.get("opt_in_source")
                 )
-                src_val = str(src_raw).strip() if src_raw is not None and str(src_raw).strip() else None
+            src_val = str(src_raw).strip() if src_raw is not None and str(src_raw).strip() else None
+
+            if ts_raw is None:
                 ts_raw = (
                     fields.get(f"{channel}_consent_timestamp")
                     or fields.get(f"{channel}_consent_at")
@@ -247,32 +378,143 @@ class ConsentService:
                     or raw.get("consent_at")
                     or raw.get("opt_in_timestamp")
                 )
-
             ts_iso = _parse_optional_timestamp(ts_raw)
-            if granted_val is True and src_val and ts_iso:
-                ts_dt = datetime.fromisoformat(ts_iso)
-                rec = HistoricalTeleCRMCampaignService.record_consent(
-                    db=db,
-                    lead_id=lead.id,
-                    channel=channel,
-                    consent_granted=True,
-                    consent_source=src_val,
-                    consent_timestamp=ts_dt,
-                    evidence_reference=f"intake_payload:{channel}:{src_val}",
+
+            if rev_raw is None:
+                rev_raw = (
+                    fields.get(f"{channel}_revoked_at")
+                    or raw.get(f"{channel}_revoked_at")
+                    or fields.get("revoked_at")
+                    or raw.get("revoked_at")
                 )
-                recorded[channel] = rec.id
-            elif granted_val is False and src_val and ts_iso:
-                ts_dt = datetime.fromisoformat(ts_iso)
-                rec = HistoricalTeleCRMCampaignService.record_consent(
-                    db=db,
-                    lead_id=lead.id,
-                    channel=channel,
-                    consent_granted=False,
-                    consent_source=src_val,
-                    consent_timestamp=ts_dt,
-                    evidence_reference=f"intake_payload_denied:{channel}:{src_val}",
+            rev_iso = _parse_optional_timestamp(rev_raw)
+
+            if ev_raw is None:
+                ev_raw = (
+                    fields.get(f"{channel}_consent_evidence_reference")
+                    or fields.get(f"{channel}_consent_evidence_ref")
+                    or fields.get(f"{channel}_evidence_reference")
+                    or fields.get(f"{channel}_evidence_ref")
+                    or raw.get(f"{channel}_consent_evidence_reference")
+                    or raw.get(f"{channel}_consent_evidence_ref")
+                    or raw.get(f"{channel}_evidence_reference")
+                    or raw.get(f"{channel}_evidence_ref")
+                    or fields.get("consent_evidence_reference")
+                    or fields.get("consent_evidence_ref")
+                    or fields.get("evidence_reference")
+                    or fields.get("evidence_ref")
+                    or raw.get("consent_evidence_reference")
+                    or raw.get("consent_evidence_ref")
+                    or raw.get("evidence_reference")
+                    or raw.get("evidence_ref")
                 )
-                recorded[channel] = rec.id
+            ev_val = str(ev_raw).strip() if ev_raw is not None and str(ev_raw).strip() else None
+
+            # Reject ambiguous/conflicting values (revoke active grant if conflict includes False)
+            if is_ambiguous or is_conflicting:
+                if existing and existing.consent_granted and has_false:
+                    existing.consent_granted = False
+                    if rev_iso:
+                        existing.revoked_at = datetime.fromisoformat(rev_iso)
+                    db.add(
+                        models.AuditLog(
+                            event_type="CONSENT_REVOKED",
+                            lead_id=lead.id,
+                            phone=getattr(lead, "phone", None),
+                            details={
+                                "channel": channel,
+                                "reason": "conflicting_or_ambiguous_telecrm_consent",
+                                "observed_values": [str(v) for v in observed_values],
+                            },
+                            severity="warning",
+                        )
+                    )
+                    cls._suppress_channel_queues(db, lead.id, channel, reason="conflicting_consent_signals")
+                    db.commit()
+                    recorded[channel] = existing.id
+                continue
+
+            granted_val = bool(has_true and not has_false)
+
+            # Explicit revocation or denial
+            if granted_val is False:
+                if src_val and ts_iso:
+                    ts_dt = datetime.fromisoformat(ts_iso)
+                    rev_dt = datetime.fromisoformat(rev_iso) if rev_iso else ts_dt
+                    prev_state = bool(existing.consent_granted) if existing else None
+                    rec = HistoricalTeleCRMCampaignService.record_consent(
+                        db=db,
+                        lead_id=lead.id,
+                        channel=channel,
+                        consent_granted=False,
+                        consent_source=src_val,
+                        consent_timestamp=ts_dt,
+                        evidence_reference=ev_val,
+                        recorded_by="telecrm_intake",
+                        revoked_at=rev_dt,
+                    )
+                    if prev_state is True:
+                        cls._suppress_channel_queues(db, lead.id, channel, reason="telecrm_consent_revoked")
+                        db.commit()
+                    recorded[channel] = rec.id
+                elif existing and (existing.consent_granted or existing.revoked_at is None):
+                    # Existing grant must be revoked immediately even if TeleCRM revocation omitted metadata;
+                    # preserve original existing consent_source & consent_timestamp without fabricating new ones.
+                    existing.consent_granted = False
+                    if rev_iso or ts_iso:
+                        existing.revoked_at = datetime.fromisoformat(rev_iso or ts_iso)
+                    db.add(
+                        models.AuditLog(
+                            event_type="CONSENT_REVOKED",
+                            lead_id=lead.id,
+                            phone=getattr(lead, "phone", None),
+                            details={
+                                "channel": channel,
+                                "reason": "telecrm_explicit_denial_without_new_provenance",
+                                "preserved_source": existing.consent_source,
+                            },
+                            severity="warning",
+                        )
+                    )
+                    cls._suppress_channel_queues(db, lead.id, channel, reason="telecrm_consent_revoked")
+                    db.commit()
+                    recorded[channel] = existing.id
+                continue
+
+            # Explicit affirmative grant — requires genuine source and valid timestamp, and no active opt-out
+            if not src_val or not ts_iso:
+                continue
+            if getattr(lead, "opted_out", False) or getattr(lead, "marketing_opted_out", False):
+                continue
+
+            ts_dt = datetime.fromisoformat(ts_iso)
+            if existing is not None:
+                prev_ts = existing.consent_timestamp
+                if prev_ts and prev_ts.tzinfo is None:
+                    prev_ts = prev_ts.replace(tzinfo=timezone.utc)
+                prev_rev = existing.revoked_at
+                if prev_rev and prev_rev.tzinfo is None:
+                    prev_rev = prev_rev.replace(tzinfo=timezone.utc)
+
+                # Never allow an older/replayed TeleCRM payload to turn a revocation into a grant
+                if prev_rev is not None or not existing.consent_granted:
+                    rev_ref = prev_rev or prev_ts
+                    if rev_ref is not None and ts_dt <= rev_ref:
+                        continue
+                elif prev_ts is not None and ts_dt < prev_ts:
+                    continue
+
+            rec = HistoricalTeleCRMCampaignService.record_consent(
+                db=db,
+                lead_id=lead.id,
+                channel=channel,
+                consent_granted=True,
+                consent_source=src_val,
+                consent_timestamp=ts_dt,
+                evidence_reference=ev_val,
+                recorded_by="telecrm_intake",
+            )
+            recorded[channel] = rec.id
 
         return recorded
 
@@ -296,76 +538,26 @@ class ConsentService:
         rows = q.all()
         updated = 0
         for row in rows:
-            row.consent_granted = False
-            row.revoked_at = row.revoked_at or now_utc
-            row.notes = f"{row.notes or ''} | revoked:{reason}".strip(" |")
-            updated += 1
+            if row.consent_granted or row.revoked_at is None:
+                row.consent_granted = False
+                row.revoked_at = row.revoked_at or now_utc
+                db.add(
+                    models.AuditLog(
+                        event_type="CONSENT_REVOKED",
+                        lead_id=lead_id,
+                        details={
+                            "channel": row.channel,
+                            "reason": reason,
+                            "consent_source": row.consent_source,
+                            "revoked_at": row.revoked_at.isoformat() if row.revoked_at else None,
+                        },
+                        severity="warning",
+                    )
+                )
+                updated += 1
 
         if suppress_pending_queues:
-            # Cancel scheduled follow-ups and awareness emails + queued pacing items
-            if not channel or str(channel).lower() in ("whatsapp", "email"):
-                if not channel:
-                    crud.cancel_all_lead_followup_sequences(db, lead_id, reason=reason)
-                elif str(channel).lower() == "whatsapp":
-                    crud.cancel_lead_followups(
-                        db,
-                        lead_id,
-                        followup_types=[
-                            "INITIAL_5M", "INITIAL_30M", "INITIAL_1H", "INITIAL_6H",
-                            "POST_CONVERSATION_1D", "POST_CONVERSATION_3D", "POST_CONVERSATION_5D",
-                            "MEMORY",
-                        ],
-                        reason=reason,
-                    )
-                    crud.cancel_lead_status_followups(db, lead_id, reason=reason)
-                elif str(channel).lower() == "email":
-                    db.query(models.LeadFollowupSchedule).filter(
-                        models.LeadFollowupSchedule.lead_id == lead_id,
-                        models.LeadFollowupSchedule.followup_type.like("STATUS_EMAIL%"),
-                        models.LeadFollowupSchedule.status.in_(["PENDING", "DEFERRED", "PROCESSING"]),
-                    ).update(
-                        {
-                            models.LeadFollowupSchedule.status: "CANCELLED",
-                            models.LeadFollowupSchedule.cancel_reason: reason,
-                        },
-                        synchronize_session=False,
-                    )
-                    db.query(models.LeadEmailFollowup).filter(
-                        models.LeadEmailFollowup.lead_id == lead_id,
-                        models.LeadEmailFollowup.status == "pending",
-                        models.LeadEmailFollowup.sent_at.is_(None),
-                    ).update(
-                        {
-                            models.LeadEmailFollowup.status: "skipped_opted_out",
-                            models.LeadEmailFollowup.error_detail: f"Suppressed: {reason}",
-                        },
-                        synchronize_session=False,
-                    )
-                    db.query(models.EmailPacingQueue).filter(
-                        models.EmailPacingQueue.lead_id == lead_id,
-                        models.EmailPacingQueue.status.in_(["QUEUED", "SCHEDULED"]),
-                    ).update(
-                        {
-                            models.EmailPacingQueue.status: "CANCELLED",
-                            models.EmailPacingQueue.last_error: f"Suppressed: {reason}",
-                        },
-                        synchronize_session=False,
-                    )
-
-            # Suppress pending LeadCommunicationQueue items for revoked channel(s)
-            comm_q = db.query(models.LeadCommunicationQueue).filter(
-                models.LeadCommunicationQueue.lead_id == lead_id,
-                models.LeadCommunicationQueue.status.in_(["PENDING", "PROCESSING", "RETRY"]),
-            )
-            if channel:
-                comm_q = comm_q.filter(models.LeadCommunicationQueue.channel == str(channel).strip().lower())
-            comm_q.update(
-                {
-                    models.LeadCommunicationQueue.status: "SUPPRESSED",
-                    models.LeadCommunicationQueue.last_error: f"Suppressed: {reason}",
-                },
-                synchronize_session=False,
-            )
+            cls._suppress_channel_queues(db, lead_id, channel, reason=reason)
 
         db.commit()
         return {"lead_id": lead_id, "channel": channel or "all", "records_revoked": updated, "reason": reason}
