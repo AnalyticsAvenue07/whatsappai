@@ -224,7 +224,7 @@ class Settings:
     PROACTIVE_MESSAGE_COOLDOWN_MINUTES: int = int(os.getenv("PROACTIVE_MESSAGE_COOLDOWN_MINUTES", "15"))
 
     FOLLOWUP_SCHEDULER_INTERVAL_SECONDS: int = int(os.getenv("FOLLOWUP_SCHEDULER_INTERVAL_SECONDS", "300"))
-    RUN_FOLLOWUP_SCHEDULER: bool = os.getenv("RUN_FOLLOWUP_SCHEDULER", "true").lower() == "true"
+    RUN_FOLLOWUP_SCHEDULER: bool = os.getenv("RUN_FOLLOWUP_SCHEDULER", "false").lower() == "true"
 
     META_FOLLOWUP_5M_TEMPLATE: str = os.getenv("META_FOLLOWUP_5M_TEMPLATE", "aa_followup_5m")
     META_FOLLOWUP_30M_TEMPLATE: str = os.getenv("META_FOLLOWUP_30M_TEMPLATE", "aa_followup_30m")

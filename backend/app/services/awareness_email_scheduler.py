@@ -149,6 +149,7 @@ async def _send_awareness_email(
     custom_subject: Optional[str] = None,
     correlation_id: Optional[str] = None,
     cc_email: Optional[Union[str, List[str]]] = None,
+    lead_id: Optional[int] = None,
 ) -> Tuple[bool, Optional[str], bool]:
     """
     Send a single awareness email via SMTP with circuit breaker, pre-validation,
@@ -157,6 +158,18 @@ async def _send_awareness_email(
     Returns:
         (success: bool, failure_reason: Optional[str], is_retryable: bool)
     """
+    if not getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
+        return False, "outbound_automation_disabled", False
+
+    if lead_id is not None:
+        from app.services.consent_service import evaluate_lead_consent
+        consent_res = evaluate_lead_consent(None, None, "email", lead_id=lead_id)
+        if not consent_res.allowed:
+            logger.info(
+                f"AWARENESS_SEND_SUPPRESSED | stage={stage} | lead_id={lead_id} | reason={consent_res.reason}"
+            )
+            return False, f"consent_suppressed:{consent_res.reason}", False
+
     # 1. Pre-validation
     if not validate_email(to_email):
         logger.warning(
@@ -461,7 +474,7 @@ class AwarenessEmailScheduler:
 
             # Fetch the lead and check current eligibility in this fresh session.
             lead = crud.get_lead(db, row.lead_id)
-            reason = awareness_ineligibility_reason(lead)
+            reason = awareness_ineligibility_reason(lead, db=db)
             replied_row = db.query(models.LeadEmailFollowup.id).filter(
                 models.LeadEmailFollowup.lead_id == row.lead_id,
                 or_(
@@ -547,7 +560,7 @@ class AwarenessEmailScheduler:
                     models.LeadEmailFollowup.id == row.id
                 ).first()
                 final_lead = crud.get_lead(db_final, row.lead_id)
-                final_reason = awareness_ineligibility_reason(final_lead)
+                final_reason = awareness_ineligibility_reason(final_lead, db=db_final)
                 final_reply = db_final.query(models.LeadEmailFollowup.id).filter(
                     models.LeadEmailFollowup.lead_id == row.lead_id,
                     or_(
@@ -612,6 +625,7 @@ class AwarenessEmailScheduler:
                 html_content=html_content,
                 custom_subject=subject,
                 correlation_id=f"aw_{row.id}_{row.stage}",
+                lead_id=row.lead_id,
             )
 
             if success:

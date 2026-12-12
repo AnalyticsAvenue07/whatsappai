@@ -113,6 +113,22 @@ class EmailPacingScheduler:
                 )
                 return None
 
+            if getattr(lead, "historical_import", False):
+                logger.info(
+                    f"EMAIL_QUEUE_ENQUEUE_SKIPPED | db_id={db_lead_id} | "
+                    f"correlation_id={correlation_id} | reason=historical_import"
+                )
+                return None
+
+            from app.services.consent_service import evaluate_lead_consent
+            consent_res = evaluate_lead_consent(db, lead, "email", lead_id=db_lead_id)
+            if not consent_res.allowed:
+                logger.info(
+                    f"EMAIL_QUEUE_ENQUEUE_SKIPPED | db_id={db_lead_id} | "
+                    f"correlation_id={correlation_id} | reason={consent_res.reason}"
+                )
+                return None
+
             entry = crud.enqueue_email_pacing_task(
                 db,
                 lead_id=db_lead_id,
@@ -251,16 +267,26 @@ class EmailPacingScheduler:
                 DBLockManager.release_job_lock(db, lock_key)
                 return True
 
-            if (
-                getattr(db_lead, "opted_out", False)
-                or getattr(db_lead, "marketing_opted_out", False)
-            ):
+            from app.services.consent_service import evaluate_lead_consent
+            consent_res = evaluate_lead_consent(db, db_lead, "email", lead_id=lead_id)
+            if not consent_res.allowed:
+                skip_status = "SKIPPED_OPT_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"
                 crud.update_email_pacing_status(
-                    db, item.id, status="SKIPPED_OPT_OUT",
-                    last_error="Lead opted out of communications"
+                    db, item.id, status=skip_status,
+                    last_error=consent_res.reason
                 )
                 logger.info(
-                    f"EMAIL_SKIPPED_OPT_OUT | lead_id={lead_id} | worker_id={worker_id}"
+                    f"EMAIL_SKIPPED_CONSENT | lead_id={lead_id} | worker_id={worker_id} | reason={consent_res.reason}"
+                )
+                DBLockManager.release_job_lock(db, lock_key)
+                return True
+
+            if getattr(db_lead, "handoff_active", False) or str(db_lead.status or "").strip().lower() in (
+                "won", "lost", "enrolled", "not interested", "dropped", "payment received", "completed", "inactive"
+            ):
+                crud.update_email_pacing_status(
+                    db, item.id, status="SUPPRESSED",
+                    last_error="handoff_active_or_closed_status"
                 )
                 DBLockManager.release_job_lock(db, lock_key)
                 return True
@@ -322,31 +348,7 @@ class EmailPacingScheduler:
             db.close()
 
         try:
-            # Transition: SMTP_CONNECTED
-            db = SessionLocal()
-            try:
-                crud.update_communication_event_status(db, comm_event_id, delivery_status="SMTP_CONNECTED")
-            finally:
-                db.close()
-
-            logger.info(
-                f"SMTP_CONNECTED | lead_id={lead_id} | comm_event_id={comm_event_id} | "
-                f"worker_id={worker_id} | host={settings.SMTP_HOST} | port={settings.SMTP_PORT} | timestamp={now_iso}"
-            )
-
-            # Transition: SMTP_SENT (Attempt transmission)
-            db = SessionLocal()
-            try:
-                crud.update_communication_event_status(db, comm_event_id, delivery_status="SMTP_SENT")
-            finally:
-                db.close()
-
-            logger.info(
-                f"SMTP_SENT | lead_id={lead_id} | comm_event_id={comm_event_id} | "
-                f"worker_id={worker_id} | recipient={email_addr} | timestamp={now_iso}"
-            )
-
-            # Send Email via EmailService
+            # Send Email via EmailService before recording provider-backed SENT/DELIVERED state
             if settings.SMTP_HOST and settings.SMTP_USERNAME:
                 send_success = await _email_service.send_welcome_email(
                     name=lead_name,
@@ -356,11 +358,23 @@ class EmailPacingScheduler:
                     lead_id=lead_id,
                 )
                 if not send_success:
-                    raise Exception("SMTP transmission returned False")
+                    raise Exception("SMTP transmission returned False or was suppressed")
             else:
-                logger.warning(f"SMTP_UNCONFIGURED | lead_id={lead_id} | test mode send simulated")
+                logger.warning(f"EMAIL_SKIPPED_SMTP_UNCONFIGURED | lead_id={lead_id}")
+                db_unconf = SessionLocal()
+                try:
+                    crud.update_communication_event_status(
+                        db_unconf, comm_event_id, delivery_status="FAILED", failure_reason="smtp_unconfigured"
+                    )
+                    crud.update_email_pacing_status(
+                        db_unconf, item.id, status="FAILED", last_error="smtp_unconfigured"
+                    )
+                    DBLockManager.release_job_lock(db_unconf, lock_key)
+                finally:
+                    db_unconf.close()
+                return False
 
-            # Transition: DELIVERED (Success)
+            # Transition: DELIVERED (Success after SMTP accepted)
             now_delivered = datetime.now(tz=timezone.utc)
             db = SessionLocal()
             try:
@@ -374,6 +388,7 @@ class EmailPacingScheduler:
                     lead.email_status = "DELIVERED"
                     lead.email_sent_at = now_delivered
                 crud.update_email_pacing_status(db, item.id, status="COMPLETED", sent_at=now_delivered)
+                DBLockManager.release_job_lock(db, lock_key)
             finally:
                 db.close()
 
@@ -387,7 +402,6 @@ class EmailPacingScheduler:
                 f"EMAIL_TIMELINE_UPDATED | lead_id={lead_id} | status=DELIVERED | "
                 f"event=WELCOME_EMAIL | timestamp={now_delivered.isoformat()}"
             )
-            DBLockManager.release_job_lock(db, lock_key)
             return True
 
         except Exception as exc:

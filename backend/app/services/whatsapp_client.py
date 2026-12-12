@@ -327,7 +327,13 @@ class WhatsAppClient:
             request_id=request_id,
         )
         if not is_valid:
-            if "132001" in preflight_reason or "blacklisted" in preflight_reason or "unregistered" in preflight_reason:
+            if (
+                "132001" in preflight_reason
+                or "blacklisted" in preflight_reason
+                or "unregistered" in preflight_reason
+                or "not APPROVED" in preflight_reason
+                or "Language mismatch" in preflight_reason
+            ):
                 raise MetaTemplateNotFoundError(
                     404,
                     {"error": {"code": 132001, "message": preflight_reason, "type": "OAuthException"}}
@@ -418,7 +424,24 @@ class WhatsAppClient:
 
         # ── 1. Handle Group Notifications via Baileys Bridge ────────────────
         if group_name:
+            from app.services.consent_service import evaluate_lead_consent
             from app.services.baileys_client import get_baileys_client
+
+            group_check = evaluate_lead_consent(
+                None, None, "crm_group", lead_id=lead_id, group_name=group_name, recipient=to
+            )
+            if not group_check.allowed:
+                logger.error(
+                    f"[{req_id}] WHATSAPP_GROUP_BLOCKED | group_name={group_name} | "
+                    f"lead_id={lead_id} | reason={group_check.reason}"
+                )
+                return {
+                    "success": False,
+                    "status": "blocked",
+                    "reason": group_check.reason,
+                    "error": f"Group notification blocked: {group_check.reason}",
+                }
+
             logger.info(f"[{req_id}] WA_CLIENT_DELEGATE_GROUP_BAILEYS | group_name={group_name} | transport=baileys")
             baileys = get_baileys_client()
             res = await baileys.send_group_notification(group_name, message, correlation_id=req_id)
@@ -483,6 +506,21 @@ class WhatsAppClient:
                         "status": "suppressed",
                         "reason": f"consent_denied_or_unavailable:{consent_eval.status}",
                     }
+            elif not bypass_opt_out_check and not live_reply_authorized:
+                from app.services.consent_service import evaluate_lead_consent
+                consent_res = evaluate_lead_consent(db, lead, "whatsapp", lead_id=lead_id)
+                if not consent_res.allowed:
+                    logger.warning(
+                        f"[{req_id}] WHATSAPP_OUTBOUND_SUPPRESSED | lead_id={lead.id if lead else lead_id} | "
+                        f"to={mask_phone(clean_phone)} | reason={consent_res.reason}"
+                    )
+                    return {
+                        "success": False,
+                        "status": "suppressed",
+                        "blocked": True,
+                        "reason": consent_res.reason,
+                        "error": f"WhatsApp marketing suppressed: {consent_res.reason}",
+                    }
 
             # ── 3. Legacy Rollback Transport Path ─────────────────────────────
             if self.transport == "baileys" and not historical_authorized:
@@ -503,19 +541,35 @@ class WhatsAppClient:
                 res["rendered_body"] = message
                 return res
             elif template_name:
-                # Explicit Meta Template request (Welcome, Campaign, etc.)
-                if template_name in META_TEMPLATE_PARAM_SPECS:
-                    expected_count = META_TEMPLATE_PARAM_SPECS[template_name]
-                    if (not template_params or len(template_params) != expected_count) and lead_id and template_name == getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1"):
-                        from app.services.knowledge_base import AvyKnowledgeProvider
-                        from app.utils.comm_utils import normalize_name
-                        c_name = normalize_name(lead.name) if (lead and lead.name) else "there"
-                        cons_name = AvyKnowledgeProvider.get_consultant_name(lead_id) or "Lokha"
-                        template_params = [c_name, cons_name] if expected_count == 2 else [cons_name]
-                        logger.info(f"[{req_id}] GREETING_PARAMS_AUTO_RESOLVED | lead_id={lead_id} | params={template_params}")
+                # Explicit Meta Template request — always validate via MetaTemplateRegistry (fail closed)
+                spec = MetaTemplateRegistry.get_spec_by_meta_name(template_name)
+                resolved_lang = language_code or (spec.language if spec else getattr(settings, "META_GREETING_TEMPLATE_LANGUAGE", "en_US"))
+                is_valid, preflight_reason = MetaTemplateRegistry.validate_preflight(
+                    template_name=template_name,
+                    language_code=resolved_lang,
+                    params=template_params,
+                    lead_id=lead.id if lead else lead_id,
+                    request_id=req_id,
+                )
+                if not is_valid:
+                    if (
+                        "132001" in preflight_reason
+                        or "blacklisted" in preflight_reason
+                        or "unregistered" in preflight_reason
+                        or "not APPROVED" in preflight_reason
+                        or "Language mismatch" in preflight_reason
+                    ):
+                        raise MetaTemplateNotFoundError(
+                            404,
+                            {"error": {"code": 132001, "message": preflight_reason, "type": "OAuthException"}}
+                        )
+                    raise MetaTemplateParamCountMismatchError(
+                        400,
+                        {"error": {"code": 132000, "message": f"Preflight Parameter mismatch: {preflight_reason}", "type": "OAuthException"}}
+                    )
 
                 res = await self._send_meta_template(
-                    clean_phone, template_name, template_params, lang, req_id, lead_id=lead.id if lead else None
+                    clean_phone, template_name, template_params, resolved_lang, req_id, lead_id=lead.id if lead else None
                 )
                 res["template_name"] = template_name
                 res["template_params"] = template_params or []
@@ -682,7 +736,13 @@ class WhatsAppClient:
             request_id=request_id,
         )
         if not is_valid:
-            if "132001" in preflight_reason or "blacklisted" in preflight_reason or "unregistered" in preflight_reason:
+            if (
+                "132001" in preflight_reason
+                or "blacklisted" in preflight_reason
+                or "unregistered" in preflight_reason
+                or "not APPROVED" in preflight_reason
+                or "Language mismatch" in preflight_reason
+            ):
                 raise MetaTemplateNotFoundError(
                     404,
                     {"error": {"code": 132001, "message": preflight_reason, "type": "OAuthException"}}

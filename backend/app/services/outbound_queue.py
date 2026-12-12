@@ -943,19 +943,40 @@ class OutboundQueue:
                             )
                             logger.info(f"RECOVERY_TASK_RESTORED | lead_id={event.lead_id} | comm_event_id={event.id}")
 
+                is_internal_group = (
+                    event.channel == "crm_group"
+                    or event.message_type == "CRM_NOTIFICATION"
+                    or (event.recipient and "@g.us" in str(event.recipient))
+                )
+                if not is_internal_group and event.lead_id:
+                    from app.services.consent_service import evaluate_lead_consent
+                    consent_ch = "email" if task_type == "email" else "whatsapp"
+                    consent_res = evaluate_lead_consent(db, event.lead, consent_ch, lead_id=event.lead_id)
+                    if not consent_res.allowed:
+                        event.delivery_status = "OPTED_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"
+                        event.failure_reason = f"Recovery suppressed: {consent_res.reason}"
+                        db.commit()
+                        logger.info(
+                            f"RECOVERY_TASK_SUPPRESSED_BY_CONSENT | lead_id={event.lead_id} | "
+                            f"comm_event_id={event.id} | channel={consent_ch} | reason={consent_res.reason}"
+                        )
+                        continue
+
                 tmpl_params = event.template_params
                 if event.message_type == "WELCOME_WHATSAPP" and not tmpl_params:
-                    from app.services.knowledge_base import AvyKnowledgeProvider
-                    from app.utils.comm_utils import normalize_name
-                    c_name = normalize_name(event.lead.name) if (event.lead and event.lead.name) else "there"
-                    cons_name = AvyKnowledgeProvider.get_consultant_name(event.lead_id) if event.lead_id else "Lokha"
-                    t_name = event.template_name or getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
-                    tmpl_params = [c_name, cons_name] if t_name == "aa_freshlead_welcome_v1" else [cons_name]
-                    event.template_params = tmpl_params
-                    try:
-                        db.commit()
-                    except Exception:
-                        pass
+                    from app.services.meta_template_registry import MetaTemplateRegistry
+                    t_name = (
+                        event.template_name
+                        or getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
+                        or "aa_freshlead_welcome_v1"
+                    ).strip()
+                    if event.lead is not None:
+                        _, tmpl_params = MetaTemplateRegistry.extract_parameters_for_template(t_name, event.lead)
+                        event.template_params = tmpl_params
+                        try:
+                            db.commit()
+                        except Exception:
+                            pass
 
                 lane_init = self._get_lane(task_type, {"channel": event.channel, "group_name": event.channel == "crm_group" or (event.recipient and "@g.us" in event.recipient)})
                 if lane_init == QueueLane.CUSTOMER_META:
@@ -2325,42 +2346,45 @@ class OutboundQueue:
 
             if template_name:
                 from app.services.meta_template_registry import MetaTemplateRegistry
+                spec = MetaTemplateRegistry.get_spec_by_meta_name(template_name)
+                resolved_lang = payload.get("language_code") or payload.get("language") or (spec.language if spec else "en_US")
                 is_valid, preflight_reason = MetaTemplateRegistry.validate_preflight(
                     template_name=template_name,
-                    language_code=payload.get("language_code") or payload.get("language") or "en_US",
+                    language_code=resolved_lang,
                     params=template_params,
                     stage=payload.get("stage"),
                     lead_id=lead_id,
                     request_id=request_id,
                 )
                 if not is_valid:
-                    if lead_id and template_name == getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1"):
-                        db_res = SessionLocal()
-                        try:
-                            ld = crud.get_lead(db_res, lead_id)
-                            from app.services.knowledge_base import AvyKnowledgeProvider
-                            from app.utils.comm_utils import normalize_name
-                            c_name = normalize_name(ld.name) if (ld and ld.name) else "there"
-                            cons_name = AvyKnowledgeProvider.get_consultant_name(lead_id) or "Lokha"
-                            template_params = [c_name, cons_name]
-                            payload["template_params"] = template_params
-                            logger.info(f"[{request_id}] GREETING_PARAMS_AUTO_RESOLVED_QUEUE | lead_id={lead_id} | params={template_params}")
-                        finally:
-                            db_res.close()
-                        is_valid, preflight_reason = MetaTemplateRegistry.validate_preflight(
-                            template_name=template_name,
-                            language_code=payload.get("language_code") or "en_US",
-                            params=template_params,
-                            stage=payload.get("stage"),
-                            lead_id=lead_id,
-                            request_id=request_id,
-                        )
-                    if not is_valid:
-                        err_str = f"Template preflight contract violation for '{template_name}': {preflight_reason}"
-                        logger.error(f"[{request_id}] CAMPAIGN_TEMPLATE_PREFLIGHT_FAILED | {err_str}")
-                        if event_id:
-                            self._update_event_status(event_id, "FAILED", err_str)
-                        raise ValueError(err_str)
+                    err_str = f"Template preflight contract violation for '{template_name}': {preflight_reason}"
+                    logger.error(f"[{request_id}] CAMPAIGN_TEMPLATE_PREFLIGHT_FAILED | {err_str}")
+                    if event_id:
+                        self._update_event_status(event_id, "FAILED", err_str)
+                    raise ValueError(err_str)
+
+            # Re-check centralized consent and opt-out immediately before candidate dispatch
+            is_live_reply = self._is_live_ai_reply(task_type, payload, priority)
+            if (
+                not is_live_reply
+                and not payload.get("bypass_opt_out_check")
+                and not payload.get("historical_campaign_id")
+                and not payload.get("is_catchup_campaign")
+            ):
+                from app.services.consent_service import evaluate_lead_consent
+                from app.services.whatsapp_client import LeadOptedOutError
+
+                consent_res = evaluate_lead_consent(None, None, "whatsapp", lead_id=lead_id)
+                if not consent_res.allowed:
+                    logger.warning(
+                        f"[{request_id}] QUEUE_WHATSAPP_SUPPRESSED | lead_id={lead_id} | reason={consent_res.reason}"
+                    )
+                    if event_id:
+                        status_label = "OPTED_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"
+                        self._update_event_status(event_id, status_label, f"Consent suppressed: {consent_res.reason}")
+                    if consent_res.status == "OPTED_OUT":
+                        raise LeadOptedOutError(phone, lead_id)
+                    raise ValueError(f"CONSENT_SUPPRESSED:{consent_res.reason}")
 
 
         if not group_name and not template_name:
@@ -2454,7 +2478,12 @@ class OutboundQueue:
                 logger.info(f"[{request_id}] CRM_NOTIFICATION_DELIVERED | lead_id={lead_id} | group_name={group_name} | message_id={res.get('messageId')}")
         else:
             if isinstance(res, dict) and not res.get("success", True):
-                err = res.get("error") or "WhatsApp send failure"
+                err = res.get("error") or res.get("reason") or "WhatsApp send failure"
+                if res.get("blocked") or res.get("status") in ("suppressed", "blocked"):
+                    logger.warning(f"[{request_id}] WHATSAPP_SEND_SUPPRESSED | lead_id={lead_id} | phone={mask_phone(phone)} | reason={err}")
+                    if event_id:
+                        self._update_event_status(event_id, "SUPPRESSED", f"WhatsAppSendSuppressed: {err}")
+                    raise ValueError(f"WhatsApp suppressed: {err}")
                 logger.warning(f"[{request_id}] WHATSAPP_SEND_FAILED | lead_id={lead_id} | phone={mask_phone(phone)} | error={err}")
                 if event_id:
                     self._update_event_status(event_id, "FAILED", f"WhatsAppSendFailed: {err}")
@@ -2519,6 +2548,20 @@ class OutboundQueue:
         created_date = payload.get("created_date")
         lead_id = payload.get("lead_id")
         is_catchup = bool(payload.get("is_catchup_campaign"))
+        event_id = payload.get("event_id")
+
+        # Re-enforce centralized email consent immediately before queued SMTP dispatch
+        if lead_id and not is_catchup and not payload.get("historical_campaign_id"):
+            from app.services.consent_service import evaluate_lead_consent
+            consent_res = evaluate_lead_consent(None, None, "email", lead_id=lead_id)
+            if not consent_res.allowed:
+                logger.warning(
+                    f"[{request_id}] QUEUE_EMAIL_SUPPRESSED | lead_id={lead_id} | reason={consent_res.reason}"
+                )
+                if event_id:
+                    st = "OPTED_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"
+                    self._update_event_status(event_id, st, f"Email suppressed: {consent_res.reason}")
+                raise ValueError(f"CONSENT_SUPPRESSED:{consent_res.reason}")
 
         if (not name or not str(name).strip()) and lead_id:
             db_resolve = SessionLocal()
@@ -2596,6 +2639,7 @@ class OutboundQueue:
                 template_name=rule.email_template,
                 template_version="1.0",
                 is_catchup_campaign=is_catchup,
+                lead_id=lead_id,
             )
             payload["_rendered_subject"] = rendered_subject
         else:

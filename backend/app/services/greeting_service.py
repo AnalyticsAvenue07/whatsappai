@@ -147,6 +147,14 @@ def ensure_fresh_lead_greeting(
     if getattr(lead, "historical_import", False):
         return GreetingDecision.TERMINAL, None, "historical_import_skipped"
 
+    # 5b. Centralized WhatsApp Marketing Consent Check
+    from app.services.consent_service import evaluate_lead_consent
+    consent_res = evaluate_lead_consent(db, lead, "whatsapp", lead_id=lead.id)
+    if not consent_res.allowed:
+        if consent_res.status == "OPTED_OUT":
+            return GreetingDecision.OPTED_OUT, None, consent_res.reason
+        return GreetingDecision.TERMINAL, None, f"consent_suppressed:{consent_res.reason}"
+
     # 6. Audit Existing WELCOME_WHATSAPP Communication Events
     if existing_events is not None:
         events = existing_events
@@ -219,20 +227,13 @@ def ensure_fresh_lead_greeting(
 
 def build_greeting_parameters(lead: models.Lead) -> Tuple[str, List[str]]:
     """
-    Resolves and strictly validates greeting template parameters.
-    Template: aa_freshlead_welcome_v1
-    Contract: [candidate_name, consultant_name] (len=2, non-empty)
+    Resolves and strictly validates greeting template parameters via MetaTemplateRegistry.
+    Supports both aa_freshlead_welcome_v1 and aa_freshlead_welcome_v2 ([lead_name, consultant_name]).
     """
-    tmpl_name = getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
-    candidate_name = normalize_name(lead.name) if lead.name else "there"
-    if not candidate_name or not candidate_name.strip():
-        candidate_name = "there"
+    from app.services.meta_template_registry import MetaTemplateRegistry
 
-    consultant_name = AvyKnowledgeProvider.get_consultant_name(lead.id) or "Lokha"
-    if not consultant_name or not consultant_name.strip():
-        consultant_name = "Lokha"
-
-    tmpl_params = [candidate_name, consultant_name] if tmpl_name == "aa_freshlead_welcome_v1" else [consultant_name]
+    tmpl_name = (getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1") or "aa_freshlead_welcome_v1").strip()
+    _, tmpl_params = MetaTemplateRegistry.extract_parameters_for_template(tmpl_name, lead)
     return tmpl_name, tmpl_params
 
 
@@ -274,13 +275,36 @@ def enqueue_fresh_lead_greeting(
         logger.error(f"[{request_id}] ENQUEUE_GREETING_ABORTED | lead_id={lead.id} | reason=invalid_phone")
         return False
 
-    tmpl_name, tmpl_params = build_greeting_parameters(lead)
+    # Re-enforce centralized WhatsApp consent immediately prior to enqueue
+    from app.services.consent_service import evaluate_lead_consent
+    from app.services.meta_template_registry import MetaTemplateRegistry
 
-    # Hard contract validation
-    if tmpl_name == "aa_freshlead_welcome_v1":
-        if len(tmpl_params) != 2 or not tmpl_params[0] or not tmpl_params[1]:
-            logger.error(f"[{request_id}] GREETING_PARAM_CONTRACT_FAILED | lead_id={lead.id} | params={tmpl_params}")
-            return False
+    consent_res = evaluate_lead_consent(db, lead, "whatsapp", lead_id=lead.id)
+    if not consent_res.allowed:
+        logger.info(
+            f"[{request_id}] GREETING_ENQUEUE_SUPPRESSED | lead_id={lead.id} | reason={consent_res.reason}"
+        )
+        return False
+
+    try:
+        tmpl_name, tmpl_params = build_greeting_parameters(lead)
+        spec = MetaTemplateRegistry.get_spec_by_meta_name(tmpl_name)
+        lang_code = spec.language if spec else getattr(settings, "META_GREETING_TEMPLATE_LANGUAGE", "en_US")
+        preflight_ok, preflight_reason = MetaTemplateRegistry.validate_preflight(
+            template_name=tmpl_name,
+            language_code=lang_code,
+            params=tmpl_params,
+            stage=spec.stage if spec else "fresh_lead_welcome",
+            lead_id=lead.id,
+            request_id=request_id,
+        )
+    except Exception as exc:
+        logger.error(f"[{request_id}] GREETING_PARAM_CONTRACT_FAILED | lead_id={lead.id} | err={exc}")
+        return False
+
+    if not preflight_ok:
+        logger.error(f"[{request_id}] GREETING_PARAM_CONTRACT_FAILED | lead_id={lead.id} | reason={preflight_reason}")
+        return False
 
     # Unique correlation and idempotency keys
     is_retry = (decision == GreetingDecision.RETRY_ELIGIBLE)
@@ -349,6 +373,7 @@ def enqueue_fresh_lead_greeting(
         "welcome_whatsapp": True,
         "template_name": tmpl_name,
         "template_params": tmpl_params,
+        "language_code": lang_code,
         "queue_lane": QueueLane.CUSTOMER_META,
         "correlation_id": correlation_id,
         "idempotency_key": idempotency_key,

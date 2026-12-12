@@ -585,13 +585,15 @@ def reconcile_failed_whatsapp_campaigns(
             stats["repaired_original_template_names"] += 1
 
 
-        # Check lead eligibility
+        # Check lead eligibility and centralized WhatsApp consent
         lead = db.query(models.Lead).filter(models.Lead.id == ev.lead_id).first()
         if not lead or not lead.phone:
             stats["skipped_ineligible"] += 1
             continue
 
-        if getattr(lead, "opted_out", False):
+        from app.services.consent_service import evaluate_lead_consent
+        consent_res = evaluate_lead_consent(db, lead, "whatsapp", lead_id=lead.id)
+        if not consent_res.allowed or getattr(lead, "handoff_active", False):
             stats["skipped_ineligible"] += 1
             continue
 

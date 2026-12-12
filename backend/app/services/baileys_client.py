@@ -92,6 +92,18 @@ class BaileysBridgeClient:
         """
         Send a group notification to the target WhatsApp group via Baileys bridge HTTP /send endpoint.
         """
+        from app.services.consent_service import _looks_like_personal_phone
+        if not group_name or not str(group_name).strip() or _looks_like_personal_phone(group_name):
+            logger.error(
+                f"[{correlation_id}] CRM_GROUP_BLOCKED | group_name={group_name!r} | "
+                "reason=invalid_or_personal_phone_target"
+            )
+            return BaileysResult(
+                success=False,
+                error_code="INVALID_GROUP_TARGET",
+                error_message="Internal CRM notifications must target a WhatsApp group, never a personal phone",
+            )
+
         endpoint = f"{self.bridge_url}/send"
         headers = {
             "Content-Type": "application/json",
@@ -130,6 +142,18 @@ class BaileysBridgeClient:
                 if response.status_code == 200:
                     data = response.json()
                     msg_id = data.get("messageId") or data.get("id")
+                    if data.get("success") is False or not msg_id:
+                        err_code = data.get("code", "BAILEYS_UNCONFIRMED_SEND")
+                        err_msg = data.get("error", "Bridge returned 200 without messageId confirmation")
+                        logger.error(
+                            f"[{correlation_id}] CRM_GROUP_SEND_UNCONFIRMED | group_name={group_name} | "
+                            f"code={err_code} | error={err_msg}"
+                        )
+                        return BaileysResult(
+                            success=False,
+                            error_code=err_code,
+                            error_message=err_msg,
+                        )
                     logger.info(
                         f"[{correlation_id}] CRM_GROUP_SEND_SUCCESS | group_name={group_name} | "
                         f"message_id={msg_id}"

@@ -596,12 +596,28 @@ async def _task_greeting_whatsapp(
             )
             return
 
+        if not getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
+            logger.info(
+                f"[{request_id}] WELCOME_WHATSAPP_SKIPPED | reason=outbound_automation_disabled | "
+                f"lead_id={lead.lead_id}"
+            )
+            return
+
         # GAP-6: Defense-in-depth — historical leads must never receive automated outreach
         # even through the legacy fallback path (COMMUNICATION_QUEUE_ENABLED=False).
         if getattr(db_lead, "historical_import", False):
             logger.info(
                 f"[{request_id}] WELCOME_WHATSAPP_SKIPPED | reason=historical_import | "
                 f"lead_id={lead.lead_id} | phone={lead.phone}"
+            )
+            return
+
+        from app.services.consent_service import evaluate_lead_consent
+        consent_res = evaluate_lead_consent(db, db_lead, "whatsapp", lead_id=db_lead_id)
+        if not consent_res.allowed:
+            logger.info(
+                f"[{request_id}] WELCOME_WHATSAPP_SKIPPED | reason={consent_res.reason} | "
+                f"lead_id={lead.lead_id}"
             )
             return
 
@@ -619,19 +635,30 @@ async def _task_greeting_whatsapp(
             )
             return
 
-        # ── Send greeting ────────────────────────────────────────────────
-        from app.services.knowledge_base import AvyKnowledgeProvider
-        from app.utils.comm_utils import normalize_name
-        consultant_name = AvyKnowledgeProvider.get_consultant_name(db_lead_id)
-        lead_name_clean = normalize_name(lead.name) if lead.name else "there"
-        template_name = getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
-        if template_name == "aa_freshlead_welcome_v1":
-            tmpl_params = [lead_name_clean, consultant_name]
-        elif template_name == "aa_freshlead_day1_followup":
-            tmpl_params = [consultant_name]
-        else:
-            tmpl_params = [lead_name_clean, consultant_name]
+        # ── Send greeting via MetaTemplateRegistry ────────────────────────
+        from app.services.meta_template_registry import MetaTemplateRegistry
+        template_name = (
+            getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
+            or "aa_freshlead_welcome_v1"
+        ).strip()
+        spec, tmpl_params = MetaTemplateRegistry.extract_parameters_for_template(template_name, db_lead)
+        lang_code = getattr(settings, "META_GREETING_TEMPLATE_LANGUAGE", None) or spec.language
+        preflight_ok, preflight_reason = MetaTemplateRegistry.validate_preflight(
+            template_name=template_name,
+            language_code=lang_code,
+            params=tmpl_params,
+            stage=spec.stage,
+            lead_id=db_lead_id,
+            request_id=request_id,
+        )
+        if not preflight_ok:
+            logger.error(
+                f"[{request_id}] WELCOME_WHATSAPP_SKIPPED | reason=template_preflight_failed | "
+                f"detail={preflight_reason} | lead_id={lead.lead_id}"
+            )
+            return
 
+        consultant_name = tmpl_params[1] if len(tmpl_params) > 1 else ""
         greeting_msg = _build_greeting_whatsapp(lead.name, consultant_name)
         try:
             from app.services.outbound_queue import get_outbound_queue, QueuePriority
@@ -642,7 +669,7 @@ async def _task_greeting_whatsapp(
                 "lead_id": db_lead_id,
                 "template_name": template_name,
                 "template_params": tmpl_params,
-                "language_code": getattr(settings, "META_GREETING_TEMPLATE_LANGUAGE", "en_US"),
+                "language_code": lang_code,
                 "message_version": "1.0",
                 "message_type": "template",
             }
@@ -692,6 +719,13 @@ async def _task_greeting_email(
             )
             return
 
+        if not getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
+            logger.info(
+                f"[{request_id}] WELCOME_EMAIL_SKIPPED | reason=outbound_automation_disabled | "
+                f"lead_id={lead.lead_id}"
+            )
+            return
+
         if getattr(db_lead, "historical_import", False):
             logger.info(
                 f"[{request_id}] WELCOME_EMAIL_SKIPPED | reason=historical_import | "
@@ -699,16 +733,11 @@ async def _task_greeting_email(
             )
             return
 
-        if getattr(db_lead, "opted_out", False):
+        from app.services.consent_service import evaluate_lead_consent
+        consent_res = evaluate_lead_consent(db, db_lead, "email", lead_id=db_lead_id)
+        if not consent_res.allowed:
             logger.info(
-                f"[{request_id}] WELCOME_EMAIL_SKIPPED | reason=opted_out | "
-                f"lead_id={lead.lead_id}"
-            )
-            return
-
-        if getattr(db_lead, "marketing_opted_out", False):
-            logger.info(
-                f"[{request_id}] WELCOME_EMAIL_SKIPPED | reason=marketing_opted_out | "
+                f"[{request_id}] WELCOME_EMAIL_SKIPPED | reason={consent_res.reason} | "
                 f"lead_id={lead.lead_id}"
             )
             return
@@ -837,6 +866,19 @@ async def telecrm_webhook(
         or request.headers.get("x-real-ip", "")
         or (request.client.host if request.client else "unknown")
     )
+    _sensitive_hdrs = {
+        "authorization", "x-api-key", "cookie", "set-cookie",
+        "proxy-authorization", "x-auth-token", "x-telecrm-token",
+        "x-webhook-token", "x-hub-signature", "x-hub-signature-256",
+        "x-telecrm-signature",
+    }
+    _auth_hdr_lower = (getattr(settings, "TELECRM_AUTH_HEADER_NAME", "") or "").lower()
+    if _auth_hdr_lower:
+        _sensitive_hdrs.add(_auth_hdr_lower)
+    _redacted_headers = {
+        k: ("[REDACTED]" if k.lower() in _sensitive_hdrs else v)
+        for k, v in request.headers.items()
+    }
     logger.info(
         "\n" + "=" * 70 + "\n"
         "PHASE4_WEBHOOK_HIT — Request received BEFORE any processing\n"
@@ -844,8 +886,8 @@ async def telecrm_webhook(
         f"  REMOTE_IP   : {_remote_ip}\n"
         f"  METHOD      : {request.method}\n"
         f"  URL         : {request.url}\n"
-        "  ALL_HEADERS :\n"
-        + "\n".join(f"    {k}: {v}" for k, v in request.headers.items())
+        "  HEADERS     :\n"
+        + "\n".join(f"    {k}: {v}" for k, v in _redacted_headers.items())
         + "\n" + "=" * 70
     )
 
@@ -885,23 +927,20 @@ async def telecrm_webhook(
     _webhook_health["last_remote_ip"] = _remote_ip
     _webhook_health["last_event_type"] = _raw_event
 
-    # ── Phase 5 — Token/auth header inspection log (no secrets exposed) ──
+    # ── Phase 5 — Token/auth header metadata log (secrets redacted) ──
     _auth_header_name = settings.TELECRM_AUTH_HEADER_NAME.lower()
     _received_token = headers_lower.get(_auth_header_name, "")
     _expected_token = settings.TELECRM_ACCESS_TOKEN
-    _received_preview = _received_token[:16] + "..." if _received_token else "<missing>"
-    _expected_preview = _expected_token[:16] + "..." if _expected_token else "<not set>"
     _token_length_match = len(_received_token) == len(_expected_token) if _expected_token else None
     _hmac_secret_set = bool(settings.TELECRM_WEBHOOK_SECRET)
 
     logger.info(
         "PHASE5_AUTH_INSPECT | "
         f"header_name={_auth_header_name!r} | "
-        f"received_preview={_received_preview} | "
-        f"expected_preview={_expected_preview} | "
+        f"received_present={bool(_received_token)} | "
+        f"expected_configured={bool(_expected_token)} | "
         f"lengths_match={_token_length_match} | "
-        f"hmac_secret_set={_hmac_secret_set} | "
-        "NOTE: Only first 16 chars shown — secrets not exposed"
+        f"hmac_secret_set={_hmac_secret_set}"
     )
 
     logger.info(
@@ -915,7 +954,7 @@ async def telecrm_webhook(
         f"auth-header-present={bool(_received_token)} | "
         f"body_preview={body_preview!r}"
     )
-    logger.debug(f"  Full headers: {dict(request.headers)}")
+    logger.debug(f"  Redacted headers: {_redacted_headers}")
     logger.debug(f"  Full body   : {raw_body.decode('utf-8', errors='replace')[:2000]}")
 
     # ------------------------------------------------------------------ #
@@ -937,10 +976,9 @@ async def telecrm_webhook(
         is_authentic = telecrm_svc.validate_webhook_token(headers_lower)
 
     if not is_authentic:
-        # Phase 5 — update debug state with auth failure details
         _auth_failure_reason = (
-            f"Token mismatch: received={_received_preview} expected={_expected_preview}"
-            if _expected_token else
+            "Webhook credential validation failed"
+            if (_expected_token or _hmac_secret_set) else
             "No TELECRM_ACCESS_TOKEN or TELECRM_WEBHOOK_SECRET configured"
         )
         _webhook_health["last_auth_result"] = "failed"
@@ -949,10 +987,9 @@ async def telecrm_webhook(
             "WEBHOOK_AUTH_FAILED | "
             f"reason={_auth_failure_reason} | "
             f"header_name={_auth_header_name} | "
-            f"received_preview={_received_preview} | "
-            f"expected_preview={_expected_preview} | "
-            f"lengths_match={_token_length_match} | "
-            "ACTION: Verify TELECRM_ACCESS_TOKEN in .env matches TeleCRM dashboard token"
+            f"received_present={bool(_received_token)} | "
+            f"expected_configured={bool(_expected_token)} | "
+            f"lengths_match={_token_length_match}"
         )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -1505,6 +1542,16 @@ async def telecrm_webhook_test(request: Request) -> Dict[str, Any]:
     except Exception:
         body_parsed = raw_body.decode("utf-8", errors="replace")
 
+    _test_sensitive = {
+        "authorization", "x-api-key", "cookie", "set-cookie",
+        "proxy-authorization", "x-auth-token", "x-telecrm-token",
+        "x-webhook-token", "x-hub-signature", "x-hub-signature-256",
+        "x-telecrm-signature",
+    }
+    _redacted_test_headers = {
+        k: ("[REDACTED]" if k.lower() in _test_sensitive else v)
+        for k, v in headers_dict.items()
+    }
     logger.info(
         "\n" + "=" * 70 + "\n"
         "TEST_ENDPOINT_HIT — /webhooks/telecrm/test (NO AUTH) — Phase 7\n"
@@ -1513,7 +1560,7 @@ async def telecrm_webhook_test(request: Request) -> Dict[str, Any]:
         f"  METHOD      : {request.method}\n"
         f"  URL         : {request.url}\n"
         "  HEADERS     :\n"
-        + "\n".join(f"    {k}: {v}" for k, v in headers_dict.items())
+        + "\n".join(f"    {k}: {v}" for k, v in _redacted_test_headers.items())
         + "\n"
         f"  BODY ({len(raw_body)} bytes): {raw_body.decode('utf-8', errors='replace')[:3000]!r}\n"
         + "=" * 70

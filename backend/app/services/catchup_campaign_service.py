@@ -979,19 +979,20 @@ class CatchupCampaignService:
                     skipped_count += 1
                     continue
 
-                tmpl_name = ev.template_name or "aa_freshlead_welcome_v1"
+                tmpl_name = (ev.template_name or getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")).strip()
                 tmpl_params = ev.template_params
                 if not tmpl_params:
                     c_name = normalize_name(lead.name) if lead.name else "there"
                     cons_name = AvyKnowledgeProvider.get_consultant_name(lead.id) or "Lokha"
-                    if tmpl_name == "aa_freshlead_welcome_v1":
-                        tmpl_params = [c_name, cons_name]
-                    elif tmpl_name == "aa_pres_sched_day1_followup":
+                    if tmpl_name == "aa_pres_sched_day1_followup":
                         tmpl_params = [c_name, "tomorrow", "scheduled time", cons_name]
                     elif tmpl_name == "aa_call_not_picked":
                         tmpl_params = [c_name, cons_name, "our career counselor"]
                     elif tmpl_name == "aa_fee_pending_reminder":
                         tmpl_params = [c_name, "Data Analytics", "prescribed fee", "the due date", "https://analyticsavenue.in"]
+                    else:
+                        from app.services.meta_template_registry import MetaTemplateRegistry
+                        _, tmpl_params = MetaTemplateRegistry.extract_parameters_for_template(tmpl_name, lead)
                     ev.template_params = tmpl_params
                     db.commit()
 

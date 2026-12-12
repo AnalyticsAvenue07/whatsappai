@@ -639,8 +639,32 @@ class LeadCommunicationQueueService:
                         DBLockManager.release_job_lock(db, lock_key)
                         return True
 
-                    from app.services.knowledge_base import AvyKnowledgeProvider
-                    from app.utils.comm_utils import normalize_name, normalize_phone
+                    # Re-check centralized consent, opt-outs, and handoff/closed status before greeting send
+                    from app.services.consent_service import evaluate_lead_consent
+                    from app.services.meta_template_registry import MetaTemplateRegistry
+
+                    consent_res = evaluate_lead_consent(db, db_lead, "whatsapp", lead_id=lead_id)
+                    if not consent_res.allowed:
+                        crud.update_communication_queue_status(
+                            db, item.id, status="COMPLETED", error=f"suppressed:{consent_res.reason}"
+                        )
+                        logger.info(
+                            f"GREETING_SUPPRESSED_BY_CONSENT | lead_id={lead_id} | "
+                            f"correlation_id={correlation_id} | reason={consent_res.reason}"
+                        )
+                        DBLockManager.release_job_lock(db, lock_key)
+                        return True
+
+                    if getattr(db_lead, "handoff_active", False) or str(db_lead.status or "").strip().lower() in (
+                        "won", "lost", "enrolled", "not interested", "dropped", "payment received", "completed", "inactive"
+                    ):
+                        crud.update_communication_queue_status(
+                            db, item.id, status="COMPLETED", error="suppressed:handoff_or_closed_status"
+                        )
+                        DBLockManager.release_job_lock(db, lock_key)
+                        return True
+
+                    from app.utils.comm_utils import normalize_phone
                     from app.services.whatsapp_client import (
                         get_whatsapp_client,
                         MetaCloudAPIError,
@@ -649,12 +673,25 @@ class LeadCommunicationQueueService:
                     )
 
                     from app.schemas import GreetingDispatchPayload
-                    consultant_name = AvyKnowledgeProvider.get_consultant_name(lead_id) or "Lokha"
-                    display_name = normalize_name(db_lead.name) if db_lead.name else "there"
                     clean_phone = normalize_phone(db_lead.phone) if db_lead.phone else ""
-                    tmpl_name = getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
-                    tmpl_lang = getattr(settings, "META_GREETING_TEMPLATE_LANGUAGE", "en_US")
-                    resolved_params = [display_name, consultant_name] if tmpl_name == "aa_freshlead_welcome_v1" else [consultant_name]
+                    tmpl_name = (
+                        getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
+                        or "aa_freshlead_welcome_v1"
+                    ).strip()
+                    spec, resolved_params = MetaTemplateRegistry.extract_parameters_for_template(tmpl_name, db_lead)
+                    tmpl_lang = getattr(settings, "META_GREETING_TEMPLATE_LANGUAGE", None) or spec.language
+                    preflight_ok, preflight_reason = MetaTemplateRegistry.validate_preflight(
+                        template_name=tmpl_name,
+                        language_code=tmpl_lang,
+                        params=resolved_params,
+                        stage=spec.stage,
+                        lead_id=lead_id,
+                        request_id=correlation_id,
+                    )
+                    if not preflight_ok:
+                        crud.update_communication_queue_status(db, item.id, status="FAILED", error=preflight_reason)
+                        DBLockManager.release_job_lock(db, lock_key)
+                        return True
 
                     # Find and atomically claim CommunicationEvent
                     comm_ev = db.query(models.CommunicationEvent).filter(

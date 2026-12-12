@@ -517,6 +517,29 @@ class MetaTemplateRegistry:
             )
             return False, err_msg
 
+        # 2b. Approval status check
+        if (spec.status or "").strip().upper() != "APPROVED":
+            err_msg = f"Template '{tmpl_clean}' is not APPROVED (status={spec.status})"
+            logger.error(
+                f"{req_prefix}CAMPAIGN_TEMPLATE_PREFLIGHT_FAILED | template={tmpl_clean} | "
+                f"stage={stage} | lead_id={lead_id} | status={spec.status} | error_code=132001 | reason=template_not_approved"
+            )
+            return False, err_msg
+
+        # 2c. Language code check (when explicitly provided by caller)
+        if language_code is not None and str(language_code).strip():
+            lang_clean = str(language_code).strip()
+            if lang_clean != spec.language:
+                err_msg = (
+                    f"Language mismatch for '{tmpl_clean}': expected '{spec.language}', got '{lang_clean}'"
+                )
+                logger.error(
+                    f"{req_prefix}CAMPAIGN_TEMPLATE_PREFLIGHT_FAILED | template={tmpl_clean} | "
+                    f"stage={stage} | lead_id={lead_id} | expected_lang={spec.language} | actual_lang={lang_clean} | "
+                    f"error_code=132001 | reason=language_mismatch"
+                )
+                return False, err_msg
+
         # 3. Parameters must not be None when expected_count > 0
         expected = spec.expected_param_count
         if expected > 0 and params is None:
@@ -537,7 +560,7 @@ class MetaTemplateRegistry:
             )
             return False, err_msg
 
-        # 4. Check for None elements within params
+        # 4. Check for None or empty/whitespace-only elements within params
         if params:
             for idx, p in enumerate(params):
                 if p is None:
@@ -547,12 +570,49 @@ class MetaTemplateRegistry:
                         f"stage={stage} | lead_id={lead_id} | reason=null_parameter_element"
                     )
                     return False, err_msg
+                if not str(p).strip():
+                    err_msg = f"Parameter at index {idx} is empty for template '{tmpl_clean}'"
+                    logger.error(
+                        f"{req_prefix}CAMPAIGN_TEMPLATE_PREFLIGHT_FAILED | template={tmpl_clean} | "
+                        f"stage={stage} | lead_id={lead_id} | reason=empty_parameter_element"
+                    )
+                    return False, err_msg
 
         logger.info(
             f"{req_prefix}CAMPAIGN_TEMPLATE_PREFLIGHT_PASSED | template={tmpl_clean} | "
-            f"stage={stage} | lead_id={lead_id} | param_count={actual}"
+            f"stage={stage} | lead_id={lead_id} | language={spec.language} | param_count={actual}"
         )
         return True, "PREFLIGHT_PASSED"
+
+    @classmethod
+    def extract_parameters_for_template(
+        cls,
+        template_name: str,
+        lead: Any,
+        extra_data: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[MetaTemplateSpec, List[str]]:
+        """
+        Resolve authoritative MetaTemplateSpec and positional parameters by Meta template name.
+        Raises ValueError if template is blacklisted, unregistered, unapproved, or param count mismatches.
+        """
+        tmpl_clean = (template_name or "").strip()
+        if cls.is_invalid_template(tmpl_clean):
+            raise ValueError(f"Template '{tmpl_clean}' is blacklisted in MetaTemplateRegistry")
+
+        spec = cls.get_spec_by_meta_name(tmpl_clean)
+        if not spec:
+            raise ValueError(f"Template '{tmpl_clean}' is not registered in MetaTemplateRegistry")
+
+        if (spec.status or "").strip().upper() != "APPROVED":
+            raise ValueError(f"Template '{tmpl_clean}' is not APPROVED (status={spec.status})")
+
+        params = cls.extract_parameters_for_stage(spec.stage, lead, extra_data=extra_data)
+        if len(params) != spec.expected_param_count:
+            raise ValueError(
+                f"Extracted param count {len(params)} does not match expected {spec.expected_param_count} "
+                f"for template '{tmpl_clean}' (variables={spec.variables})"
+            )
+        return spec, params
 
     @classmethod
     def extract_parameters_for_stage(

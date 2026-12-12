@@ -278,7 +278,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info(f"  WhatsApp bridge URL   : {settings.WHATSAPP_BRIDGE_URL}")
     logger.info(f"  CRM group (protected) : {settings.CRM_UPDATES_GROUP_NAME}")
     _wvt = settings.WHATSAPP_VERIFY_TOKEN
-    logger.info(f"  WHATSAPP_VERIFY_TOKEN : {(_wvt[:8] + '...') if _wvt else 'NOT SET ⚠️'}")
+    logger.info(f"  WHATSAPP_VERIFY_TOKEN : {'SET' if _wvt else 'NOT SET ⚠️'}")
     logger.info("=" * 60)
 
     logger.info("DATABASE_READY | Database connection and table schema verified")
@@ -500,7 +500,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     HandoffExpiryScanner.start()
 
     # ── Start Smart Follow-Up Scheduler ──────────────────────────────────
-    if getattr(settings, "RUN_FOLLOWUP_SCHEDULER", True):
+    if getattr(settings, "RUN_FOLLOWUP_SCHEDULER", False):
         from app.services.followup_scheduler import get_followup_scheduler
         await get_followup_scheduler().start()
         logger.info("FOLLOWUP_SCHEDULER_INITIALIZED | Smart lead follow-up scheduler started")
@@ -523,7 +523,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         logger.warning(f"Error stopping Historical TeleCRM Campaign worker: {_hist_stop_err}")
 
     # ── Shutdown: Stop Smart Follow-Up Scheduler ─────────────────────────
-    if getattr(settings, "RUN_FOLLOWUP_SCHEDULER", True):
+    if getattr(settings, "RUN_FOLLOWUP_SCHEDULER", False):
         try:
             logger.info("Stopping smart lead follow-up scheduler...")
             from app.services.followup_scheduler import get_followup_scheduler

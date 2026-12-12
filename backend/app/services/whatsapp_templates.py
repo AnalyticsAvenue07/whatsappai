@@ -138,6 +138,16 @@ def enqueue_pipeline_whatsapp_template(
             )
             return False, reason
 
+    # Centralized WhatsApp marketing consent check before queuing template
+    from app.services.consent_service import evaluate_lead_consent
+    consent_res = evaluate_lead_consent(db, lead, "whatsapp", lead_id=getattr(lead, "id", None))
+    if not consent_res.allowed:
+        logger.info(
+            f"[{request_id or 'wa_tmpl'}] WA_TEMPLATE_SUPPRESSED_CONSENT | "
+            f"lead_id={getattr(lead, 'id', None)} | template={template_key} | reason={consent_res.reason}"
+        )
+        return False, consent_res.reason
+
     if not getattr(lead, "phone", None):
         return False, "no_phone_number"
 

@@ -1714,7 +1714,7 @@ def auto_seed_missing_awareness_sequences(
 
     seeded_count = 0
     for lead in leads_missing_sequences:
-        reason = awareness_ineligibility_reason(lead)
+        reason = awareness_ineligibility_reason(lead, db=db)
         if reason is not None:
             logger.info(
                 "AWARENESS_SEED_SKIP | lead_id=%s | reason=%s",
@@ -1795,7 +1795,7 @@ def get_due_awareness_followups(
 
         eligible_candidates = []
         for candidate in candidates:
-            reason = awareness_ineligibility_reason(candidate.lead)
+            reason = awareness_ineligibility_reason(candidate.lead, db=db)
             if candidate.lead_id in replied_lead_ids:
                 logger.info(
                     "AWARENESS_DUE_SKIP | followup_id=%s | lead_id=%s | reason=awareness_reply_recorded",

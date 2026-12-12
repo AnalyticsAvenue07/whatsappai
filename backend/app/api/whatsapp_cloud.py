@@ -154,7 +154,7 @@ async def whatsapp_cloud_verify(request: Request) -> PlainTextResponse:
     logger.info(
         "CLOUD_API_VERIFY_ATTEMPT | "
         f"mode={mode!r} | "
-        f"token_preview={token[:8] + '...' if token else '<missing>'} | "
+        f"token_present={bool(token)} | "
         f"challenge_present={bool(challenge)}"
     )
 
@@ -497,9 +497,18 @@ def _dispatch_inbound_message(
                 lead.marketing_opted_out_at = now_utc
                 try:
                     from app.services.followup_scheduler import FollowupScheduler
+                    from app.services.consent_service import ConsentService
+                    ConsentService.record_opt_out(
+                        db_win,
+                        lead.id,
+                        opt_out_type="global",
+                        reason=f"candidate_replied_{text_upper.lower()}",
+                    )
                     FollowupScheduler.cancel_initial_followups(db_win, lead.id, reason="candidate_opted_out")
-                except Exception:
-                    pass
+                    FollowupScheduler.cancel_post_conversation_followups(db_win, lead.id, reason="candidate_opted_out")
+                    FollowupScheduler.cancel_memory_followup(db_win, lead.id, reason="candidate_opted_out")
+                except Exception as _opt_err:
+                    logger.warning(f"[{request_id}] OPT_OUT_CANCEL_WARN | lead_id={lead.id} | error={_opt_err}")
                 db_win.commit()
                 logger.info(f"[{request_id}] LEAD_OPTED_OUT | phone={mask_phone(user_key)} | lead_id={lead.id}")
 
@@ -517,11 +526,19 @@ def _dispatch_inbound_message(
 
                 return  # Do not trigger AI pipeline for opt-out messages
 
-            # Opt-in keywords
+            # Opt-in keywords (do NOT fabricate marketing consent without explicit source/timestamp)
             elif text_upper in ("START", "SUBSCRIBE"):
                 lead.opted_out = False
                 db_win.commit()
-                logger.info(f"[{request_id}] LEAD_OPTED_IN | phone={mask_phone(user_key)} | lead_id={lead.id}")
+                logger.info(f"[{request_id}] LEAD_OPTED_IN_TRANSACTIONAL | phone={mask_phone(user_key)} | lead_id={lead.id}")
+
+            # Non-opt-out inbound reply immediately stops pending initial/proactive follow-ups
+            else:
+                try:
+                    from app.services.followup_scheduler import FollowupScheduler
+                    FollowupScheduler.cancel_initial_followups(db_win, lead.id, reason="candidate_replied")
+                except Exception as _rep_err:
+                    logger.warning(f"[{request_id}] INBOUND_CANCEL_INITIAL_WARN | lead_id={lead.id} | error={_rep_err}")
 
             db_win.commit()
     except Exception as win_err:

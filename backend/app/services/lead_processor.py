@@ -394,6 +394,13 @@ async def _task_greeting_whatsapp(lead: NormalisedLead, db_lead_id: int, request
             )
             return
 
+        if not getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
+            logger.info(
+                f"[{request_id}] LEAD_REJECTED | lead_id={lead.lead_id} | db_id={db_lead_id} | "
+                f"channel=whatsapp | rejection_reason=outbound_automation_disabled | timestamp={timestamp}"
+            )
+            return
+
         # Check Admission Controller specifically for WhatsApp Channel
         from app.services.communication_admission_controller import get_admission_controller
         admission = get_admission_controller().evaluate_admission(
@@ -435,18 +442,31 @@ async def _task_greeting_whatsapp(lead: NormalisedLead, db_lead_id: int, request
             )
             return
 
-        # Build personalised Day 1 greeting (Fresh Lead Welcome Template)
-        from app.services.knowledge_base import AvyKnowledgeProvider
-        consultant_name = AvyKnowledgeProvider.get_consultant_name(db_lead_id)
-        template_name = getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
-        lead_name_clean = normalize_name(lead.name) if lead.name else "there"
-        if template_name == "aa_freshlead_welcome_v1":
-            tmpl_params = [lead_name_clean, consultant_name]
-        elif template_name == "aa_freshlead_day1_followup":
-            tmpl_params = [consultant_name]
-        else:
-            tmpl_params = [lead_name_clean, consultant_name]
+        # Build personalised Day 1 greeting (Fresh Lead Welcome Template) via MetaTemplateRegistry
+        from app.services.meta_template_registry import MetaTemplateRegistry
 
+        template_name = (
+            getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
+            or "aa_freshlead_welcome_v1"
+        ).strip()
+        spec, tmpl_params = MetaTemplateRegistry.extract_parameters_for_template(template_name, db_lead)
+        lang_code = getattr(settings, "META_GREETING_TEMPLATE_LANGUAGE", None) or spec.language
+        preflight_ok, preflight_reason = MetaTemplateRegistry.validate_preflight(
+            template_name=template_name,
+            language_code=lang_code,
+            params=tmpl_params,
+            stage=spec.stage,
+            lead_id=db_lead_id,
+            request_id=request_id,
+        )
+        if not preflight_ok:
+            logger.error(
+                f"[{request_id}] WELCOME_WHATSAPP_SKIPPED | lead_id={lead.lead_id} | "
+                f"reason=template_preflight_failed | detail={preflight_reason}"
+            )
+            return
+
+        consultant_name = tmpl_params[1] if len(tmpl_params) > 1 else ""
         greeting_msg = _build_greeting_whatsapp(lead.name, db_lead_id, lead.source)
 
         # Push to Outbound Queue with approved Meta Cloud API template details
@@ -458,7 +478,7 @@ async def _task_greeting_whatsapp(lead: NormalisedLead, db_lead_id: int, request
             "lead_id": db_lead_id,
             "template_name": template_name,
             "template_params": tmpl_params,
-            "language_code": "en_US",
+            "language_code": lang_code,
             "message_version": _WA_GREETING_MESSAGE_VERSION,
             "message_type": "template",
         }
@@ -609,6 +629,20 @@ async def _task_awareness_sequence_init(
             return
 
         from app.config import settings as _settings
+        if not getattr(_settings, "OUTBOUND_AUTOMATION_ENABLED", False):
+            logger.info(
+                f"[{request_id}] AWARENESS_INIT_SKIP | reason=outbound_automation_disabled | lead_id={lead.lead_id}"
+            )
+            return
+
+        from app.services.consent_service import evaluate_lead_consent
+        consent_res = evaluate_lead_consent(db, db_lead, "email", lead_id=db_lead_id)
+        if not consent_res.allowed:
+            logger.info(
+                f"[{request_id}] AWARENESS_INIT_SKIP | reason={consent_res.reason} | lead_id={lead.lead_id}"
+            )
+            return
+
         base_utc = db_lead.created_at or datetime.now(tz=timezone.utc)
         rows = crud.create_awareness_followup_sequence(
             db,

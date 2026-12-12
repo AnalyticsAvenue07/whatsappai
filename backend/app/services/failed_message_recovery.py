@@ -127,23 +127,39 @@ async def recover_failed_messages_sequentially(
                 summary["details"].append({"event_id": ev.id, "action": "skipped", "reason": "lead_not_found"})
                 continue
 
-            # B. Check Opt-Out Status
-            if getattr(lead, "opted_out", False):
-                logger.info(f"RECOVERY_SKIPPED | event_id={ev.id} | lead_id={lead_id} | reason=lead_opted_out")
-                summary["skipped_opted_out"] += 1
-                if not dry_run and ev.delivery_status != "OPTED_OUT":
-                    ev.delivery_status = "OPTED_OUT"
-                    ev.failure_reason = "Lead opted out of automated communications"
+            # B. Check Centralized Opt-Out & Channel Consent
+            from app.services.consent_service import evaluate_lead_consent
+            consent_ch = "email" if (ev.channel or "").lower() == "email" else "whatsapp"
+            consent_res = evaluate_lead_consent(db, lead, consent_ch, lead_id=lead_id)
+            if not consent_res.allowed:
+                logger.info(
+                    f"RECOVERY_SKIPPED | event_id={ev.id} | lead_id={lead_id} | reason={consent_res.reason}"
+                )
+                if consent_res.status == "OPTED_OUT":
+                    summary["skipped_opted_out"] += 1
+                    target_st = "OPTED_OUT"
+                else:
+                    summary["skipped_terminal_or_handoff"] += 1
+                    target_st = "SUPPRESSED"
+                if not dry_run and ev.delivery_status != target_st:
+                    ev.delivery_status = target_st
+                    ev.failure_reason = f"Consent suppressed: {consent_res.reason}"
                     db.commit()
-                summary["details"].append({"event_id": ev.id, "action": "marked_opted_out", "lead_id": lead_id})
+                summary["details"].append({"event_id": ev.id, "action": target_st.lower(), "lead_id": lead_id, "reason": consent_res.reason})
                 continue
 
-            # C. Check Terminal State or Human Handoff
-            is_handoff = getattr(lead, "handoff_status", "") == "HANDOFF_REQUESTED"
-            lead_stage = str(getattr(lead, "stage", "") or "").lower()
-            is_terminal_stage = lead_stage in ("won", "lost", "enrolled", "payment received", "not interested")
-            if is_handoff or is_terminal_stage:
-                reason = "human_handoff_active" if is_handoff else f"terminal_stage_{lead_stage}"
+            # C. Check Terminal State, Consultation Request, Deleted Flag, or Human Handoff
+            is_handoff = (
+                getattr(lead, "handoff_active", False)
+                or getattr(lead, "handoff_status", "") == "HANDOFF_REQUESTED"
+                or str(getattr(lead, "conversation_state", "") or "").upper() in ("HANDOFF_ACTIVE", "HANDOFF_REQUESTED", "PAUSED")
+            )
+            lead_stage = str(getattr(lead, "status", None) or getattr(lead, "stage", None) or "").lower()
+            is_terminal_stage = lead_stage in (
+                "won", "lost", "enrolled", "payment received", "not interested", "dropped", "completed", "inactive"
+            )
+            if is_handoff or is_terminal_stage or getattr(lead, "deleted", False):
+                reason = "human_handoff_active" if is_handoff else f"terminal_stage_{lead_stage or 'deleted'}"
                 logger.info(f"RECOVERY_SKIPPED | event_id={ev.id} | lead_id={lead_id} | reason={reason}")
                 summary["skipped_terminal_or_handoff"] += 1
                 summary["details"].append({"event_id": ev.id, "action": "skipped", "reason": reason})
@@ -344,7 +360,7 @@ async def recover_failed_messages_sequentially(
                     )
 
                     target_event = new_event
-                elif ev.message_type == "WELCOME_WHATSAPP" or ev.template_name == "aa_freshlead_welcome_v1":
+                elif ev.message_type == "WELCOME_WHATSAPP" or (ev.template_name and ev.template_name.startswith("aa_freshlead_welcome")):
                     # Controlled greeting recovery: never mutate historical FAILED event
                     res = await recover_failed_greeting(lead_id=lead_id, force_manual=False, db=db)
                     if res.get("success"):
@@ -701,13 +717,43 @@ async def recover_failed_greeting(
                 "retryable": False,
             }
 
-        consultant_name = AvyKnowledgeProvider.get_consultant_name(lead.id)
-        if not consultant_name or not consultant_name.strip():
-            consultant_name = "Analytics Avenue Team"
+        from app.services.consent_service import evaluate_lead_consent
+        from app.services.meta_template_registry import MetaTemplateRegistry
 
-        tmpl_name = getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
-        tmpl_lang = getattr(settings, "META_GREETING_TEMPLATE_LANGUAGE", "en_US")
-        tmpl_params = [clean_first_name, consultant_name]
+        consent_res = evaluate_lead_consent(db, lead, "whatsapp", lead_id=lead.id)
+        if not consent_res.allowed:
+            return {
+                "success": False,
+                "code": "CONSENT_SUPPRESSED",
+                "message": f"Greeting suppressed by consent policy: {consent_res.reason}",
+                "reason": consent_res.reason,
+                "retryable": False,
+            }
+
+        tmpl_name = (getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1") or "aa_freshlead_welcome_v1").strip()
+        spec, tmpl_params = MetaTemplateRegistry.extract_parameters_for_template(
+            tmpl_name, lead, extra_data={"first_name": clean_first_name}
+        )
+        # Ensure clean_first_name is preserved as first variable when spec expects lead_name
+        if spec.variables and spec.variables[0] == "lead_name" and len(tmpl_params) >= 1:
+            tmpl_params[0] = clean_first_name
+        tmpl_lang = getattr(settings, "META_GREETING_TEMPLATE_LANGUAGE", None) or spec.language
+        preflight_ok, preflight_reason = MetaTemplateRegistry.validate_preflight(
+            template_name=tmpl_name,
+            language_code=tmpl_lang,
+            params=tmpl_params,
+            stage=spec.stage,
+            lead_id=lead.id,
+            request_id=req_id,
+        )
+        if not preflight_ok:
+            return {
+                "success": False,
+                "code": "INVALID_TEMPLATE_PARAMS",
+                "message": preflight_reason,
+                "reason": preflight_reason,
+                "retryable": False,
+            }
         rendered_body = _build_greeting_whatsapp(lead.name, lead.id, getattr(lead, "source", ""))
 
         # CRITICAL: Create NEW CommunicationEvent ONLY if eligible — never mutate historical failed_ev!

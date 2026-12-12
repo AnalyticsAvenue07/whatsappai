@@ -306,7 +306,7 @@ class TeleCRMSyncService:
         """Verify that the TeleCRM access token is valid."""
         logger.info(
             f"TELECRM_TOKEN_VERIFICATION | url={self.sync_url} | "
-            f"token_prefix={self.access_token[:12]}..."
+            f"token_configured={bool(self.access_token)}"
         )
 
         response = await self._post({"fields": {}, "skip": 0, "limit": 1})

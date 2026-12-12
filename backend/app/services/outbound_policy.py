@@ -218,6 +218,32 @@ class OutboundPolicyManager:
                 cls._suppress_and_log(reason, correlation_id, conversation_id, lead_id, phone_or_group, category, trigger_source, originating_module, queue_id, retry_count, idempotency_key)
                 return False, reason
 
+            # Centralized opt-out & WhatsApp marketing consent enforcement for candidate messages
+            from app.services.consent_service import ConsentService
+            marketing_categories = {
+                MessageCategory.WELCOME_MESSAGE,
+                MessageCategory.FOLLOW_UP,
+                MessageCategory.CAMPAIGN,
+            }
+            if category in marketing_categories:
+                consent_eval = ConsentService.evaluate_for_recipient(
+                    db,
+                    channel="whatsapp",
+                    lead=lead,
+                    lead_id=lead_id,
+                    phone=phone_or_group,
+                )
+                if not consent_eval.granted:
+                    reason = (
+                        f"WhatsApp marketing consent rejected: {consent_eval.exclusion_reason or consent_eval.status}"
+                    )
+                    cls._suppress_and_log(reason, correlation_id, conversation_id, lead_id, phone_or_group, category, trigger_source, originating_module, queue_id, retry_count, idempotency_key)
+                    return False, reason
+            elif lead and getattr(lead, "opted_out", False):
+                reason = "Candidate recipient has globally opted out (opted_out=True)"
+                cls._suppress_and_log(reason, correlation_id, conversation_id, lead_id, phone_or_group, category, trigger_source, originating_module, queue_id, retry_count, idempotency_key)
+                return False, reason
+
         # ── 3. Notification Eligibility ──
         if category in (MessageCategory.HUMAN_HANDOFF_ALERT, MessageCategory.PIPELINE_FAILURE_ALERT):
             from app.services.notification_eligibility import NotificationEligibility

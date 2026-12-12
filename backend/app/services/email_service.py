@@ -522,10 +522,13 @@ class EmailService:
                 else:
                     if getattr(eligibility_lead, "historical_import", False):
                         suppression_reason = "historical_import"
-                    elif getattr(eligibility_lead, "opted_out", False):
-                        suppression_reason = "opted_out"
-                    elif getattr(eligibility_lead, "marketing_opted_out", False):
-                        suppression_reason = "marketing_opted_out"
+                    else:
+                        from app.services.consent_service import evaluate_lead_consent
+                        consent_res = evaluate_lead_consent(
+                            eligibility_db, eligibility_lead, "email", lead_id=lead_id
+                        )
+                        if not consent_res.allowed:
+                            suppression_reason = consent_res.reason
 
                 if suppression_reason:
                     logger.warning(
@@ -641,6 +644,21 @@ class EmailService:
                 f"EMAIL_REPLY_SKIPPED | reason=invalid_email | email={to_email!r}"
             )
             return False
+
+        # Respect global opt-out before sending conversational email replies
+        try:
+            from app.database import SessionLocal
+            from app import crud
+            _reply_db = SessionLocal()
+            try:
+                _reply_lead = crud.get_lead_by_email(_reply_db, to_email)
+                if _reply_lead and getattr(_reply_lead, "opted_out", False):
+                    logger.warning(f"EMAIL_REPLY_SKIPPED | reason=global_opt_out | email={to_email!r}")
+                    return False
+            finally:
+                _reply_db.close()
+        except Exception as opt_err:
+            logger.warning(f"EMAIL_REPLY_OPT_OUT_CHECK_ERROR | email={to_email!r} | err={opt_err}")
 
         return await self._send_reply_with_retry(
             to_email=to_email,
@@ -775,6 +793,23 @@ class EmailService:
             if outcome_out is not None:
                 outcome_out.update({"status": "blocked", "reason": reason, "is_permanent": True, "is_timeout": False})
             return False
+
+        # Re-enforce centralized email consent right before SMTP dispatch
+        if attempt == 1 and lead_id is not None and not historical_campaign_id and not is_catchup_campaign:
+            from app.services.consent_service import evaluate_lead_consent
+            consent_res = evaluate_lead_consent(None, None, "email", lead_id=lead_id)
+            if not consent_res.allowed:
+                logger.warning(
+                    f"EMAIL_BLOCKED | reason={consent_res.reason} | lead_id={lead_id} | to_email={to_email}"
+                )
+                if outcome_out is not None:
+                    outcome_out.update({
+                        "status": "suppressed",
+                        "reason": consent_res.reason,
+                        "is_permanent": True,
+                        "is_timeout": False,
+                    })
+                return False
 
         effective_template = template_name or TEMPLATE_NAME
         effective_version = template_version or MESSAGE_VERSION

@@ -169,7 +169,7 @@ def _parse_optional_timestamp(val: Any) -> Optional[str]:
             dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
             return _to_utc(dt).isoformat()
         except Exception:
-            return s
+            return None
     return None
 
 
@@ -400,16 +400,19 @@ class HistoricalTeleCRMCampaignService:
     @classmethod
     def evaluate_channel_consent(
         cls,
-        db: Session,
-        lead: models.Lead,
+        db: Optional[Session],
+        lead: Optional[models.Lead],
         channel: str,
+        *,
+        require_provenance: bool = False,
     ) -> ConsentEvaluation:
         """
         Explicit consent check per lead and per channel.
         NEVER interprets absence of opt-out as affirmative marketing consent.
         NEVER invents consent timestamps or consent sources.
         """
-        if channel == "crm_group":
+        norm_channel = str(channel or "").strip().lower()
+        if norm_channel in ("crm_group", "internal_group", "operational_group"):
             return ConsentEvaluation(
                 channel="crm_group",
                 status="OPERATIONAL_EXEMPT",
@@ -419,13 +422,23 @@ class HistoricalTeleCRMCampaignService:
                 evidence_ref="operational_internal_crm_notification",
             )
 
-        if channel not in MARKETING_CHANNELS:
+        if lead is None:
             return ConsentEvaluation(
-                channel=channel,
+                channel=norm_channel or channel,
                 status="DENIED",
                 granted=False,
-                exclusion_reason=f"UNSUPPORTED_CHANNEL_{channel}",
+                exclusion_reason="LEAD_NOT_FOUND",
             )
+
+        if norm_channel not in MARKETING_CHANNELS:
+            return ConsentEvaluation(
+                channel=norm_channel,
+                status="DENIED",
+                granted=False,
+                exclusion_reason=f"UNSUPPORTED_CHANNEL_{norm_channel}",
+            )
+
+        channel = norm_channel
 
         # 1. Recipient-level opt-out always overrides any prior consent
         if getattr(lead, "opted_out", False):
@@ -446,42 +459,51 @@ class HistoricalTeleCRMCampaignService:
             )
 
         # 2. Explicit LeadConsentRecord in DB
-        if getattr(lead, "id", None) is not None:
+        if db is not None and getattr(lead, "id", None) is not None:
             rec = (
                 db.query(models.LeadConsentRecord)
                 .filter(
                     models.LeadConsentRecord.lead_id == lead.id,
                     models.LeadConsentRecord.channel == channel,
                 )
+                .order_by(models.LeadConsentRecord.id.desc())
                 .first()
             )
-            if rec is not None:
+            if isinstance(rec, models.LeadConsentRecord):
                 ts_iso = _parse_optional_timestamp(rec.consent_timestamp)
+                src_clean = str(rec.consent_source).strip() if rec.consent_source else ""
                 if rec.revoked_at is not None or not rec.consent_granted:
                     return ConsentEvaluation(
                         channel=channel,
                         status="DENIED",
                         granted=False,
-                        consent_source=rec.consent_source,
+                        consent_source=src_clean or None,
                         consent_timestamp=ts_iso,
                         evidence_ref=f"lead_consent_records:{rec.id}:revoked_or_denied",
                         exclusion_reason="CONSENT_REVOKED_OR_DENIED",
                     )
-                if not rec.consent_source or not rec.consent_timestamp:
+                if not src_clean or not ts_iso:
+                    reason = (
+                        "MISSING_CONSENT_SOURCE"
+                        if not src_clean
+                        else "MISSING_CONSENT_TIMESTAMP"
+                    )
                     return ConsentEvaluation(
                         channel=channel,
                         status="UNAVAILABLE_PENDING_REVIEW",
                         granted=False,
+                        consent_source=src_clean or None,
+                        consent_timestamp=ts_iso,
                         evidence_ref=f"lead_consent_records:{rec.id}:incomplete_provenance",
-                        exclusion_reason="CONSENT_PROVENANCE_INCOMPLETE_PENDING_REVIEW",
+                        exclusion_reason=reason,
                     )
                 return ConsentEvaluation(
                     channel=channel,
                     status="GRANTED",
                     granted=True,
-                    consent_source=rec.consent_source,
+                    consent_source=src_clean,
                     consent_timestamp=ts_iso,
-                    evidence_ref=rec.evidence_reference or f"lead_consent_records:{rec.id}:{rec.consent_source}",
+                    evidence_ref=rec.evidence_reference or f"lead_consent_records:{rec.id}:{src_clean}",
                 )
 
         # 3. Inspect imported TeleCRM lead.data / fields for documented channel consent
@@ -489,7 +511,7 @@ class HistoricalTeleCRMCampaignService:
         fields = raw_data.get("fields", {}) if isinstance(raw_data.get("fields"), dict) else {}
         nested_consent = raw_data.get("consent", {}) if isinstance(raw_data.get("consent"), dict) else {}
 
-        def _extract_meta(prefix: str) -> Tuple[Optional[str], Optional[str]]:
+        def _extract_meta(prefix: str) -> Tuple[Optional[str], Optional[str], Any]:
             src = (
                 fields.get(f"{prefix}_consent_source")
                 or raw_data.get(f"{prefix}_consent_source")
@@ -510,7 +532,55 @@ class HistoricalTeleCRMCampaignService:
                 or raw_data.get("consent_at")
                 or raw_data.get("opt_in_timestamp")
             )
-            return (str(src).strip() if src else None), _parse_optional_timestamp(ts_raw)
+            src_str = str(src).strip() if src is not None and str(src).strip() else None
+            return src_str, _parse_optional_timestamp(ts_raw), ts_raw
+
+        def _validate_data_grant(
+            src_val: Optional[str],
+            ts_iso_val: Optional[str],
+            ts_raw_val: Any,
+            evidence_ref: str,
+        ) -> ConsentEvaluation:
+            # Reject invalid non-empty timestamp even when provenance is optional
+            if ts_raw_val is not None and str(ts_raw_val).strip() != "" and not ts_iso_val:
+                return ConsentEvaluation(
+                    channel=channel,
+                    status="UNAVAILABLE_PENDING_REVIEW",
+                    granted=False,
+                    consent_source=src_val,
+                    consent_timestamp=None,
+                    evidence_ref=f"{evidence_ref}:invalid_timestamp",
+                    exclusion_reason="INVALID_CONSENT_TIMESTAMP",
+                )
+            if require_provenance:
+                if not src_val:
+                    return ConsentEvaluation(
+                        channel=channel,
+                        status="UNAVAILABLE_PENDING_REVIEW",
+                        granted=False,
+                        consent_source=None,
+                        consent_timestamp=ts_iso_val,
+                        evidence_ref=f"{evidence_ref}:missing_source",
+                        exclusion_reason="MISSING_CONSENT_SOURCE",
+                    )
+                if not ts_iso_val:
+                    return ConsentEvaluation(
+                        channel=channel,
+                        status="UNAVAILABLE_PENDING_REVIEW",
+                        granted=False,
+                        consent_source=src_val,
+                        consent_timestamp=None,
+                        evidence_ref=f"{evidence_ref}:missing_timestamp",
+                        exclusion_reason="MISSING_CONSENT_TIMESTAMP",
+                    )
+            return ConsentEvaluation(
+                channel=channel,
+                status="GRANTED",
+                granted=True,
+                consent_source=src_val,
+                consent_timestamp=ts_iso_val,
+                evidence_ref=evidence_ref,
+            )
 
         # 3a. Nested consent.<channel>
         channel_nested = nested_consent.get(channel)
@@ -518,30 +588,25 @@ class HistoricalTeleCRMCampaignService:
             parsed = _parse_bool_consent(
                 channel_nested.get("granted", channel_nested.get("opt_in", channel_nested.get("status")))
             )
-            src = channel_nested.get("source")
-            ts_iso = _parse_optional_timestamp(channel_nested.get("timestamp") or channel_nested.get("at"))
+            src_raw = channel_nested.get("source")
+            src = str(src_raw).strip() if src_raw is not None and str(src_raw).strip() else None
+            ts_raw = channel_nested.get("timestamp") or channel_nested.get("at")
+            ts_iso = _parse_optional_timestamp(ts_raw)
             if parsed is False:
                 return ConsentEvaluation(
                     channel=channel,
                     status="DENIED",
                     granted=False,
-                    consent_source=str(src) if src else None,
+                    consent_source=src,
                     consent_timestamp=ts_iso,
                     evidence_ref=f"lead.data.consent.{channel}",
                     exclusion_reason="CHANNEL_CONSENT_DENIED",
                 )
             if parsed is True:
-                return ConsentEvaluation(
-                    channel=channel,
-                    status="GRANTED",
-                    granted=True,
-                    consent_source=str(src) if src else None,
-                    consent_timestamp=ts_iso,
-                    evidence_ref=f"lead.data.consent.{channel}",
-                )
+                return _validate_data_grant(src, ts_iso, ts_raw, f"lead.data.consent.{channel}")
         elif channel_nested is not None:
             parsed = _parse_bool_consent(channel_nested)
-            src, ts_iso = _extract_meta(channel)
+            src, ts_iso, ts_raw = _extract_meta(channel)
             if parsed is False:
                 return ConsentEvaluation(
                     channel=channel,
@@ -553,14 +618,7 @@ class HistoricalTeleCRMCampaignService:
                     exclusion_reason="CHANNEL_CONSENT_DENIED",
                 )
             if parsed is True:
-                return ConsentEvaluation(
-                    channel=channel,
-                    status="GRANTED",
-                    granted=True,
-                    consent_source=src,
-                    consent_timestamp=ts_iso,
-                    evidence_ref=f"lead.data.consent.{channel}",
-                )
+                return _validate_data_grant(src, ts_iso, ts_raw, f"lead.data.consent.{channel}")
 
         # 3b. Channel-specific flat keys in fields or raw_data
         channel_keys = (
@@ -572,7 +630,7 @@ class HistoricalTeleCRMCampaignService:
             for key in channel_keys:
                 if key in container and container[key] is not None:
                     parsed = _parse_bool_consent(container[key])
-                    src, ts_iso = _extract_meta(channel)
+                    src, ts_iso, ts_raw = _extract_meta(channel)
                     if parsed is False:
                         return ConsentEvaluation(
                             channel=channel,
@@ -584,29 +642,15 @@ class HistoricalTeleCRMCampaignService:
                             exclusion_reason="CHANNEL_CONSENT_DENIED",
                         )
                     if parsed is True:
-                        return ConsentEvaluation(
-                            channel=channel,
-                            status="GRANTED",
-                            granted=True,
-                            consent_source=src,
-                            consent_timestamp=ts_iso,
-                            evidence_ref=f"lead.data.{container_name}.{key}",
-                        )
+                        return _validate_data_grant(src, ts_iso, ts_raw, f"lead.data.{container_name}.{key}")
 
         # 3c. Explicit consented_channels list (must explicitly include this channel)
         consented_channels = fields.get("consented_channels") or raw_data.get("consented_channels")
         if isinstance(consented_channels, (list, tuple, set)):
             normalized_channels = {str(c).strip().lower() for c in consented_channels}
-            src, ts_iso = _extract_meta(channel)
+            src, ts_iso, ts_raw = _extract_meta(channel)
             if channel in normalized_channels:
-                return ConsentEvaluation(
-                    channel=channel,
-                    status="GRANTED",
-                    granted=True,
-                    consent_source=src,
-                    consent_timestamp=ts_iso,
-                    evidence_ref="lead.data.consented_channels",
-                )
+                return _validate_data_grant(src, ts_iso, ts_raw, "lead.data.consented_channels")
             return ConsentEvaluation(
                 channel=channel,
                 status="DENIED",

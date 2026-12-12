@@ -142,7 +142,7 @@ class FollowupScheduler:
 
     async def start(self) -> None:
         """Start the background scheduler loop."""
-        if not getattr(settings, "RUN_FOLLOWUP_SCHEDULER", True):
+        if not getattr(settings, "RUN_FOLLOWUP_SCHEDULER", False):
             logger.info("FOLLOWUP_SCHEDULER_DISABLED | Settings RUN_FOLLOWUP_SCHEDULER is False")
             return
 
@@ -262,6 +262,12 @@ class FollowupScheduler:
 
         if getattr(lead, "historical_import", False):
             logger.info(f"[{request_id}] FOLLOWUP_SCHEDULE_SKIPPED | reason=historical_lead | lead_id={lead_id}")
+            return 0
+
+        from app.services.consent_service import evaluate_lead_consent
+        consent_res = evaluate_lead_consent(db, lead, "whatsapp", lead_id=lead_id)
+        if not consent_res.allowed:
+            logger.info(f"[{request_id}] FOLLOWUP_SCHEDULE_SKIPPED | reason={consent_res.reason} | lead_id={lead_id}")
             return 0
 
         # Re-evaluate stopped state using classify_stop_reason
@@ -559,6 +565,12 @@ class FollowupScheduler:
 
         if getattr(lead, "historical_import", False):
             logger.info(f"[{request_id}] POST_CONV_SCHEDULE_SKIPPED | reason=historical_lead | lead_id={lead_id}")
+            return 0
+
+        from app.services.consent_service import evaluate_lead_consent
+        consent_res = evaluate_lead_consent(db, lead, "whatsapp", lead_id=lead_id)
+        if not consent_res.allowed:
+            logger.info(f"[{request_id}] POST_CONV_SCHEDULE_SKIPPED | reason={consent_res.reason} | lead_id={lead_id}")
             return 0
 
         if (
@@ -1175,8 +1187,23 @@ class FollowupScheduler:
             success = bool(pushed)
             reason = "" if success else "outbound_queue_rejected"
         else:
+            from app.services.meta_template_registry import MetaTemplateRegistry
             tmpl_name = content_dict.get("template_name") or getattr(settings, "META_POST_CONVERSATION_15M_TEMPLATE", "aa_freshlead_day1_followup")
-            tmpl_params = content_dict.get("template_params", [lead.name or "there"])
+            spec = MetaTemplateRegistry.get_spec_by_meta_name(tmpl_name)
+            tmpl_lang = getattr(settings, "META_GREETING_TEMPLATE_LANGUAGE", None) or (spec.language if spec else "en_US")
+            tmpl_params = content_dict.get("template_params")
+            if spec and tmpl_params is None:
+                _, tmpl_params = MetaTemplateRegistry.extract_parameters_for_template(tmpl_name, lead)
+            preflight_ok, preflight_reason = MetaTemplateRegistry.validate_preflight(
+                template_name=tmpl_name,
+                language_code=tmpl_lang,
+                params=tmpl_params,
+                lead_id=lead.id,
+                request_id=request_id,
+            )
+            if not preflight_ok:
+                crud.mark_followup_failed(db, item.id, error=f"template_preflight_failed:{preflight_reason}")
+                return
             logger.info(
                 f"[{request_id}] POST_CONVERSATION_FOLLOWUP_DISPATCHING | lead_id={lead.id} | "
                 f"type={item.followup_type} | transport=template | template={tmpl_name}"
@@ -1186,7 +1213,7 @@ class FollowupScheduler:
                 "message": content_dict.get("message") or f"Meta Template: {tmpl_name}",
                 "template_name": tmpl_name,
                 "template_params": tmpl_params,
-                "language_code": getattr(settings, "META_GREETING_TEMPLATE_LANGUAGE", "en_US"),
+                "language_code": tmpl_lang,
                 "lead_id": lead.id,
                 "schedule_id": item.id,
                 "followup_type": item.followup_type,
@@ -1273,14 +1300,29 @@ class FollowupScheduler:
                 "trigger_source": "memory_followup_open_window",
             }
         else:
+            from app.services.meta_template_registry import MetaTemplateRegistry
             tmpl_name = content_dict.get("template_name") or getattr(settings, "META_MEMORY_FOLLOWUP_TEMPLATE", "aa_freshlead_day2_followup")
-            tmpl_params = content_dict.get("template_params", [lead.name or "there"])
+            spec = MetaTemplateRegistry.get_spec_by_meta_name(tmpl_name)
+            tmpl_lang = spec.language if spec else "en_US"
+            tmpl_params = content_dict.get("template_params")
+            if spec and tmpl_params is None:
+                _, tmpl_params = MetaTemplateRegistry.extract_parameters_for_template(tmpl_name, lead)
+            preflight_ok, preflight_reason = MetaTemplateRegistry.validate_preflight(
+                template_name=tmpl_name,
+                language_code=tmpl_lang,
+                params=tmpl_params,
+                lead_id=lead.id,
+                request_id=request_id,
+            )
+            if not preflight_ok:
+                crud.mark_followup_failed(db, item.id, error=f"template_preflight_failed:{preflight_reason}")
+                return
             payload = {
                 "phone": lead.phone,
                 "message": f"Meta Template: {tmpl_name}",
                 "template_name": tmpl_name,
                 "template_params": tmpl_params,
-                "language_code": "en_US",
+                "language_code": tmpl_lang,
                 "lead_id": lead.id,
                 "message_type": "template",
                 "trigger_source": "memory_followup_closed_window",
@@ -1401,6 +1443,12 @@ class FollowupScheduler:
             f"Best Regards,\nAnalytics Avenue Team"
         )
 
+        from app.services.consent_service import evaluate_lead_consent
+        email_consent = evaluate_lead_consent(db, lead, "email", lead_id=lead.id)
+        if not email_consent.allowed:
+            crud.mark_followup_skipped(db, item.id, reason=f"consent_suppressed:{email_consent.reason}")
+            return
+
         email_svc = EmailService()
         success = await email_svc._send_with_retry(
             to_email=lead.email,
@@ -1411,6 +1459,7 @@ class FollowupScheduler:
             event_tag=f"STATUS_EMAIL_DAY_{day_num}_{current_norm_status.upper().replace(' ', '_')}",
             template_name=template_filename,
             template_version="1.0",
+            lead_id=lead.id,
         )
 
         if success:
@@ -1495,11 +1544,14 @@ class FollowupScheduler:
             logger.warning(f"[{req_id}] FOLLOWUP_RECOVERY_SKIPPED | schedule_id={schedule_id} | reason=lead_not_found")
             return {"status": "SKIPPED", "reason": "lead_not_found", "schedule_id": schedule_id}
 
-        # 1. Opt-out & terminal CRM status checks
-        if getattr(lead, "marketing_opted_out", False) or getattr(lead, "opted_out", False):
-            crud.mark_followup_skipped(db, item.id, reason="lead_opted_out")
-            logger.info(f"[{req_id}] FOLLOWUP_RECOVERY_SKIPPED | schedule_id={schedule_id} | lead_id={lead.id} | reason=lead_opted_out")
-            return {"status": "SKIPPED", "reason": "lead_opted_out", "schedule_id": schedule_id}
+        # 1. Centralized consent, opt-out & terminal CRM status checks
+        from app.services.consent_service import evaluate_lead_consent
+        consent_ch = "email" if item.followup_type.startswith("STATUS_EMAIL") else "whatsapp"
+        consent_res = evaluate_lead_consent(db, lead, consent_ch, lead_id=lead.id)
+        if not consent_res.allowed:
+            crud.mark_followup_skipped(db, item.id, reason=f"consent_suppressed:{consent_res.reason}")
+            logger.info(f"[{req_id}] FOLLOWUP_RECOVERY_SKIPPED | schedule_id={schedule_id} | lead_id={lead.id} | reason={consent_res.reason}")
+            return {"status": "SKIPPED", "reason": consent_res.reason, "schedule_id": schedule_id}
 
         # 2. Stopped sequence check
         if getattr(lead, "initial_followup_stopped", False) or getattr(lead, "initial_followup_sequence_stopped", False):

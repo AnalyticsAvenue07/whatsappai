@@ -269,10 +269,31 @@ class EmailConversationHandler:
                 "[{}] THREAD_UPDATED | thread_id={}".format(request_id, thread.thread_id)
             )
 
-            # ── Awareness sequence reply gate ─────────────────────────────────
-            # If this lead has active awareness follow-up rows, mark them replied.
-            # This is idempotent — safe to call even if no rows exist or all are
-            # already replied/skipped. Does NOT affect AI conversation processing.
+            # ── Email unsubscribe / opt-out detection & reply cancellation ────
+            body_check = (body_text or "").strip().lower()
+            import re as _re
+            is_email_optout = any(
+                _re.search(pat, body_check)
+                for pat in (
+                    r"^\s*(?:unsubscribe|stop|opt\s*out|remove\s+me)\s*$",
+                    r"\bunsubscribe\s+me\b",
+                    r"\bdo\s+not\s+(?:email|mail|contact|message)\s+me\b",
+                    r"\bstop\s+(?:sending|emailing|messaging)\b",
+                )
+            )
+            if is_email_optout:
+                try:
+                    from app.services.consent_service import ConsentService
+                    ConsentService.record_opt_out(
+                        db,
+                        lead.id,
+                        opt_out_type="marketing",
+                        reason="candidate_email_unsubscribe",
+                    )
+                except Exception as opt_exc:
+                    logger.warning("[{}] EMAIL_OPTOUT_RECORD_ERROR | lead_id={} | err={!r}".format(request_id, lead.id, opt_exc))
+
+            # If this lead has active awareness/status follow-up rows, mark them replied/cancelled.
             try:
                 updated_count = crud.mark_awareness_replied(db, lead.id)
                 if updated_count:
@@ -288,6 +309,17 @@ class EmailConversationHandler:
                         request_id, lead.id, aw_exc
                     )
                 )
+
+            if is_email_optout:
+                try:
+                    from app.services.followup_scheduler import FollowupScheduler
+                    FollowupScheduler.cancel_initial_followups(db, lead.id, reason="candidate_opted_out")
+                    FollowupScheduler.cancel_post_conversation_followups(db, lead.id, reason="candidate_opted_out")
+                    FollowupScheduler.cancel_memory_followup(db, lead.id, reason="candidate_opted_out")
+                except Exception:
+                    pass
+                _finalize_dedup_log(db, message_id, lead.id, thread.thread_id, "opted_out")
+                return
 
 
             # State guards

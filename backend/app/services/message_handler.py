@@ -746,10 +746,10 @@ class MessageHandler:
 
                 db.commit()
 
-                # Cancel pending post-conversation and memory follow-ups upon candidate response
-                # Note: initial follow-ups are preserved to maintain staged cadence unless explicitly opted out
+                # Cancel pending initial, post-conversation, and memory follow-ups upon candidate response
                 try:
                     from app.services.followup_scheduler import FollowupScheduler
+                    FollowupScheduler.cancel_initial_followups(db, lead.id, reason="candidate_replied")
                     FollowupScheduler.cancel_post_conversation_followups(db, lead.id, reason="candidate_replied")
                     FollowupScheduler.cancel_memory_followup(db, lead.id, reason="candidate_active")
                 except Exception as _fu_cancel_err:

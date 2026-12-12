@@ -93,7 +93,24 @@ class FollowupArbiter:
                 reason="lead_not_found"
             )
 
-        if followup_type.startswith("STATUS_EMAIL"):
+        if getattr(lead, "deleted", False):
+            return ArbiterDecision(
+                allowed=False,
+                status="CANCEL",
+                reason="lead_deleted"
+            )
+
+        if getattr(lead, "is_duplicate", False):
+            return ArbiterDecision(
+                allowed=False,
+                status="CANCEL",
+                reason="duplicate_lead"
+            )
+
+        is_email_followup = followup_type.startswith("STATUS_EMAIL")
+        consent_channel = "email" if is_email_followup else "whatsapp"
+
+        if is_email_followup:
             if not lead.email or not str(lead.email).strip():
                 return ArbiterDecision(
                     allowed=False,
@@ -126,6 +143,17 @@ class FollowupArbiter:
                 reason="historical_lead_excluded"
             )
 
+        # ── 3b. Centralized Channel-Specific Marketing Consent Check ──────────
+        from app.services.consent_service import evaluate_lead_consent
+        consent_res = evaluate_lead_consent(db, lead, consent_channel, lead_id=lead.id)
+        if not consent_res.allowed:
+            dec_status = "CANCEL" if consent_res.status in ("OPTED_OUT", "DENIED") else "SUPPRESS"
+            return ArbiterDecision(
+                allowed=False,
+                status=dec_status,
+                reason=f"consent_suppressed:{consent_res.reason}"
+            )
+
         # ── 4. Closed / Won / Lost Status Check ───────────────────────────────
         current_status = (lead.status or "").strip().lower()
         if current_status in CLOSED_STATUSES:
@@ -145,7 +173,11 @@ class FollowupArbiter:
                 reason="human_handoff_active"
             )
 
-        if getattr(lead, "consultation_requested", False) and followup_type.startswith("INITIAL_"):
+        if getattr(lead, "consultation_requested", False) and (
+            followup_type.startswith("INITIAL_")
+            or followup_type.startswith("POST_CONVERSATION_")
+            or followup_type == "MEMORY"
+        ):
             return ArbiterDecision(
                 allowed=False,
                 status="CANCEL",
@@ -223,13 +255,38 @@ class FollowupArbiter:
                         reason=f"initial_sequence_already_stopped_{normalized_reason or stop_reason or 'unknown'}"
                     )
 
-            # Terminal states check (only explicit terminal states or opt-out cancel initial follow-ups)
-            if lead.conversation_state in ("CONSULTATION", "ENROLLED", "COMPLETED"):
+            # Terminal states or active conversation / reply checks stop initial follow-ups
+            if lead.conversation_state in ("CONSULTATION", "ENROLLED", "COMPLETED", "ACTIVE_CONVERSATION", "REPLIED") or current_status == "replied":
+                reason = (
+                    "candidate_already_replied"
+                    if (lead.conversation_state in ("ACTIVE_CONVERSATION", "REPLIED") or current_status == "replied")
+                    else "candidate_already_reached_terminal_state"
+                )
                 return ArbiterDecision(
                     allowed=False,
                     status="CANCEL",
-                    reason="candidate_already_reached_terminal_state"
+                    reason=reason
                 )
+
+            greeting_anchor = getattr(lead, "greeting_delivered_at", None) or getattr(lead, "greeting_sent_at", None)
+            if greeting_anchor is not None:
+                if greeting_anchor.tzinfo is None:
+                    greeting_anchor = greeting_anchor.replace(tzinfo=timezone.utc)
+                inbound_conv = (
+                    db.query(models.Conversation)
+                    .filter(
+                        models.Conversation.lead_id == lead.id,
+                        models.Conversation.direction.in_(["incoming", "inbound"]),
+                        models.Conversation.timestamp > greeting_anchor,
+                    )
+                    .first()
+                )
+                if isinstance(inbound_conv, models.Conversation):
+                    return ArbiterDecision(
+                        allowed=False,
+                        status="CANCEL",
+                        reason="candidate_already_replied"
+                    )
 
         # For post-conversation consultant follow-ups (15m, 1h):
         if followup_type.startswith("POST_CONVERSATION_"):
@@ -289,7 +346,7 @@ class FollowupArbiter:
                 )
                 .first()
             )
-            if other_processing:
+            if isinstance(other_processing, models.LeadFollowupSchedule):
                 return ArbiterDecision(
                     allowed=False,
                     status="DEFER",

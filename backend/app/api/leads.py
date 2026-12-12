@@ -72,32 +72,39 @@ async def create_manual_lead(
     from app.websocket_manager import manager
     await manager.send_new_lead_event(db_lead.lead_id)
 
-    # Trigger dedicated 3-minute email pacing scheduler for fresh welcome email
-    try:
-        from app.services.email_pacing_scheduler import get_email_pacing_scheduler
-        get_email_pacing_scheduler().enqueue_lead(db_lead.id, request_id)
-    except Exception as email_sched_err:
-        logger.error(f"[{request_id}] EMAIL_PACING_ENQUEUE_ERROR | lead_id={db_lead.lead_id} | error={email_sched_err}")
+    # Trigger dedicated 3-minute email pacing scheduler & awareness sequence only if outbound enabled & email consented
+    from app.config import settings
+    from app.services.consent_service import evaluate_lead_consent
+    if getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False) and db_lead.email:
+        email_consent = evaluate_lead_consent(db, db_lead, "email", lead_id=db_lead.id)
+        if email_consent.allowed:
+            try:
+                from app.services.email_pacing_scheduler import get_email_pacing_scheduler
+                get_email_pacing_scheduler().enqueue_lead(db_lead.id, request_id)
+            except Exception as email_sched_err:
+                logger.error(f"[{request_id}] EMAIL_PACING_ENQUEUE_ERROR | lead_id={db_lead.lead_id} | error={email_sched_err}")
 
-    # Seed 5-stage awareness email follow-up sequence
-    if db_lead.email:
-        try:
-            from app.utils.comm_utils import validate_email
-            from datetime import datetime, timezone
-            if validate_email(db_lead.email):
-                crud.create_awareness_followup_sequence(
-                    db,
-                    lead_id=db_lead.id,
-                    lead_created_at=db_lead.created_at or datetime.now(tz=timezone.utc),
-                    window_start_hour=settings.AWARENESS_SEND_WINDOW_START_HOUR,
-                    window_end_hour=settings.AWARENESS_SEND_WINDOW_END_HOUR,
-                )
-                logger.info(f"[{request_id}] AWARENESS_SEQUENCE_SEEDED | lead_id={db_lead.lead_id} | db_id={db_lead.id}")
-        except Exception as aw_sched_err:
-            logger.error(f"[{request_id}] AWARENESS_SEQUENCE_SEED_ERROR | lead_id={db_lead.lead_id} | error={aw_sched_err}")
+            # Seed 5-stage awareness email follow-up sequence
+            try:
+                from app.utils.comm_utils import validate_email
+                from datetime import datetime, timezone
+                if validate_email(db_lead.email):
+                    crud.create_awareness_followup_sequence(
+                        db,
+                        lead_id=db_lead.id,
+                        lead_created_at=db_lead.created_at or datetime.now(tz=timezone.utc),
+                        window_start_hour=settings.AWARENESS_SEND_WINDOW_START_HOUR,
+                        window_end_hour=settings.AWARENESS_SEND_WINDOW_END_HOUR,
+                    )
+                    logger.info(f"[{request_id}] AWARENESS_SEQUENCE_SEEDED | lead_id={db_lead.lead_id} | db_id={db_lead.id}")
+            except Exception as aw_sched_err:
+                logger.error(f"[{request_id}] AWARENESS_SEQUENCE_SEED_ERROR | lead_id={db_lead.lead_id} | error={aw_sched_err}")
+        else:
+            logger.info(
+                f"[{request_id}] MANUAL_LEAD_EMAIL_SUPPRESSED | lead_id={db_lead.lead_id} | reason={email_consent.reason}"
+            )
 
     # Trigger background delivery via durable FIFO queue for WhatsApp & CRM notifications
-    from app.config import settings
     if settings.COMMUNICATION_QUEUE_ENABLED:
         from app.services.lead_communication_queue import get_lead_comm_queue_service
         get_lead_comm_queue_service().enqueue_lead(db_lead.id, request_id, trigger_source="manual_create")

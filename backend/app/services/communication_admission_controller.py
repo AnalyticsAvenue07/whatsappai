@@ -129,13 +129,27 @@ class CommunicationAdmissionController:
             )
             return AdmissionResult(allowed=False, reason="HANDOFF_ACTIVE")
 
-        # Early exit for queue_admission check (general eligibility passed)
-        if channel == "queue_admission":
+        # Early exit for queue_admission or operational crm_notification (marketing consent is evaluated per candidate channel)
+        if channel in ("queue_admission", "crm_notification", "crm_group"):
             logger.info(
                 f"QUEUE_ADMISSION_SUCCESS | lead_id={lead_id} | channel={channel} | "
                 f"rule=general_eligibility | decision=ALLOWED | reason=QUEUE_ADMISSION_PASSED | trigger={trigger_source}"
             )
             return AdmissionResult(allowed=True, reason="QUEUE_ADMISSION_PASSED")
+
+        # Rule 3b: Centralized channel-specific marketing consent & opt-out enforcement
+        from app.services.consent_service import evaluate_lead_consent
+
+        channels_to_check = ("whatsapp", "email") if channel == "all" else (channel,)
+        for ch in channels_to_check:
+            consent_res = evaluate_lead_consent(db, lead, ch, lead_id=lead_id)
+            if not consent_res.allowed:
+                reason_code = consent_res.reason.upper()
+                logger.info(
+                    f"QUEUE_ADMISSION_REJECTED | lead_id={lead_id} | channel={ch} | "
+                    f"rule=consent_enforcement | decision=REJECTED | reason={reason_code} | trigger={trigger_source}"
+                )
+                return AdmissionResult(allowed=False, reason=reason_code)
 
         # Rule 4: Already Communicated Check
         if channel in ("email", "all") and lead.welcome_email_sent:
