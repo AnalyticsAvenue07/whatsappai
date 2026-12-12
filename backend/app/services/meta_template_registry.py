@@ -46,6 +46,9 @@ class MetaTemplateRegistry:
         "aa_freshlead_day3_v1",
         "aa_pres_sched_day2",
         "aa_pres_sched_day3",
+        "aa_won_onboarding",
+        "aa_won_onboarding_v1",
+        "aa_won_onboarding_v2",
     }
 
     # ── Canonical Stage to Template Specification Mapping ─────────────────────
@@ -428,7 +431,7 @@ class MetaTemplateRegistry:
             description="Smart intake 6-hour follow-up",
         ),
 
-        # Admin CRM Alert (Utility)
+        # Admin CRM Alert (Utility — internal alerts use Baileys; not verified on WABA)
         "crm_alert": MetaTemplateSpec(
             stage="crm_alert",
             meta_template_name="aa_crm_alert_v1",
@@ -437,6 +440,7 @@ class MetaTemplateRegistry:
             expected_param_count=1,
             variables=["alert_message"],
             description="Admin CRM notification alert",
+            status="UNVERIFIED",
         ),
     }
 
@@ -714,6 +718,9 @@ class MetaTemplateRegistry:
 
         return [lead_name]
 
+    _LIVE_WABA_CACHE: Dict[str, Any] = {"fetched_at": 0.0, "details": {}}
+    _LIVE_WABA_CACHE_TTL_SECONDS: float = 300.0
+
     @classmethod
     async def verify_with_meta_waba(cls, waba_id: str, access_token: str) -> Dict[str, Any]:
         """
@@ -723,6 +730,7 @@ class MetaTemplateRegistry:
         if not waba_id or not access_token:
             return {"status": "UNKNOWN", "reason": "missing_credentials"}
 
+        import re
         url = f"https://graph.facebook.com/v21.0/{waba_id}/message_templates?limit=100"
         headers = {"Authorization": f"Bearer {access_token}"}
         try:
@@ -731,11 +739,90 @@ class MetaTemplateRegistry:
                 if resp.status_code == 200:
                     data = resp.json().get("data", [])
                     catalog = {}
+                    details = {}
                     for t in data:
                         name = t.get("name")
                         status = t.get("status")
+                        lang = t.get("language")
+                        body_params = 0
+                        for comp in t.get("components", []) or []:
+                            if comp.get("type") == "BODY":
+                                nums = [int(m) for m in re.findall(r"\{\{(\d+)\}\}", comp.get("text", "") or "")]
+                                body_params = max(nums) if nums else 0
                         catalog[name] = status
-                    return {"status": "SUCCESS", "catalog": catalog}
+                        details[name] = {
+                            "status": status,
+                            "language": lang,
+                            "category": t.get("category"),
+                            "body_param_count": body_params,
+                        }
+                    return {"status": "SUCCESS", "catalog": catalog, "details": details}
                 return {"status": "ERROR", "code": resp.status_code, "data": resp.json()}
         except Exception as e:
             return {"status": "ERROR", "error": str(e)}
+
+    @classmethod
+    async def verify_template_live_approval(
+        cls,
+        template_name: str,
+        *,
+        expected_language: Optional[str] = None,
+        waba_id: Optional[str] = None,
+        access_token: Optional[str] = None,
+        force_refresh: bool = False,
+    ) -> Tuple[bool, str]:
+        """
+        Verify a template's real approval status, language, and param count against Meta WABA
+        using a short-lived in-memory cache (5 minutes). Fails closed if template is absent,
+        not APPROVED, language-mismatched, or parameter-count-mismatched.
+        """
+        import time
+        from app.config import settings
+
+        tmpl_clean = (template_name or "").strip()
+        spec = cls.get_spec_by_meta_name(tmpl_clean)
+        if not spec:
+            return False, f"Template '{tmpl_clean}' not in MetaTemplateRegistry"
+
+        eff_waba = waba_id if waba_id is not None else getattr(settings, "META_WABA_ID", "")
+        eff_token = access_token if access_token is not None else getattr(settings, "WHATSAPP_CLOUD_ACCESS_TOKEN", "")
+        if not eff_waba or not eff_token:
+            return False, "meta_waba_credentials_missing"
+
+        now_mono = time.monotonic()
+        cached_details = cls._LIVE_WABA_CACHE.get("details") or {}
+        cache_age = now_mono - float(cls._LIVE_WABA_CACHE.get("fetched_at") or 0.0)
+        if force_refresh or not cached_details or cache_age > cls._LIVE_WABA_CACHE_TTL_SECONDS:
+            res = await cls.verify_with_meta_waba(eff_waba, eff_token)
+            if res.get("status") != "SUCCESS":
+                return False, f"meta_waba_verification_failed:{res.get('code') or res.get('error') or res.get('reason')}"
+            details_map = res.get("details")
+            if not isinstance(details_map, dict):
+                # Support simplified {catalog: {name: status}} mocks
+                details_map = {
+                    k: {"status": v, "language": spec.language if k == tmpl_clean else None, "body_param_count": None}
+                    for k, v in (res.get("catalog") or {}).items()
+                }
+            cls._LIVE_WABA_CACHE = {"fetched_at": now_mono, "details": details_map}
+            cached_details = details_map
+
+        meta_info = cached_details.get(tmpl_clean)
+        if not meta_info:
+            return False, f"Template '{tmpl_clean}' not found on Meta WABA (132001)"
+
+        meta_status = str(meta_info.get("status") or "").strip().upper()
+        if meta_status != "APPROVED":
+            return False, f"Template '{tmpl_clean}' live Meta status is '{meta_status}', expected 'APPROVED'"
+
+        meta_lang = meta_info.get("language")
+        target_lang = expected_language or spec.language
+        if meta_lang and target_lang and str(meta_lang).strip() != str(target_lang).strip():
+            return False, f"Template '{tmpl_clean}' live Meta language '{meta_lang}' != '{target_lang}'"
+
+        meta_params = meta_info.get("body_param_count")
+        if meta_params is not None and int(meta_params) != spec.expected_param_count:
+            return False, (
+                f"Template '{tmpl_clean}' live Meta param count {meta_params} != registry {spec.expected_param_count}"
+            )
+
+        return True, "LIVE_WABA_APPROVED"

@@ -16,6 +16,7 @@ Features:
 from __future__ import annotations
 
 import logging
+import os
 import time
 import traceback
 from dataclasses import dataclass
@@ -344,6 +345,29 @@ class WhatsAppClient:
                     {"error": {"code": 132000, "message": f"Preflight Parameter mismatch: {preflight_reason}", "type": "OAuthException"}}
                 )
 
+        # Verify actual Meta WABA template approval status in production (or when explicitly enabled)
+        verify_live = getattr(settings, "META_VERIFY_TEMPLATE_APPROVAL_LIVE", True)
+        should_verify_live = bool(
+            verify_live
+            and getattr(settings, "META_WABA_ID", "")
+            and getattr(settings, "WHATSAPP_CLOUD_ACCESS_TOKEN", "")
+            and (getattr(self, "force_live_template_check", False) or not os.getenv("PYTEST_CURRENT_TEST"))
+        )
+        if should_verify_live:
+            live_ok, live_reason = await MetaTemplateRegistry.verify_template_live_approval(
+                template_name=template_name,
+                expected_language=lang,
+            )
+            if not live_ok:
+                logger.error(
+                    f"[{request_id or 'client'}] META_LIVE_TEMPLATE_REJECTED | "
+                    f"template={template_name} | reason={live_reason}"
+                )
+                raise MetaTemplateNotFoundError(
+                    404,
+                    {"error": {"code": 132001, "message": live_reason, "type": "OAuthException"}},
+                )
+
         return await self.send_message(
             to=to,
             message="",
@@ -387,8 +411,9 @@ class WhatsAppClient:
         req_id = request_id or f"wa_client_{int(datetime.now(tz=timezone.utc).timestamp())}"
 
         clean_phone = normalize_phone(to) if to else ""
+        masked_to = mask_phone(clean_phone or to) if (clean_phone or to) else ""
         logger.info(
-            f"[{req_id}] WHATSAPP_DISPATCH_START | to={clean_phone or to} | lead_id={lead_id} | "
+            f"[{req_id}] WHATSAPP_DISPATCH_START | to={masked_to} | lead_id={lead_id} | "
             f"template={template_name} | group_name={group_name} | message_type={message_type}"
         )
 
@@ -468,7 +493,7 @@ class WhatsAppClient:
             # Opt-out Guard
             if lead and getattr(lead, "opted_out", False) and not bypass_opt_out_check:
                 logger.warning(
-                    f"[{req_id}] WA_CLIENT_BLOCKED | lead_id={lead.id} | phone={clean_phone} | "
+                    f"[{req_id}] WA_CLIENT_BLOCKED | lead_id={lead.id} | phone={mask_phone(clean_phone)} | "
                     "reason=lead_opted_out | decision=discard"
                 )
                 raise LeadOptedOutError(clean_phone, lead.id)
@@ -531,7 +556,7 @@ class WhatsAppClient:
             window_open = self.is_session_window_open(lead)
 
             logger.info(
-                f"[{req_id}] WA_CLIENT_EVALUATE | phone={clean_phone} | lead_id={lead.id if lead else None} | "
+                f"[{req_id}] WA_CLIENT_EVALUATE | phone={mask_phone(clean_phone)} | lead_id={lead.id if lead else None} | "
                 f"window_open={window_open} | template_requested={template_name!r}"
             )
 
@@ -723,7 +748,7 @@ class WhatsAppClient:
     ) -> Dict[str, Any]:
         """Send approved template message via Meta Graph API with preflight contract validation and pending fallback."""
         logger.info(
-            f"[{request_id}] META_SEND_REQUESTED | to={to} | lead_id={lead_id} | "
+            f"[{request_id}] META_SEND_REQUESTED | to={mask_phone(to)} | lead_id={lead_id} | "
             f"type=template | template={template_name} | "
             f"params={template_params} | language={language_code}"
         )
@@ -751,6 +776,29 @@ class WhatsAppClient:
                 raise MetaTemplateParamCountMismatchError(
                     400,
                     {"error": {"code": 132000, "message": f"Preflight Parameter mismatch: {preflight_reason}", "type": "OAuthException"}}
+                )
+
+        # Verify actual Meta WABA template approval status in production (or when explicitly enabled)
+        verify_live = getattr(settings, "META_VERIFY_TEMPLATE_APPROVAL_LIVE", True)
+        should_verify_live = bool(
+            verify_live
+            and getattr(settings, "META_WABA_ID", "")
+            and getattr(settings, "WHATSAPP_CLOUD_ACCESS_TOKEN", "")
+            and (getattr(self, "force_live_template_check", False) or not os.getenv("PYTEST_CURRENT_TEST"))
+        )
+        if should_verify_live:
+            live_ok, live_reason = await MetaTemplateRegistry.verify_template_live_approval(
+                template_name=template_name,
+                expected_language=language_code,
+            )
+            if not live_ok:
+                logger.error(
+                    f"[{request_id or 'client'}] META_LIVE_TEMPLATE_REJECTED | "
+                    f"template={template_name} | reason={live_reason}"
+                )
+                raise MetaTemplateNotFoundError(
+                    404,
+                    {"error": {"code": 132001, "message": live_reason, "type": "OAuthException"}},
                 )
 
 
@@ -799,10 +847,10 @@ class WhatsAppClient:
                     wamid = messages[0].get("id") if messages else None
                     msg_status = messages[0].get("message_status", "accepted") if messages else "accepted"
                     logger.info(
-                        f"[{request_id}] META_SEND_ACCEPTED | wamid={wamid} | to={payload.get('to')} | status={msg_status} | type={payload.get('type')}"
+                        f"[{request_id}] META_SEND_ACCEPTED | wamid={wamid} | to={mask_phone(str(payload.get('to') or ''))} | status={msg_status} | type={payload.get('type')}"
                     )
                     logger.info(
-                        f"[{request_id}] WHATSAPP_DISPATCH_SUCCESS | to={payload.get('to')} | "
+                        f"[{request_id}] WHATSAPP_DISPATCH_SUCCESS | to={mask_phone(str(payload.get('to') or ''))} | "
                         f"wamid={wamid} | status_code={resp.status_code}"
                     )
                     return {"success": True, "wamid": wamid, "status": msg_status, "raw": data}

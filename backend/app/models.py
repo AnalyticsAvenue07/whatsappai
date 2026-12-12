@@ -775,6 +775,33 @@ class LeadConsentRecord(Base):
     )
 
 
+class ConsentCaptureToken(Base):
+    """
+    Unique, cryptographically signed, expiring self-service consent capture link token.
+    Stores only SHA-256 hashes (never raw link/revocation tokens) and protects against
+    forged requests, expired links, and duplicate form submissions.
+    """
+    __tablename__ = "consent_capture_tokens"
+
+    id                         = Column(Integer, primary_key=True, index=True)
+    lead_id                    = Column(Integer, ForeignKey("leads.id", ondelete="CASCADE"), nullable=False, index=True)
+    token_hash                 = Column(String(64), unique=True, nullable=False, index=True)
+    revocation_token_hash      = Column(String(64), unique=True, nullable=True, index=True)
+    purpose_version            = Column(String(64), nullable=False, default="aa_comm_consent_v1")
+    expires_at                 = Column(DateTime(timezone=True), nullable=False, index=True)
+    consumed_at                = Column(DateTime(timezone=True), nullable=True)
+    revoked_at                 = Column(DateTime(timezone=True), nullable=True)
+    submission_id              = Column(String(64), nullable=True)
+    submitted_email_consent    = Column(Boolean, nullable=True)
+    submitted_whatsapp_consent = Column(Boolean, nullable=True)
+    submitted_ip_hash          = Column(String(64), nullable=True)
+    user_agent                 = Column(String(255), nullable=True)
+    created_at                 = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at                 = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    lead = relationship("Lead", backref="consent_capture_tokens")
+
+
 class HistoricalCampaignRun(Base):
     """
     Persistent control state for dedicated historical TeleCRM campaigns.

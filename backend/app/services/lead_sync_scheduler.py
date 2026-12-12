@@ -610,6 +610,10 @@ class LeadSyncScheduler:
                 if not getattr(new_lead, "historical_import", False):
                     from app.services.consent_service import ConsentService
                     ConsentService.sync_explicit_consent_from_payload(db, new_lead, lead.raw_payload)
+                    try:
+                        ConsentService.create_consent_capture_link(db, new_lead.id)
+                    except Exception as link_err:
+                        logger.warning(f"[{request_id}] CONSENT_LINK_CREATE_WARN | lead_id={new_lead.id} | err={link_err}")
 
                 logger.info(
                     f"[{request_id}] LEAD_IMPORTED | lead_id={lead.lead_id} | name={lead.name} | "
@@ -669,12 +673,12 @@ class LeadSyncScheduler:
                             logger.info(
                                 f"[{request_id}] CUSTOMER_INTAKE_DETECTED | lead_id={new_lead.id} | event_id={event_id} | "
                                 f"correlation_id={correlation_id} | idempotency_key={idempotency_key} | "
-                                f"queue_lane=CUSTOMER_WHATSAPP_META | message_type=WELCOME_WHATSAPP | recipient={new_lead.phone}"
+                                f"queue_lane=CUSTOMER_WHATSAPP_META | message_type=WELCOME_WHATSAPP | recipient={mask_phone(new_lead.phone)}"
                             )
                             logger.info(
                                 f"[{request_id}] CUSTOMER_GREETING_CREATED | lead_id={new_lead.id} | event_id={event_id} | "
                                 f"correlation_id={correlation_id} | idempotency_key={idempotency_key} | "
-                                f"queue_lane=CUSTOMER_WHATSAPP_META | message_type=WELCOME_WHATSAPP | recipient={new_lead.phone}"
+                                f"queue_lane=CUSTOMER_WHATSAPP_META | message_type=WELCOME_WHATSAPP | recipient={mask_phone(new_lead.phone)}"
                             )
 
                             payload = {
@@ -705,7 +709,7 @@ class LeadSyncScheduler:
                                 logger.info(
                                     f"[{request_id}] CUSTOMER_GREETING_ENQUEUED | lead_id={new_lead.id} | event_id={event_id} | "
                                     f"correlation_id={correlation_id} | idempotency_key={idempotency_key} | "
-                                    f"queue_lane=CUSTOMER_WHATSAPP_META | message_type=WELCOME_WHATSAPP | recipient={new_lead.phone}"
+                                    f"queue_lane=CUSTOMER_WHATSAPP_META | message_type=WELCOME_WHATSAPP | recipient={mask_phone(new_lead.phone)}"
                                 )
                                 logger.info(
                                     f"[{request_id}] CUSTOMER_QUEUE_DEPTH | lead_id={new_lead.id} | "

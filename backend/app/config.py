@@ -181,6 +181,11 @@ class Settings:
 
     # Meta WhatsApp Business Account (WABA) ID for template verification
     META_WABA_ID: str = os.getenv("META_WABA_ID", "")
+    META_VERIFY_TEMPLATE_APPROVAL_LIVE: bool = os.getenv("META_VERIFY_TEMPLATE_APPROVAL_LIVE", "true").lower() == "true"
+
+    # Standalone Consent Capture Portal Settings (TeleCRM-independent)
+    CONSENT_LINK_TTL_HOURS: int = int(os.getenv("CONSENT_LINK_TTL_HOURS", "72"))
+    CONSENT_PORTAL_BASE_URL: str = os.getenv("CONSENT_PORTAL_BASE_URL", "")
 
     # Configurable WhatsApp candidate greeting template details
     META_GREETING_TEMPLATE_NAME: str = os.getenv("META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")

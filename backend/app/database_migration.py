@@ -231,6 +231,30 @@ def apply_migrations(engine: Engine) -> None:
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_lead_consent_records_channel ON lead_consent_records(channel);"))
 
             conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS consent_capture_tokens (
+                    id SERIAL PRIMARY KEY,
+                    lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+                    token_hash VARCHAR(64) UNIQUE NOT NULL,
+                    revocation_token_hash VARCHAR(64) UNIQUE,
+                    purpose_version VARCHAR(64) NOT NULL DEFAULT 'aa_comm_consent_v1',
+                    expires_at TIMESTAMPTZ NOT NULL,
+                    consumed_at TIMESTAMPTZ,
+                    revoked_at TIMESTAMPTZ,
+                    submission_id VARCHAR(64),
+                    submitted_email_consent BOOLEAN,
+                    submitted_whatsapp_consent BOOLEAN,
+                    submitted_ip_hash VARCHAR(64),
+                    user_agent VARCHAR(255),
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ DEFAULT NOW()
+                );
+            """))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consent_capture_tokens_lead_id ON consent_capture_tokens(lead_id);"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consent_capture_tokens_token_hash ON consent_capture_tokens(token_hash);"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consent_capture_tokens_rev_hash ON consent_capture_tokens(revocation_token_hash);"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consent_capture_tokens_expires_at ON consent_capture_tokens(expires_at);"))
+
+            conn.execute(text("""
                 CREATE TABLE IF NOT EXISTS historical_campaign_runs (
                     id SERIAL PRIMARY KEY,
                     campaign_id VARCHAR(128) UNIQUE NOT NULL,

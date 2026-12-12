@@ -149,8 +149,26 @@ class LeadNotificationScheduler:
     ) -> models.LeadGroupNotificationQueue:
         """
         Enqueues a fresh lead group notification atomically inside the lead creation transaction.
-        Routes strictly to the dedicated fresh lead group (Crm Testing).
+        Routes strictly to the dedicated fresh lead group (Crm Testing) and prevents
+        duplicate fresh-lead group notifications on retries.
         """
+        existing = (
+            db.query(models.LeadGroupNotificationQueue)
+            .filter(
+                models.LeadGroupNotificationQueue.lead_id == lead.id,
+                models.LeadGroupNotificationQueue.fresh_lead_only == True,
+                models.LeadGroupNotificationQueue.status.in_(["PENDING", "SENT"]),
+            )
+            .order_by(models.LeadGroupNotificationQueue.id.desc())
+            .first()
+        )
+        if existing:
+            logger.info(
+                f"GROUP_NOTIFICATION_DEDUP_SKIPPED | lead_id={lead.id} | "
+                f"existing_queue_id={existing.id} | status={existing.status}"
+            )
+            return existing
+
         from app.services.notification_router import (
             CRMNotificationType,
             resolve_crm_notification_group,

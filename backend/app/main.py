@@ -31,7 +31,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app import crud
-from app.api import conversations, leads, webhooks, whatsapp, diagnostic, telecrm_sync, rag_evaluation, catchup, historical_telecrm_campaign
+from app.api import conversations, leads, webhooks, whatsapp, diagnostic, telecrm_sync, rag_evaluation, catchup, historical_telecrm_campaign, consent
 from app.api import whatsapp_failures as whatsapp_failures_router
 from app.api import awareness as awareness_router_module
 from app.api import whatsapp_cloud
@@ -669,6 +669,8 @@ app.include_router(rag_evaluation.router, prefix="/api/v1")
 app.include_router(catchup.router)
 # Historical TeleCRM campaign admin endpoints
 app.include_router(historical_telecrm_campaign.router)
+# Standalone consent capture & revocation portal
+app.include_router(consent.router)
 # WhatsApp Message Failures analytics endpoints
 app.include_router(whatsapp_failures_router.router)
 
@@ -685,6 +687,8 @@ app.include_router(rag_evaluation.router, prefix="/api")
 app.include_router(whatsapp_cloud.router, prefix="/api")
 app.include_router(catchup.router, prefix="/api")
 app.include_router(historical_telecrm_campaign.router, prefix="/api")
+# Standalone consent capture & revocation portal (dev/nginx /api proxy prefix)
+app.include_router(consent.router, prefix="/api")
 # WhatsApp Failures analytics (dev proxy prefix)
 app.include_router(whatsapp_failures_router.router, prefix="/api")
 

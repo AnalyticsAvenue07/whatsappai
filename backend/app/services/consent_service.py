@@ -20,9 +20,12 @@ Policy invariants:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import re
-from datetime import datetime, timezone
+import secrets
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 from sqlalchemy.orm import Session
@@ -576,6 +579,462 @@ class ConsentService:
         rev = cls.revoke_consent(db, lead_id, channel=None, reason=reason, suppress_pending_queues=True)
         res["revoked_records"] = rev["records_revoked"]
         return res
+
+    @classmethod
+    def record_consent(
+        cls,
+        db: Session,
+        lead_id: int,
+        channel: str,
+        consent_granted: bool,
+        consent_source: str,
+        consent_timestamp: datetime,
+        evidence_reference: Optional[str] = None,
+        recorded_by: Optional[str] = None,
+        revoked_at: Optional[datetime] = None,
+    ) -> models.LeadConsentRecord:
+        """Delegate provenance-backed consent persistence to HistoricalTeleCRMCampaignService."""
+        return HistoricalTeleCRMCampaignService.record_consent(
+            db=db,
+            lead_id=lead_id,
+            channel=channel,
+            consent_granted=consent_granted,
+            consent_source=consent_source,
+            consent_timestamp=consent_timestamp,
+            evidence_reference=evidence_reference,
+            recorded_by=recorded_by,
+            revoked_at=revoked_at,
+        )
+
+    # ── Standalone Consent Capture Links, Verification & Dry-Run Audit ────────
+
+    @staticmethod
+    def _signing_key() -> bytes:
+        from app.config import settings
+        secret = (
+            getattr(settings, "SECRET_KEY", "")
+            or getattr(settings, "ADMIN_SECRET", "")
+            or "aa-consent-portal-fallback-key"
+        )
+        return f"aa_consent_hmac:{secret}".encode("utf-8")
+
+    @classmethod
+    def _hash_value(cls, value: str) -> str:
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def _hmac_hex(cls, message: str) -> str:
+        return hmac.new(cls._signing_key(), message.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    @classmethod
+    def build_csrf_token(cls, token_hash: str) -> str:
+        return cls._hmac_hex(f"csrf:{token_hash}")[:32]
+
+    @classmethod
+    def verify_csrf_token(cls, token_hash: str, csrf_token: Optional[str]) -> bool:
+        if not csrf_token or not token_hash:
+            return False
+        expected = cls.build_csrf_token(token_hash)
+        return hmac.compare_digest(expected, str(csrf_token).strip())
+
+    @classmethod
+    def create_consent_capture_link(
+        cls,
+        db: Session,
+        lead_id: int,
+        *,
+        ttl_hours: Optional[int] = None,
+        base_url: Optional[str] = None,
+        purpose_version: str = "aa_comm_consent_v1",
+        write_audit_log: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Generate a unique, HMAC-signed, expiring self-service consent capture link for a lead.
+        Stores only SHA-256 hashes in DB and never fabricates consent records.
+        """
+        from app.config import settings
+
+        lead = crud.get_lead(db, lead_id)
+        if not lead:
+            raise ValueError(f"Lead {lead_id} not found")
+        if getattr(lead, "deleted", False) or getattr(lead, "is_duplicate", False):
+            raise ValueError(f"Lead {lead_id} is deleted or duplicate")
+
+        ttl = int(ttl_hours if ttl_hours is not None else getattr(settings, "CONSENT_LINK_TTL_HOURS", 72))
+        now_utc = datetime.now(tz=timezone.utc)
+        expires_at = now_utc + timedelta(hours=max(1, ttl)) if ttl > 0 else now_utc + timedelta(seconds=1)
+        exp_epoch = int(expires_at.timestamp())
+        nonce = secrets.token_urlsafe(18)
+        payload = f"{lead_id}.{exp_epoch}.{nonce}"
+        sig = cls._hmac_hex(payload)[:32]
+        raw_token = f"{payload}.{sig}"
+        token_hash = cls._hash_value(raw_token)
+
+        token_row = models.ConsentCaptureToken(
+            lead_id=lead_id,
+            token_hash=token_hash,
+            purpose_version=purpose_version,
+            expires_at=expires_at,
+        )
+        db.add(token_row)
+        if write_audit_log:
+            db.add(
+                models.AuditLog(
+                    event_type="CONSENT_LINK_CREATED",
+                    lead_id=lead_id,
+                    details={
+                        "token_id_hash": token_hash[:16],
+                        "expires_at": expires_at.isoformat(),
+                        "purpose_version": purpose_version,
+                    },
+                    severity="info",
+                )
+            )
+        db.commit()
+        db.refresh(token_row)
+
+        effective_base = (
+            base_url if base_url is not None else getattr(settings, "CONSENT_PORTAL_BASE_URL", "")
+        ).strip().rstrip("/")
+        path = f"/api/consent/{raw_token}"
+        url = f"{effective_base}{path}" if effective_base else path
+        return {
+            "lead_id": lead_id,
+            "token": raw_token,
+            "token_id": token_row.id,
+            "csrf_token": cls.build_csrf_token(token_hash),
+            "url": url,
+            "path": path,
+            "expires_at": expires_at.isoformat(),
+            "purpose_version": purpose_version,
+        }
+
+    @classmethod
+    def verify_consent_capture_token(
+        cls,
+        db: Session,
+        raw_token: str,
+        *,
+        now_dt: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """
+        Verify a consent capture link token using constant-time HMAC signature checks,
+        SHA-256 DB lookup, expiry validation, and duplicate/revocation checks.
+        """
+        if not raw_token or not isinstance(raw_token, str):
+            return {"valid": False, "status": "invalid", "reason": "missing_token"}
+
+        parts = raw_token.strip().split(".")
+        if len(parts) != 4:
+            return {"valid": False, "status": "invalid", "reason": "malformed_token"}
+
+        lead_str, exp_str, nonce, provided_sig = parts
+        payload = f"{lead_str}.{exp_str}.{nonce}"
+        expected_sig = cls._hmac_hex(payload)[:32]
+        if not hmac.compare_digest(expected_sig, provided_sig):
+            return {"valid": False, "status": "invalid", "reason": "forged_or_invalid_signature"}
+
+        token_hash = cls._hash_value(raw_token.strip())
+        token_row = (
+            db.query(models.ConsentCaptureToken)
+            .filter(models.ConsentCaptureToken.token_hash == token_hash)
+            .first()
+        )
+        if not token_row:
+            return {"valid": False, "status": "invalid", "reason": "unknown_token"}
+
+        if str(token_row.lead_id) != lead_str:
+            return {"valid": False, "status": "invalid", "reason": "lead_mismatch"}
+
+        if token_row.revoked_at is not None:
+            return {"valid": False, "status": "revoked", "reason": "token_revoked", "token_row": token_row}
+
+        if token_row.consumed_at is not None:
+            return {"valid": False, "status": "consumed", "reason": "already_submitted", "token_row": token_row}
+
+        now_utc = now_dt or datetime.now(tz=timezone.utc)
+        exp_dt = token_row.expires_at
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        if now_utc >= exp_dt:
+            return {"valid": False, "status": "expired", "reason": "token_expired", "token_row": token_row}
+
+        lead = crud.get_lead(db, token_row.lead_id)
+        if not lead or getattr(lead, "deleted", False) or getattr(lead, "is_duplicate", False):
+            return {"valid": False, "status": "invalid", "reason": "lead_unavailable", "token_row": token_row}
+
+        return {
+            "valid": True,
+            "status": "valid",
+            "reason": "ok",
+            "lead": lead,
+            "token_row": token_row,
+            "csrf_token": cls.build_csrf_token(token_hash),
+        }
+
+    @classmethod
+    def submit_consent_portal_decision(
+        cls,
+        db: Session,
+        raw_token: str,
+        *,
+        email_consent: bool,
+        whatsapp_consent: bool,
+        csrf_token: Optional[str] = None,
+        require_csrf: bool = True,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+        now_dt: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """
+        Record explicit independent email & WhatsApp consent decisions from the self-service portal.
+        Never preselects or fabricates consent, rejects forged/expired/duplicate submissions,
+        and generates a signed revocation token for future self-service withdrawal.
+        """
+        check = cls.verify_consent_capture_token(db, raw_token, now_dt=now_dt)
+        if not check["valid"]:
+            return {
+                "accepted": False,
+                "status": check["status"],
+                "reason": check["reason"],
+            }
+
+        token_row: models.ConsentCaptureToken = check["token_row"]
+        lead: models.Lead = check["lead"]
+
+        if require_csrf and not cls.verify_csrf_token(token_row.token_hash, csrf_token):
+            return {
+                "accepted": False,
+                "status": "forbidden",
+                "reason": "invalid_csrf_token",
+            }
+        if csrf_token is not None and not cls.verify_csrf_token(token_row.token_hash, csrf_token):
+            return {
+                "accepted": False,
+                "status": "forbidden",
+                "reason": "invalid_csrf_token",
+            }
+
+        now_utc = now_dt or datetime.now(tz=timezone.utc)
+        submission_id = f"sub_{secrets.token_hex(12)}"
+        ev_ref = f"web_consent_portal:{token_row.purpose_version}:{submission_id}"
+
+        rev_payload = f"rev.{lead.id}.{secrets.token_urlsafe(18)}"
+        rev_sig = cls._hmac_hex(rev_payload)[:32]
+        raw_revoke_token = f"{rev_payload}.{rev_sig}"
+        rev_hash = cls._hash_value(raw_revoke_token)
+
+        decisions: Dict[str, bool] = {
+            "email": bool(email_consent),
+            "whatsapp": bool(whatsapp_consent),
+        }
+        record_ids: Dict[str, int] = {}
+
+        for ch, granted in decisions.items():
+            # Opt-out overrides cannot be silently flipped to granted if lead globally opted out
+            effective_grant = bool(granted) and not getattr(lead, "opted_out", False)
+            rec = HistoricalTeleCRMCampaignService.record_consent(
+                db=db,
+                lead_id=lead.id,
+                channel=ch,
+                consent_granted=effective_grant,
+                consent_source="web_consent_portal",
+                consent_timestamp=now_utc,
+                evidence_reference=ev_ref,
+                recorded_by="lead_self_service",
+                revoked_at=None if effective_grant else now_utc,
+            )
+            record_ids[ch] = rec.id
+            if not effective_grant:
+                cls._suppress_channel_queues(
+                    db,
+                    lead.id,
+                    ch,
+                    reason="web_consent_portal_declined" if not granted else "lead_opted_out",
+                )
+
+        token_row.consumed_at = now_utc
+        token_row.submission_id = submission_id
+        token_row.revocation_token_hash = rev_hash
+        token_row.submitted_email_consent = bool(email_consent)
+        token_row.submitted_whatsapp_consent = bool(whatsapp_consent)
+        token_row.submitted_ip_hash = cls._hash_value(ip_address) if ip_address else None
+        token_row.user_agent = (user_agent or "")[:255] or None
+        db.commit()
+
+        return {
+            "accepted": True,
+            "status": "recorded",
+            "lead_id": lead.id,
+            "email_consent": bool(email_consent) and not getattr(lead, "opted_out", False),
+            "whatsapp_consent": bool(whatsapp_consent) and not getattr(lead, "opted_out", False),
+            "evidence_reference": ev_ref,
+            "consent_timestamp": now_utc.isoformat(),
+            "consent_source": "web_consent_portal",
+            "record_ids": record_ids,
+            "revoke_token": raw_revoke_token,
+            "revoke_path": f"/api/consent/revoke/{raw_revoke_token}",
+        }
+
+    @classmethod
+    def revoke_by_token(
+        cls,
+        db: Session,
+        raw_revoke_token: str,
+        *,
+        channel: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Verify a self-service revocation token and revoke consent for email, whatsapp, or both."""
+        if not raw_revoke_token or not isinstance(raw_revoke_token, str):
+            return {"revoked": False, "status": "invalid", "reason": "missing_revoke_token"}
+
+        parts = raw_revoke_token.strip().split(".")
+        if len(parts) != 4 or parts[0] != "rev":
+            return {"revoked": False, "status": "invalid", "reason": "malformed_revoke_token"}
+
+        payload = ".".join(parts[:3])
+        provided_sig = parts[3]
+        if not hmac.compare_digest(cls._hmac_hex(payload)[:32], provided_sig):
+            return {"revoked": False, "status": "invalid", "reason": "invalid_revoke_signature"}
+
+        rev_hash = cls._hash_value(raw_revoke_token.strip())
+        token_row = (
+            db.query(models.ConsentCaptureToken)
+            .filter(models.ConsentCaptureToken.revocation_token_hash == rev_hash)
+            .first()
+        )
+        if not token_row:
+            return {"revoked": False, "status": "invalid", "reason": "unknown_revoke_token"}
+
+        norm_ch = str(channel).strip().lower() if channel else None
+        if norm_ch and norm_ch not in ("email", "whatsapp"):
+            return {"revoked": False, "status": "invalid", "reason": "unsupported_channel"}
+
+        res = cls.revoke_consent(
+            db,
+            token_row.lead_id,
+            channel=norm_ch,
+            reason="self_service_consent_revocation",
+            suppress_pending_queues=True,
+        )
+        return {
+            "revoked": True,
+            "status": "revoked",
+            "lead_id": token_row.lead_id,
+            "channel": res["channel"],
+            "records_revoked": res["records_revoked"],
+        }
+
+    @classmethod
+    def evaluate_existing_leads_dry_run(cls, db: Session) -> Dict[str, Any]:
+        """
+        Read-only dry-run eligibility audit across all existing leads in PostgreSQL.
+        Evaluates email and WhatsApp independently without modifying leads or fabricating consent.
+        Returns strictly PII-free counts and integer lead ID lists.
+        """
+        from app.utils.comm_utils import validate_email, validate_phone_number
+
+        leads = db.query(models.Lead).order_by(models.Lead.id.asc()).all()
+        report: Dict[str, Any] = {
+            "total_leads": len(leads),
+            "historical_total": 0,
+            "historical_excluded_without_consent": 0,
+            "historical_with_valid_consent": {"email": 0, "whatsapp": 0},
+            "email": {
+                "eligible": 0,
+                "ineligible": 0,
+                "excluded": 0,
+                "already_sent": 0,
+                "eligible_lead_ids": [],
+                "reasons": {},
+            },
+            "whatsapp": {
+                "eligible": 0,
+                "ineligible": 0,
+                "excluded": 0,
+                "already_sent": 0,
+                "eligible_lead_ids": [],
+                "reasons": {},
+            },
+        }
+
+        def _bump(ch_bucket: Dict[str, Any], reason: str) -> None:
+            ch_bucket["reasons"][reason] = ch_bucket["reasons"].get(reason, 0) + 1
+
+        for lead in leads:
+            is_hist = bool(getattr(lead, "historical_import", False))
+            is_deleted = bool(getattr(lead, "deleted", False))
+            is_dup = bool(getattr(lead, "is_duplicate", False))
+            if is_hist:
+                report["historical_total"] += 1
+
+            em_eval = evaluate_lead_consent(db, lead, "email")
+            wa_eval = evaluate_lead_consent(db, lead, "whatsapp")
+
+            if is_hist and not em_eval.allowed and not wa_eval.allowed:
+                report["historical_excluded_without_consent"] += 1
+            if is_hist and em_eval.allowed:
+                report["historical_with_valid_consent"]["email"] += 1
+            if is_hist and wa_eval.allowed:
+                report["historical_with_valid_consent"]["whatsapp"] += 1
+
+            # Evaluate Email channel
+            em_bucket = report["email"]
+            if is_deleted or is_dup or is_hist or getattr(lead, "opted_out", False) or getattr(lead, "marketing_opted_out", False):
+                em_bucket["excluded"] += 1
+                reason = (
+                    "lead_deleted" if is_deleted else
+                    "duplicate_lead" if is_dup else
+                    "historical_import_excluded" if is_hist else
+                    em_eval.reason
+                )
+                _bump(em_bucket, reason)
+            elif not getattr(lead, "email", None) or not validate_email(lead.email):
+                em_bucket["ineligible"] += 1
+                _bump(em_bucket, "missing_or_invalid_email")
+            elif getattr(lead, "welcome_email_sent", False):
+                em_bucket["already_sent"] += 1
+                em_bucket["ineligible"] += 1
+                _bump(em_bucket, "welcome_email_already_sent")
+            elif em_eval.allowed:
+                em_bucket["eligible"] += 1
+                em_bucket["eligible_lead_ids"].append(lead.id)
+                _bump(em_bucket, "eligible_verified_consent")
+            else:
+                em_bucket["ineligible"] += 1
+                _bump(em_bucket, em_eval.reason)
+
+            # Evaluate WhatsApp channel
+            wa_bucket = report["whatsapp"]
+            valid_phone, _, _ = validate_phone_number(getattr(lead, "phone", None))
+            if is_deleted or is_dup or is_hist or getattr(lead, "opted_out", False) or getattr(lead, "marketing_opted_out", False):
+                wa_bucket["excluded"] += 1
+                reason = (
+                    "lead_deleted" if is_deleted else
+                    "duplicate_lead" if is_dup else
+                    "historical_import_excluded" if is_hist else
+                    wa_eval.reason
+                )
+                _bump(wa_bucket, reason)
+            elif not valid_phone:
+                wa_bucket["ineligible"] += 1
+                _bump(wa_bucket, "missing_or_invalid_phone")
+            elif getattr(lead, "provider_retry_blocked", False):
+                wa_bucket["excluded"] += 1
+                _bump(wa_bucket, "provider_retry_blocked")
+            elif getattr(lead, "welcome_whatsapp_sent", False):
+                wa_bucket["already_sent"] += 1
+                wa_bucket["ineligible"] += 1
+                _bump(wa_bucket, "welcome_whatsapp_already_sent")
+            elif wa_eval.allowed:
+                wa_bucket["eligible"] += 1
+                wa_bucket["eligible_lead_ids"].append(lead.id)
+                _bump(wa_bucket, "eligible_verified_consent")
+            else:
+                wa_bucket["ineligible"] += 1
+                _bump(wa_bucket, wa_eval.reason)
+
+        return report
 
 
 from dataclasses import dataclass

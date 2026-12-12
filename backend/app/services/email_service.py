@@ -46,6 +46,7 @@ import aiosmtplib
 from app.config import settings
 from app.services.circuit_breaker import get_circuit_breakers
 from app.utils.comm_utils import (
+    mask_email,
     normalize_name,
     validate_email,
     get_source_label,
@@ -454,20 +455,20 @@ class EmailService:
         ):
             reason = hist_auth_reason if historical_campaign_id else "outbound_automation_disabled"
             logger.warning(
-                f"EMAIL_SKIPPED | reason={reason} | recipient_email={email}"
+                f"EMAIL_SKIPPED | reason={reason} | recipient_email={mask_email(email or '')}"
             )
             return {"success": False, "status": "blocked", "reason": reason, "is_permanent": True, "is_timeout": False}
 
         if not self._smtp_configured:
             logger.warning(
                 "EMAIL_SKIPPED | reason=smtp_not_configured | "
-                f"recipient_email={email}"
+                f"recipient_email={mask_email(email or '')}"
             )
             return {"success": False, "status": "skipped", "reason": "smtp_not_configured", "is_permanent": False, "is_timeout": False}
 
         if not validate_email(email):
             logger.warning(
-                f"EMAIL_SKIPPED | reason=invalid_email_address | email={email!r}"
+                f"EMAIL_SKIPPED | reason=invalid_email_address | email={mask_email(email or '')!r}"
             )
             return {"success": False, "status": "skipped", "reason": "invalid_email_address", "is_permanent": True, "is_timeout": False}
 
@@ -788,7 +789,7 @@ class EmailService:
         ):
             reason = hist_auth_reason if historical_campaign_id else "outbound_automation_disabled"
             logger.warning(
-                f"EMAIL_BLOCKED | reason={reason} | to_email={to_email}"
+                f"EMAIL_BLOCKED | reason={reason} | to_email={mask_email(to_email)}"
             )
             if outcome_out is not None:
                 outcome_out.update({"status": "blocked", "reason": reason, "is_permanent": True, "is_timeout": False})
@@ -800,7 +801,7 @@ class EmailService:
             consent_res = evaluate_lead_consent(None, None, "email", lead_id=lead_id)
             if not consent_res.allowed:
                 logger.warning(
-                    f"EMAIL_BLOCKED | reason={consent_res.reason} | lead_id={lead_id} | to_email={to_email}"
+                    f"EMAIL_BLOCKED | reason={consent_res.reason} | lead_id={lead_id} | to_email={mask_email(to_email)}"
                 )
                 if outcome_out is not None:
                     outcome_out.update({
@@ -814,29 +815,28 @@ class EmailService:
         effective_template = template_name or TEMPLATE_NAME
         effective_version = template_version or MESSAGE_VERSION
 
-        logger.info(f"RECIPIENT_VALIDATED | email={to_email} | name={to_name}")
+        logger.info(f"RECIPIENT_VALIDATED | email={mask_email(to_email)}")
         logger.info(f"TEMPLATE_RENDERED | template={effective_template} | version={effective_version}")
 
         try:
             message = self._build_mime(to_email, to_name, subject, plain_text, html, cc_email=cc_email)
-            cc_log = f" | cc={message['Cc']}" if message.get("Cc") else ""
-            logger.info(f"SMTP_SEND_ATTEMPT | recipient={to_email}{cc_log} | attempt={attempt}/{MAX_RETRIES}")
+            cc_log = " | has_cc=True" if message.get("Cc") else ""
+            masked_rec = mask_email(to_email)
+            logger.info(f"SMTP_SEND_ATTEMPT | recipient={masked_rec}{cc_log} | attempt={attempt}/{MAX_RETRIES}")
             smtp_response = await self._smtp_send(message)
 
             cb.record_success()
-            logger.info(f"SMTP_ACCEPTED | recipient={to_email}{cc_log} | attempt={attempt}")
+            logger.info(f"SMTP_ACCEPTED | recipient={masked_rec}{cc_log} | attempt={attempt}")
             logger.info(
                 f"{event_tag}_SENT | "
-                f"to_email={to_email} | "
-                f"cc={message.get('Cc', '')} | "
-                f"to_name={to_name!r} | "
+                f"to_email={masked_rec} | "
                 f"subject={subject!r} | "
                 f"template={effective_template} | "
                 f"version={effective_version} | "
                 f"attempt={attempt} | "
                 f"timestamp={datetime.now(tz=timezone.utc).isoformat()}"
             )
-            logger.info(f"DELIVERY_LOGGED | channel=email | recipient={to_email}{cc_log} | status=SENT")
+            logger.info(f"DELIVERY_LOGGED | channel=email | recipient={masked_rec}{cc_log} | status=SENT")
             if outcome_out is not None:
                 outcome_out.update({
                     "status": "sent",
@@ -1022,12 +1022,12 @@ class EmailService:
             await smtp.connect()
             logger.info(f"SMTP_CONNECTED | host={host} | port={port}")
 
-            logger.info(f"SMTP_AUTH | username={username}")
+            logger.info(f"SMTP_AUTH | configured={bool(username)}")
             await smtp.login(username, password)
             logger.info("SMTP_AUTH_SUCCESS")
 
-            cc_log = f" | cc={message['Cc']}" if message.get("Cc") else ""
-            logger.info(f"SMTP_SEND | recipient={message['To']}{cc_log} | subject={message['Subject']!r}")
+            cc_log = " | has_cc=True" if message.get("Cc") else ""
+            logger.info(f"SMTP_SEND | recipient={mask_email(message['To'])}{cc_log} | subject={message['Subject']!r}")
             response = await smtp.send_message(message)
             logger.info(f"SMTP_RESPONSE | status=accepted | response={response}")
             

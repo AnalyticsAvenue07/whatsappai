@@ -58,6 +58,7 @@ from app.database import SessionLocal, get_db
 from app.services.email_service import EmailService
 from app.services.message_handler import MessageHandler
 from app.services.telecrm_service import NormalisedLead, TeleCRMService
+from app.utils.comm_utils import mask_email, mask_phone
 from app.services.whatsapp_service import WhatsAppService
 from app.websocket_manager import manager
 
@@ -896,11 +897,8 @@ async def telecrm_webhook(
     # ------------------------------------------------------------------ #
     raw_body: bytes = await request.body()
 
-    # Phase 4 — Log body immediately after read (before any processing)
-    logger.info(
-        f"PHASE4_BODY_READ | bytes={len(raw_body)} | "
-        f"body={raw_body.decode('utf-8', errors='replace')[:2000]!r}"
-    )
+    # Phase 4 — Log body metadata without dumping raw PII payloads
+    logger.info(f"PHASE4_BODY_READ | request_id={request_id} | bytes={len(raw_body)}")
 
     # Normalise headers to lowercase for consistent access
     headers_lower: Dict[str, str] = {k.lower(): v for k, v in request.headers.items()}
@@ -945,17 +943,15 @@ async def telecrm_webhook(
 
     logger.info(
         "WEBHOOK_RECEIVED | "
+        f"request_id={request_id} | "
         f"method={request.method} | "
         f"url={request.url} | "
         f"remote_ip={_remote_ip} | "
         f"event={_raw_event!r} | "
         f"body_bytes={len(raw_body)} | "
         f"content-type={headers_lower.get('content-type', 'N/A')} | "
-        f"auth-header-present={bool(_received_token)} | "
-        f"body_preview={body_preview!r}"
+        f"auth-header-present={bool(_received_token)}"
     )
-    logger.debug(f"  Redacted headers: {_redacted_headers}")
-    logger.debug(f"  Full body   : {raw_body.decode('utf-8', errors='replace')[:2000]}")
 
     # ------------------------------------------------------------------ #
     # 2. Guard — is TeleCRM integration enabled?                          #
@@ -1029,9 +1025,8 @@ async def telecrm_webhook(
         "EVENT_DETECTED | "
         f"event_type={lead.event_type!r} | "
         f"lead_id={lead.lead_id} | "
-        f"name={lead.name!r} | "
-        f"phone={lead.phone!r} | "
-        f"email={lead.email!r}"
+        f"phone={mask_phone(lead.phone) if lead.phone else None!r} | "
+        f"email={mask_email(lead.email) if lead.email else None!r}"
     )
     # Update health state with lead_id
     _webhook_health["last_lead_id"] = lead.lead_id
@@ -1072,7 +1067,7 @@ async def telecrm_webhook(
                 logger.info(
                     "LEAD_CREATED_HISTORICAL_VIA_WEBHOOK | "
                     f"db_id={db_lead.id} | lead_id={lead.lead_id} | "
-                    f"name={lead.name!r} | phone={lead.phone} | "
+                    f"phone={mask_phone(lead.phone) if lead.phone else None} | "
                     f"reason=sync_or_lock_in_progress | lock_state={_lock_state} | "
                     f"timestamp={datetime.now(tz=timezone.utc).isoformat()}"
                 )
@@ -1092,13 +1087,16 @@ async def telecrm_webhook(
                 if not getattr(db_lead, "historical_import", False):
                     from app.services.consent_service import ConsentService
                     ConsentService.sync_explicit_consent_from_payload(db, db_lead, lead.raw_payload)
+                    try:
+                        ConsentService.create_consent_capture_link(db, db_lead.id)
+                    except Exception as link_err:
+                        logger.warning(f"[{request_id}] CONSENT_LINK_CREATE_WARN | lead_id={db_lead.id} | err={link_err}")
                 logger.info(
                     "LEAD_CREATED_DB | "
                     f"db_id={db_lead.id} | "
                     f"lead_id={lead.lead_id} | "
-                    f"name={lead.name!r} | "
-                    f"phone={lead.phone} | "
-                    f"email={lead.email} | "
+                    f"phone={mask_phone(lead.phone) if lead.phone else None} | "
+                    f"email={mask_email(lead.email) if lead.email else None} | "
                     f"event_type={lead.event_type} | "
                     f"timestamp={datetime.now(tz=timezone.utc).isoformat()}"
                 )
@@ -1230,6 +1228,15 @@ async def telecrm_webhook(
                         logger.error(f"[{request_id}] EMAIL_PACING_ENQUEUE_ERROR | lead_id={lead.lead_id} | error={email_sched_err}")
 
                 if wa_ok or em_ok:
+                    # Fire immediate internal CRM group notification cleanly (idempotent via notification_sent)
+                    background_tasks.add_task(
+                        _task_crm_notification,
+                        lead,
+                        db_lead_id,
+                        db_action,
+                        telecrm_svc,
+                        request_id,
+                    )
                     get_lead_comm_queue_service().enqueue_lead(
                         db_lead_id, request_id,
                         next_eligible_send_at=_db_eligible,
@@ -1267,8 +1274,8 @@ async def telecrm_webhook(
                 "CRM_NOTIFICATION_TRIGGERED | "
                 f"lead_id={lead.lead_id} | "
                 f"tasks=crm_notification+greeting_whatsapp+greeting_email | "
-                f"email={lead.email or 'N/A'} | "
-                f"phone={lead.phone or 'N/A'} | "
+                f"email={mask_email(lead.email) if lead.email else 'N/A'} | "
+                f"phone={mask_phone(lead.phone) if lead.phone else 'N/A'} | "
                 f"request_id={request_id}"
             )
 
