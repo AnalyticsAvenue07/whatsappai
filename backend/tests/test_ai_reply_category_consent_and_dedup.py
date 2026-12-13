@@ -12,6 +12,7 @@ Regression test suite for:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sys
 import uuid
@@ -62,11 +63,12 @@ def isolated_db(monkeypatch):
     TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
     import app.database as db_mod
+    import app.services.followup_scheduler as fs_mod
     import app.services.outbound_queue as oq_mod
     import app.services.whatsapp_client as wc_mod
     import app.services.whatsapp_pacing_scheduler as wps_mod
 
-    for mod in (db_mod, oq_mod, wc_mod, wps_mod):
+    for mod in (db_mod, fs_mod, oq_mod, wc_mod, wps_mod):
         if hasattr(mod, "SessionLocal"):
             monkeypatch.setattr(mod, "SessionLocal", TestingSessionLocal)
 
@@ -79,6 +81,18 @@ def isolated_db(monkeypatch):
     finally:
         db.close()
         engine.dispose()
+
+
+async def _drain_background_tasks() -> None:
+    """Allow short fire-and-forget tasks to settle, then cancel and await any stragglers."""
+    await asyncio.sleep(0)
+    current = asyncio.current_task()
+    pending = [t for t in asyncio.all_tasks() if t is not current and not t.done()]
+    if not pending:
+        return
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
 
 
 def _create_raw_lead(
@@ -651,42 +665,68 @@ async def test_message_handler_e2e_no_duplicate_lead_and_preserves_ai_reply(isol
     mock_client = MagicMock()
     mock_client.send_typing_indicator = AsyncMock(return_value=True)
     mock_client.send_text = AsyncMock(return_value={"success": True, "wamid": "wamid.out.mh1", "status": "accepted"})
+    mock_client.send_template = AsyncMock(return_value={"success": True, "wamid": "wamid.tmpl.mh1", "status": "accepted"})
+    mock_client.send_message = AsyncMock(return_value={"success": True, "wamid": "wamid.msg.mh1", "status": "accepted"})
+    mock_client.typing_start = AsyncMock(return_value=True)
+    mock_client.typing_stop = AsyncMock(return_value=True)
     mock_client.is_session_window_open.return_value = True
 
-    with patch("app.database.SessionLocal", TestingSessionLocal), \
-         patch("app.services.outbound_queue.SessionLocal", TestingSessionLocal), \
-         patch("app.services.outbound_queue.get_outbound_queue", return_value=oq), \
-         patch("app.services.ai_gateway.AIGateway.process_message", AsyncMock(return_value=mock_ai_resp)), \
-         patch("app.api.webhooks.get_user_queue_manager", return_value=mock_qm), \
-         patch("app.services.whatsapp_client.WhatsAppClient", return_value=mock_client), \
-         patch("app.services.whatsapp_client.get_whatsapp_client", return_value=mock_client), \
-         patch.object(MessageHandler, "_notify_conversation_started", AsyncMock(return_value=False)):
-        await MessageHandler.process_incoming_message(
-            from_number="919025279547",
-            phone="919025279547",
-            message="What is covered in the Data Engineering program?",
-            is_group=False,
-            message_id="wamid.in.mh1",
-            request_id="req_mh_e2e_1",
-        )
+    mock_followup_scheduler = MagicMock()
+    mock_followup_scheduler.wake = MagicMock()
+    mock_eval_followups = AsyncMock(return_value=0)
+    mock_ws_broadcast = AsyncMock(return_value=None)
+    mock_telecrm_lookup = AsyncMock(return_value=None)
 
-    # 1. Must NOT create a duplicate lead
-    assert db.query(models.Lead).count() == 1
-    assert len(oq._customer_queue) == 1
+    try:
+        with patch("app.database.SessionLocal", TestingSessionLocal), \
+             patch("app.services.followup_scheduler.SessionLocal", TestingSessionLocal), \
+             patch("app.services.outbound_queue.SessionLocal", TestingSessionLocal), \
+             patch("app.services.outbound_queue.get_outbound_queue", return_value=oq), \
+             patch("app.services.ai_gateway.AIGateway.process_message", AsyncMock(return_value=mock_ai_resp)), \
+             patch("app.api.webhooks.get_user_queue_manager", return_value=mock_qm), \
+             patch("app.services.whatsapp_client.WhatsAppClient", return_value=mock_client), \
+             patch("app.services.whatsapp_client.get_whatsapp_client", return_value=mock_client), \
+             patch("app.services.followup_scheduler.get_followup_scheduler", return_value=mock_followup_scheduler), \
+             patch("app.services.followup_scheduler.FollowupScheduler.evaluate_lead_followups", mock_eval_followups), \
+             patch("app.websocket_manager.manager.broadcast", mock_ws_broadcast), \
+             patch("app.services.telecrm_service.TeleCRMService.get_lead_by_phone", mock_telecrm_lookup), \
+             patch.object(MessageHandler, "_notify_conversation_started", AsyncMock(return_value=False)):
+            await MessageHandler.process_incoming_message(
+                from_number="919025279547",
+                phone="919025279547",
+                message="What is covered in the Data Engineering program?",
+                is_group=False,
+                message_id="wamid.in.mh1",
+                request_id="req_mh_e2e_1",
+            )
+            # Let fire-and-forget tasks settle inside the patched context
+            await asyncio.sleep(0)
 
-    # 2. Enqueued payload preserves AI_REPLY metadata & P0 priority
-    prio, _, task_type, queued_payload, req_id, task_key = oq._customer_queue[0]
-    assert queued_payload["lead_id"] == existing_lead.id
-    assert queued_payload["message_category"] == "AI_REPLY"
-    assert queued_payload["message_type"] == "text"
-    assert prio == QueuePriority.USER_REPLY
+        # Verify background tasks were isolated (no real scheduler, WS, or typing network calls)
+        mock_followup_scheduler.wake.assert_called_once()
+        mock_eval_followups.assert_awaited_once_with(existing_lead.id)
+        mock_ws_broadcast.assert_awaited_once()
+        mock_client.send_typing_indicator.assert_awaited()
 
-    # 3. Queue worker dispatches as live AI reply without marketing suppression
-    _SENT_DEDUP_CACHE.clear()
-    with patch("app.services.whatsapp_client.get_whatsapp_client", return_value=mock_client), \
-         patch("app.services.outbound_queue.SessionLocal", TestingSessionLocal):
-        await oq.run_task_with_retry(task_type, queued_payload, req_id, task_key, prio)
+        # 1. Must NOT create a duplicate lead
+        assert db.query(models.Lead).count() == 1
+        assert len(oq._customer_queue) == 1
 
-    mock_client.send_text.assert_awaited_once()
-    assert mock_client.send_text.await_args.kwargs["allow_live_ai_reply"] is True
+        # 2. Enqueued payload preserves AI_REPLY metadata & P0 priority
+        prio, _, task_type, queued_payload, req_id, task_key = oq._customer_queue[0]
+        assert queued_payload["lead_id"] == existing_lead.id
+        assert queued_payload["message_category"] == "AI_REPLY"
+        assert queued_payload["message_type"] == "text"
+        assert prio == QueuePriority.USER_REPLY
+
+        # 3. Queue worker dispatches as live AI reply without marketing suppression
+        _SENT_DEDUP_CACHE.clear()
+        with patch("app.services.whatsapp_client.get_whatsapp_client", return_value=mock_client), \
+             patch("app.services.outbound_queue.SessionLocal", TestingSessionLocal):
+            await oq.run_task_with_retry(task_type, queued_payload, req_id, task_key, prio)
+
+        mock_client.send_text.assert_awaited_once()
+        assert mock_client.send_text.await_args.kwargs["allow_live_ai_reply"] is True
+    finally:
+        await _drain_background_tasks()
 
