@@ -201,10 +201,10 @@ class OutboundQueue:
             return "text"
 
         for t in (payload_msg_type, ev_msg_type):
-            if t in ("AI_REPLY", "FOLLOW_UP") or t.endswith("_TEXT") or t.startswith("INITIAL_"):
+            if t in ("AI_REPLY", "USER_REPLY", "FOLLOW_UP") or t.endswith("_TEXT") or t.startswith("INITIAL_"):
                 return "text"
 
-        if payload.get("priority") == QueuePriority.USER_REPLY:
+        if payload.get("priority") == QueuePriority.USER_REPLY or payload.get("queue_priority") == QueuePriority.USER_REPLY:
             return "text"
 
         if payload.get("message") and not tmpl_name:
@@ -212,19 +212,171 @@ class OutboundQueue:
 
         return None
 
-    def _generate_task_key(self, task_type: str, payload: Dict[str, Any]) -> str:
-        """Generate a unique key for the task to prevent duplicate queue entries."""
-        lead_id = payload.get("lead_id", "no_lead")
-        msg_type = payload.get("message_type")
-        inbound_wamid = (
+    @staticmethod
+    def _extract_inbound_id(payload: Dict[str, Any]) -> Optional[str]:
+        return (
             payload.get("inbound_wamid")
             or payload.get("inbound_message_id")
             or payload.get("wamid")
             or payload.get("message_id")
         )
+
+    @classmethod
+    def _has_inbound_context(cls, payload: Dict[str, Any], db: Optional[Any] = None) -> bool:
+        """
+        Verify whether a live reply is associated with an actual inbound conversation:
+        either an explicit inbound message ID/WAMID, an open 24h customer message timestamp,
+        or an incoming Conversation record in DB.
+        """
+        if cls._extract_inbound_id(payload):
+            return True
+        lead_id = payload.get("lead_id")
+        if db is not None and lead_id:
+            try:
+                from app import models
+                lead = crud.get_lead(db, lead_id)
+                if lead and getattr(lead, "last_customer_message_at", None):
+                    last_msg = lead.last_customer_message_at
+                    if last_msg.tzinfo is None:
+                        last_msg = last_msg.replace(tzinfo=timezone.utc)
+                    if (datetime.now(timezone.utc) - last_msg).total_seconds() < 86400:
+                        return True
+                incoming_conv = (
+                    db.query(models.Conversation)
+                    .filter(
+                        models.Conversation.lead_id == lead_id,
+                        models.Conversation.direction == "incoming",
+                    )
+                    .first()
+                )
+                if incoming_conv is not None:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    @classmethod
+    def resolve_outbound_category(
+        cls,
+        payload: Dict[str, Any],
+        priority: Optional[int] = None,
+        event: Optional[Any] = None,
+    ):
+        """
+        Deterministically resolve MessageCategory from explicit category metadata,
+        semantic message_type, priority, and payload flags.
+
+        NEVER infers CAMPAIGN merely because a task is a WhatsApp text message.
+        """
+        from app.services.outbound_policy import MessageCategory
+
+        explicit_cat = payload.get("message_category")
+        if explicit_cat:
+            if isinstance(explicit_cat, MessageCategory):
+                return explicit_cat
+            try:
+                return MessageCategory(str(explicit_cat).strip().upper())
+            except ValueError:
+                pass
+
+        orig_type = str(payload.get("original_message_type") or "").strip().upper()
+        raw_type = str(payload.get("message_type") or "").strip().upper()
+        ev_type = str(getattr(event, "message_type", "") or "").strip().upper()
+        trigger_src = str(payload.get("trigger_source") or "").strip().lower()
+        effective_prio = priority if priority is not None else payload.get("queue_priority", payload.get("priority"))
+
+        if payload.get("welcome_whatsapp") or "WELCOME_WHATSAPP" in (orig_type, raw_type, ev_type):
+            return MessageCategory.WELCOME_MESSAGE
+
+        if (
+            payload.get("crm_notification")
+            or payload.get("group_name")
+            or payload.get("channel") == "crm_group"
+            or any(
+                t in (
+                    "CRM_NOTIFICATION",
+                    "CRM_CONVERSATION_STARTED",
+                    "CRM_CONSULTATION",
+                    "CRM_HIGH_INTEREST",
+                    "CRM_NEW_LEAD",
+                )
+                for t in (orig_type, raw_type, ev_type)
+            )
+        ):
+            return MessageCategory.CRM_NOTIFICATION
+
+        if "HUMAN_HANDOFF_ALERT" in (orig_type, raw_type, ev_type):
+            return MessageCategory.HUMAN_HANDOFF_ALERT
+
+        if "PIPELINE_FAILURE_ALERT" in (orig_type, raw_type, ev_type):
+            return MessageCategory.PIPELINE_FAILURE_ALERT
+
+        if "MANUAL" in (orig_type, raw_type, ev_type):
+            return MessageCategory.MANUAL
+
+        if (
+            payload.get("followup")
+            or payload.get("followup_type")
+            or any(
+                t in ("FOLLOW_UP", "INITIAL_FOLLOWUP", "INITIAL_5M", "INITIAL_30M", "INITIAL_1H", "INITIAL_6H")
+                or t.startswith(("INITIAL_", "POST_CONVERSATION_"))
+                for t in (orig_type, raw_type, ev_type)
+            )
+            or trigger_src.startswith(("initial_followup", "post_conversation_", "memory_followup"))
+        ):
+            return MessageCategory.FOLLOW_UP
+
+        if "USER_REPLY" in (orig_type, raw_type, ev_type):
+            return MessageCategory.USER_REPLY
+
+        has_inbound_id = bool(cls._extract_inbound_id(payload))
+        if (
+            "AI_REPLY" in (orig_type, raw_type, ev_type)
+            or effective_prio == QueuePriority.USER_REPLY
+            or (
+                has_inbound_id
+                and not payload.get("template_name")
+                and not payload.get("is_campaign")
+                and not payload.get("is_catchup_campaign")
+                and not payload.get("campaign_id")
+            )
+        ):
+            return MessageCategory.AI_REPLY
+
+        if (
+            payload.get("is_campaign")
+            or payload.get("is_catchup_campaign")
+            or payload.get("campaign_id")
+            or payload.get("next_day")
+            or payload.get("template_name")
+            or any(t.startswith(("CAMPAIGN_", "TEMPLATE_")) for t in (orig_type, raw_type, ev_type))
+        ):
+            return MessageCategory.CAMPAIGN
+
+        # Plain WhatsApp text without campaign/template signals must NOT be misclassified as CAMPAIGN
+        return MessageCategory.MANUAL
+
+    def _generate_task_key(self, task_type: str, payload: Dict[str, Any]) -> str:
+        """Generate a unique key for the task to prevent duplicate queue entries."""
+        lead_id = payload.get("lead_id", "no_lead")
+        msg_type = payload.get("message_type")
+        msg_cat = str(payload.get("message_category") or "").upper()
+        orig_type = str(payload.get("original_message_type") or "").upper()
+        inbound_wamid = self._extract_inbound_id(payload)
         
         # P0 FIX: AI_REPLY responses must be uniquely bound to the specific inbound message (wamid)
-        if (msg_type in ("AI_REPLY", "text") or payload.get("priority") == QueuePriority.USER_REPLY) and inbound_wamid:
+        if (
+            (
+                msg_cat in ("AI_REPLY", "USER_REPLY")
+                or orig_type in ("AI_REPLY", "USER_REPLY")
+                or msg_type in ("AI_REPLY", "USER_REPLY", "text")
+                or payload.get("priority") == QueuePriority.USER_REPLY
+                or payload.get("queue_priority") == QueuePriority.USER_REPLY
+            )
+            and inbound_wamid
+            and not payload.get("followup_type")
+            and not payload.get("is_campaign")
+        ):
             return f"{task_type}:{lead_id}:ai_reply:{inbound_wamid}"
 
         # P0 FIX: CRM_NOTIFICATION messages must be uniquely bound to specific notification correlation/event
@@ -267,17 +419,18 @@ class OutboundQueue:
         if self._get_lane(task_type, payload) != QueueLane.CUSTOMER_META:
             return False
 
-        inbound_id = (
-            payload.get("inbound_wamid")
-            or payload.get("inbound_message_id")
-            or payload.get("wamid")
-            or payload.get("message_id")
-        )
+        inbound_id = self._extract_inbound_id(payload)
         message_type = str(payload.get("message_type", "")).upper()
+        message_category = str(payload.get("message_category", "")).upper()
+        orig_type = str(payload.get("original_message_type", "")).upper()
+        effective_prio = priority if priority is not None else payload.get("queue_priority")
 
         return bool(inbound_id) and (
-            message_type in ("AI_REPLY", "USER_REPLY")
-            or priority == QueuePriority.USER_REPLY
+            message_category in ("AI_REPLY", "USER_REPLY")
+            or orig_type in ("AI_REPLY", "USER_REPLY")
+            or message_type in ("AI_REPLY", "USER_REPLY")
+            or effective_prio == QueuePriority.USER_REPLY
+            or payload.get("queue_priority") == QueuePriority.USER_REPLY
         )
 
     def push(
@@ -338,22 +491,21 @@ class OutboundQueue:
             db = SessionLocal()
             # Enforce Outbound Policy before queuing WhatsApp messages
             if task_type == 'whatsapp':
-                from app.services.outbound_policy import OutboundPolicyManager, MessageCategory
-                category = MessageCategory.CAMPAIGN
-                if payload.get("welcome_whatsapp"):
-                    category = MessageCategory.WELCOME_MESSAGE
-                elif payload.get("followup") or payload.get("message_type") in ("FOLLOW_UP", "INITIAL_FOLLOWUP", "INITIAL_5M", "INITIAL_30M", "INITIAL_1H", "INITIAL_6H") or str(payload.get("trigger_source", "")).startswith("initial_followup"):
-                    category = MessageCategory.FOLLOW_UP
-                elif payload.get("crm_notification") or payload.get("message_type") == "CRM_NOTIFICATION":
-                    category = MessageCategory.CRM_NOTIFICATION
-                elif payload.get("message_type") == "HUMAN_HANDOFF_ALERT":
-                    category = MessageCategory.HUMAN_HANDOFF_ALERT
-                elif payload.get("message_type") == "PIPELINE_FAILURE_ALERT":
-                    category = MessageCategory.PIPELINE_FAILURE_ALERT
-                elif payload.get("message_type") == "MANUAL":
-                    category = MessageCategory.MANUAL
-                elif payload.get("message_type") == "AI_REPLY" or priority == QueuePriority.USER_REPLY:
-                    category = MessageCategory.AI_REPLY
+                from app.services.outbound_policy import OutboundPolicyManager
+                category = self.resolve_outbound_category(payload, priority=priority)
+                if not payload.get("original_message_type"):
+                    raw_mt = payload.get("message_type")
+                    payload["original_message_type"] = (
+                        raw_mt if raw_mt and raw_mt not in ("text", "template") else category.value
+                    )
+                payload["message_category"] = category.value
+                payload["queue_priority"] = priority
+
+                logger.info(
+                    f"[{request_id}] OUTBOUND_CATEGORY_BEFORE_PERSIST | lead_id={payload.get('lead_id')} | "
+                    f"message_category={category.value} | original_message_type={payload.get('original_message_type')} | "
+                    f"payload_message_type={payload.get('message_type')} | priority={priority}"
+                )
 
                 recipient = payload.get("phone") or payload.get("group_name") or "unknown"
                 valid, reason = OutboundPolicyManager.validate_and_log_outbound(
@@ -365,7 +517,9 @@ class OutboundQueue:
                     request_id=request_id,
                     lead_id=payload.get("lead_id"),
                     trigger_source=payload.get("trigger_source") or "queue_push",
-                    idempotency_key=task_key
+                    idempotency_key=task_key,
+                    inbound_wamid=inbound_wamid,
+                    has_inbound_context=self._has_inbound_context(payload, db),
                 )
                 if not valid:
                     logger.warning(f"[{request_id}] QUEUE_PUSH_SUPPRESSED | reason={reason}")
@@ -471,7 +625,7 @@ class OutboundQueue:
                 lane = self._get_lane(task_type, payload)
                 if lane == QueueLane.CUSTOMER_META:
                     canonical_meta_type = self.resolve_customer_meta_message_type(payload) or "text"
-                    db_msg_type = payload.get("message_type")
+                    db_msg_type = payload.get("original_message_type") or payload.get("message_type")
                     if not db_msg_type or db_msg_type in ("template", "text"):
                         if payload.get("welcome_whatsapp"):
                             db_msg_type = "WELCOME_WHATSAPP"
@@ -479,10 +633,12 @@ class OutboundQueue:
                             db_msg_type = f"{payload['followup_type']}_TEXT"
                         elif payload.get("template_name"):
                             db_msg_type = f"TEMPLATE_{str(payload.get('template_name')).upper()}"
+                        elif payload.get("message_category") in ("AI_REPLY", "USER_REPLY"):
+                            db_msg_type = payload["message_category"]
                         elif priority == QueuePriority.USER_REPLY:
                             db_msg_type = "AI_REPLY"
                         else:
-                            db_msg_type = canonical_meta_type
+                            db_msg_type = payload.get("message_category") or canonical_meta_type
                     msg_type = canonical_meta_type
                     payload["message_type"] = canonical_meta_type
                 elif task_type == "email":
@@ -673,22 +829,8 @@ class OutboundQueue:
             except Exception:
                 pass
             try:
-                from app.services.outbound_policy import OutboundPolicyManager, MessageCategory
-                category = MessageCategory.CAMPAIGN
-                if payload.get("welcome_whatsapp"):
-                    category = MessageCategory.WELCOME_MESSAGE
-                elif payload.get("followup") or payload.get("message_type") in ("FOLLOW_UP", "INITIAL_FOLLOWUP", "INITIAL_5M", "INITIAL_30M", "INITIAL_1H", "INITIAL_6H") or str(payload.get("trigger_source", "")).startswith("initial_followup"):
-                    category = MessageCategory.FOLLOW_UP
-                elif payload.get("crm_notification") or payload.get("message_type") == "CRM_NOTIFICATION":
-                    category = MessageCategory.CRM_NOTIFICATION
-                elif payload.get("message_type") == "HUMAN_HANDOFF_ALERT":
-                    category = MessageCategory.HUMAN_HANDOFF_ALERT
-                elif payload.get("message_type") == "PIPELINE_FAILURE_ALERT":
-                    category = MessageCategory.PIPELINE_FAILURE_ALERT
-                elif payload.get("message_type") == "MANUAL":
-                    category = MessageCategory.MANUAL
-                elif payload.get("message_type") == "AI_REPLY":
-                    category = MessageCategory.AI_REPLY
+                from app.services.outbound_policy import OutboundPolicyManager
+                category = self.resolve_outbound_category(payload, priority=priority)
                 
                 recipient = payload.get("phone") or payload.get("group_name") or "unknown"
                 OutboundPolicyManager.log_outbound_state(
@@ -948,19 +1090,38 @@ class OutboundQueue:
                     or event.message_type == "CRM_NOTIFICATION"
                     or (event.recipient and "@g.us" in str(event.recipient))
                 )
+                is_live_reply_event = event.message_type in ("AI_REPLY", "USER_REPLY")
                 if not is_internal_group and event.lead_id:
-                    from app.services.consent_service import evaluate_lead_consent
-                    consent_ch = "email" if task_type == "email" else "whatsapp"
-                    consent_res = evaluate_lead_consent(db, event.lead, consent_ch, lead_id=event.lead_id)
-                    if not consent_res.allowed:
-                        event.delivery_status = "OPTED_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"
-                        event.failure_reason = f"Recovery suppressed: {consent_res.reason}"
-                        db.commit()
-                        logger.info(
-                            f"RECOVERY_TASK_SUPPRESSED_BY_CONSENT | lead_id={event.lead_id} | "
-                            f"comm_event_id={event.id} | channel={consent_ch} | reason={consent_res.reason}"
+                    if is_live_reply_event:
+                        from app.services.consent_service import ConsentService
+                        reply_eval = ConsentService.evaluate_reply_eligibility(
+                            db,
+                            lead=event.lead,
+                            lead_id=event.lead_id,
+                            has_inbound_context=True,
                         )
-                        continue
+                        if not reply_eval.granted:
+                            event.delivery_status = "OPTED_OUT" if reply_eval.status == "OPTED_OUT" else "SUPPRESSED"
+                            event.failure_reason = f"Recovery suppressed: {reply_eval.exclusion_reason}"
+                            db.commit()
+                            logger.info(
+                                f"RECOVERY_TASK_SUPPRESSED_BY_POLICY | lead_id={event.lead_id} | "
+                                f"comm_event_id={event.id} | reason={reply_eval.exclusion_reason}"
+                            )
+                            continue
+                    else:
+                        from app.services.consent_service import evaluate_lead_consent
+                        consent_ch = "email" if task_type == "email" else "whatsapp"
+                        consent_res = evaluate_lead_consent(db, event.lead, consent_ch, lead_id=event.lead_id)
+                        if not consent_res.allowed:
+                            event.delivery_status = "OPTED_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"
+                            event.failure_reason = f"Recovery suppressed: {consent_res.reason}"
+                            db.commit()
+                            logger.info(
+                                f"RECOVERY_TASK_SUPPRESSED_BY_CONSENT | lead_id={event.lead_id} | "
+                                f"comm_event_id={event.id} | channel={consent_ch} | reason={consent_res.reason}"
+                            )
+                            continue
 
                 tmpl_params = event.template_params
                 if event.message_type == "WELCOME_WHATSAPP" and not tmpl_params:
@@ -993,8 +1154,11 @@ class OutboundQueue:
                     "template_params": tmpl_params,
                     "message_version": event.message_version,
                     "message_type": init_msg_type,
+                    "original_message_type": event.message_type,
                     "is_recovery": True,
                 }
+                if event.message_type in ("AI_REPLY", "USER_REPLY") and event.message_version and event.message_version != "1.0":
+                    payload["inbound_wamid"] = event.message_version
                 
                 if task_type == "whatsapp":
                     if event.channel == "crm_group" or (event.recipient and "@g.us" in event.recipient):
@@ -1035,7 +1199,7 @@ class OutboundQueue:
                     rec_prio = QueuePriority.RECOVERED_TASK
                     if payload.get("welcome_whatsapp") or event.message_type == "WELCOME_WHATSAPP":
                         rec_prio = QueuePriority.WELCOME_WHATSAPP
-                    elif event.message_type == "AI_REPLY" or payload.get("message_type") == "AI_REPLY":
+                    elif event.message_type in ("AI_REPLY", "USER_REPLY") or payload.get("message_type") in ("AI_REPLY", "USER_REPLY"):
                         rec_prio = QueuePriority.USER_REPLY
                     elif event.message_type and "CAMPAIGN_DAY_" in str(event.message_type):
                         rec_prio = QueuePriority.CAMPAIGN
@@ -1043,6 +1207,9 @@ class OutboundQueue:
                         rec_prio = QueuePriority.INITIAL_FOLLOWUP
                     elif payload.get("crm_notification") or event.message_type == "CRM_NOTIFICATION":
                         rec_prio = QueuePriority.CRM_NOTIFICATION
+
+                    payload["queue_priority"] = rec_prio
+                    payload["message_category"] = self.resolve_outbound_category(payload, priority=rec_prio, event=event).value
 
                     lane = self._get_lane(task_type, payload)
                     if lane == QueueLane.CRM_BAILEYS:
@@ -1625,24 +1792,20 @@ class OutboundQueue:
 
         # RE-VALIDATE outbound policy before sending (handles idempotency, rate limits, and state checks)
         if task_type == 'whatsapp':
-            from app.services.outbound_policy import OutboundPolicyManager, MessageCategory
+            from app.services.outbound_policy import OutboundPolicyManager
             db = SessionLocal()
             try:
-                category = MessageCategory.CAMPAIGN
-                if payload.get("welcome_whatsapp"):
-                    category = MessageCategory.WELCOME_MESSAGE
-                elif payload.get("followup") or payload.get("message_type") in ("FOLLOW_UP", "INITIAL_FOLLOWUP", "INITIAL_5M", "INITIAL_30M", "INITIAL_1H", "INITIAL_6H") or str(payload.get("trigger_source", "")).startswith("initial_followup"):
-                    category = MessageCategory.FOLLOW_UP
-                elif payload.get("crm_notification") or payload.get("message_type") == "CRM_NOTIFICATION":
-                    category = MessageCategory.CRM_NOTIFICATION
-                elif payload.get("message_type") == "HUMAN_HANDOFF_ALERT":
-                    category = MessageCategory.HUMAN_HANDOFF_ALERT
-                elif payload.get("message_type") == "PIPELINE_FAILURE_ALERT":
-                    category = MessageCategory.PIPELINE_FAILURE_ALERT
-                elif payload.get("message_type") == "MANUAL":
-                    category = MessageCategory.MANUAL
-                elif payload.get("message_type") == "AI_REPLY":
-                    category = MessageCategory.AI_REPLY
+                effective_prio = payload.get("queue_priority", priority)
+                category = self.resolve_outbound_category(payload, priority=effective_prio)
+                inbound_wamid = self._extract_inbound_id(payload)
+                has_inbound_ctx = self._has_inbound_context(payload, db)
+
+                logger.info(
+                    f"[{request_id}] OUTBOUND_CATEGORY_AFTER_RETRIEVAL | event_id={event_id} | "
+                    f"lead_id={payload.get('lead_id')} | message_category={category.value} | "
+                    f"original_message_type={payload.get('original_message_type')} | "
+                    f"payload_message_type={payload.get('message_type')} | priority={effective_prio}"
+                )
 
                 recipient = payload.get("phone") or payload.get("group_name") or "unknown"
                 valid, reason = OutboundPolicyManager.validate_and_log_outbound(
@@ -1656,6 +1819,8 @@ class OutboundQueue:
                     trigger_source="queue_execution",
                     idempotency_key=task_key,
                     queue_id=event_id,
+                    inbound_wamid=inbound_wamid,
+                    has_inbound_context=has_inbound_ctx,
                 )
                 if not valid:
                     # BUG-5 FIX: Distinguish retryable vs permanent suppression at send-time.
@@ -1955,7 +2120,12 @@ class OutboundQueue:
                 task_type == 'whatsapp'
                 and payload.get("phone")
                 and not payload.get("group_name")
-                and payload.get("message_type") in ("AI_REPLY", "USER_REPLY")
+                and (
+                    payload.get("message_category") in ("AI_REPLY", "USER_REPLY")
+                    or payload.get("original_message_type") in ("AI_REPLY", "USER_REPLY")
+                    or payload.get("message_type") in ("AI_REPLY", "USER_REPLY")
+                    or priority == QueuePriority.USER_REPLY
+                )
             ):
                 try:
                     from app.services.whatsapp_client import get_whatsapp_client

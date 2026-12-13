@@ -418,6 +418,9 @@ class MessageHandler:
                                 "correlation_id": message_id or request_id,
                                 "inbound_wamid": message_id or request_id,
                                 "message_type": "AI_REPLY",
+                                "message_category": "AI_REPLY",
+                                "original_message_type": "AI_REPLY",
+                                "trigger_source": "inbound_whatsapp_lock_fallback",
                             },
                             request_id=request_id,
                             priority=QueuePriority.USER_REPLY,
@@ -497,27 +500,37 @@ class MessageHandler:
                 crm_lead = await telecrm_svc.get_lead_by_phone(phone)
 
                 if crm_lead:
-                    logger.info(
-                        f"[{request_id}] TELECRM_LEAD_RESOLVED | "
-                        f"lead_id={crm_lead.lead_id} | name={crm_lead.name!r}"
-                    )
-                    lead_create = schemas.LeadCreate(
-                        lead_id=crm_lead.lead_id,
-                        name=crm_lead.name or "WhatsApp Lead",
-                        phone=phone,
-                        email=crm_lead.email or None,
-                        status=crm_lead.status or "Fresh Lead",
-                        source=crm_lead.source or "telecrm",
-                        data=crm_lead.raw_payload,
-                    )
-                    lead = crud.create_lead(db, lead_create)
-                    lead.welcome_whatsapp_sent = True
-                    lead.awaiting_response = False
-                    crud.update_conversation_state(db, lead.id, "ACTIVE_CONVERSATION")
-                    lead.conversation_state = "ACTIVE_CONVERSATION"
-                    db.commit()
-                    db.refresh(lead)
-                    await cls._notify_new_inbound_lead(db, lead, message, request_id=request_id)
+                    existing_crm_lead = crud.get_lead_by_external_id(db, crm_lead.lead_id)
+                    if not existing_crm_lead and crm_lead.phone:
+                        existing_crm_lead = crud.get_lead_by_phone(db, crm_lead.phone, request_id=request_id)
+                    if existing_crm_lead:
+                        lead = existing_crm_lead
+                        logger.info(
+                            f"[{request_id}] TELECRM_EXISTING_LEAD_REUSED | "
+                            f"db_id={lead.id} | lead_id={lead.lead_id}"
+                        )
+                    else:
+                        logger.info(
+                            f"[{request_id}] TELECRM_LEAD_RESOLVED | "
+                            f"lead_id={crm_lead.lead_id} | name={crm_lead.name!r}"
+                        )
+                        lead_create = schemas.LeadCreate(
+                            lead_id=crm_lead.lead_id,
+                            name=crm_lead.name or "WhatsApp Lead",
+                            phone=phone,
+                            email=crm_lead.email or None,
+                            status=crm_lead.status or "Fresh Lead",
+                            source=crm_lead.source or "telecrm",
+                            data=crm_lead.raw_payload,
+                        )
+                        lead = crud.create_lead(db, lead_create)
+                        lead.welcome_whatsapp_sent = True
+                        lead.awaiting_response = False
+                        crud.update_conversation_state(db, lead.id, "ACTIVE_CONVERSATION")
+                        lead.conversation_state = "ACTIVE_CONVERSATION"
+                        db.commit()
+                        db.refresh(lead)
+                        await cls._notify_new_inbound_lead(db, lead, message, request_id=request_id)
                 else:
                     logger.info(
                         f"[{request_id}] UNKNOWN_USER | phone={mask_phone(phone)} | "
@@ -908,7 +921,10 @@ class MessageHandler:
                 "lead_id": lead.id,
                 "correlation_id": message_id or request_id,
                 "inbound_wamid": message_id or request_id,
-                "message_type": "text",
+                "message_type": "AI_REPLY",
+                "message_category": "AI_REPLY",
+                "original_message_type": "AI_REPLY",
+                "trigger_source": "inbound_whatsapp_reply",
             }
             
             push_success = queue.push(
@@ -1067,6 +1083,9 @@ class MessageHandler:
                             "correlation_id": message_id or request_id,
                             "inbound_wamid": message_id or request_id,
                             "message_type": "AI_REPLY",
+                            "message_category": "AI_REPLY",
+                            "original_message_type": "AI_REPLY",
+                            "trigger_source": "inbound_whatsapp_watchdog_fallback",
                         },
                         request_id=request_id,
                         priority=QueuePriority.USER_REPLY,
@@ -1125,6 +1144,9 @@ class MessageHandler:
                             "correlation_id": message_id or request_id,
                             "inbound_wamid": message_id or request_id,
                             "message_type": "AI_REPLY",
+                            "message_category": "AI_REPLY",
+                            "original_message_type": "AI_REPLY",
+                            "trigger_source": "inbound_whatsapp_exception_fallback",
                         },
                         request_id=request_id,
                         priority=QueuePriority.USER_REPLY,

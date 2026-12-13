@@ -91,7 +91,7 @@ class WhatsAppService:
             request_id=request_id,
             lead_id=lead_id,
             event_id=event_id,
-            message_type=str(category) if category else None,
+            message_type=category.value if hasattr(category, "value") else (str(category) if category else None),
         )
 
 

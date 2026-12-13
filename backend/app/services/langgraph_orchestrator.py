@@ -2222,6 +2222,10 @@ async def response_generation_agent(state: AgentState, config: RunnableConfig) -
                 resolved_canon_id = "AA_Q1_ORG_OVERVIEW"
         state["canonical_faq_id"] = resolved_canon_id
         state["evidence_ids"] = [resolved_canon_id]
+        state["response"] = formatted_resp
+        state["final_response"] = formatted_resp
+        state["answer_status"] = AnswerStatus.ANSWERED.value
+        state["generation_status"] = GenerationStatus.DETERMINISTIC.value
         state["provenance_passed"] = True
         state["customer_response_valid"] = contract_res.is_safe
         state["quality_passed"] = contract_res.is_safe
@@ -2714,16 +2718,20 @@ async def quality_assurance_agent(state: AgentState, config: RunnableConfig) -> 
         response_text = state["response"]
         if not response_text or state.get("hit_type") in ("LLM_ERROR", "LLM_TIMEOUT", "LLM_RATE_LIMIT"):
             hit_type = state.get("hit_type", "LLM_ERROR")
+            is_canonical_empty = (not response_text) and (
+                hit_type in ("CANONICAL_FAQ", "CANONICAL_FACT") or bool(state.get("generation_skipped"))
+            )
             state["failed_checks"] = state.get("failed_checks") or []
-            llm_err_key = f"llm_error:{hit_type}"
-            if llm_err_key not in state["failed_checks"]:
-                state["failed_checks"].append(llm_err_key)
+            err_key = f"canonical_empty:{hit_type}" if is_canonical_empty else f"llm_error:{hit_type}"
+            if err_key not in state["failed_checks"]:
+                state["failed_checks"].append(err_key)
             state["quality_passed"] = False
             state["grounding_passed"] = False
             state["validation_passed"] = False
             state["customer_response_valid"] = False
+            log_tag = "QA_CANONICAL_EMPTY_RESPONSE" if is_canonical_empty else "QA_LLM_FAILURE"
             logger.warning(
-                f"[{state['request_id']}] QA_LLM_FAILURE | reason={hit_type} | "
+                f"[{state['request_id']}] {log_tag} | reason={hit_type} | "
                 f"failed_checks={state['failed_checks']}"
             )
             state["step_latencies"] = state.get("step_latencies") or {}

@@ -159,7 +159,24 @@ class ConsentService:
         if target_lead is None and lead_id is not None:
             target_lead = crud.get_lead(db, lead_id)
         if target_lead is None and phone and norm_channel == "whatsapp":
-            target_lead = crud.get_lead_by_phone(db, phone)
+            from app.services.canonical_lead_resolver import CanonicalLeadResolver
+
+            inspection = CanonicalLeadResolver.inspect_phone_matches(db, phone)
+            if inspection.has_conflicting_opt_out:
+                return ConsentEvaluation(
+                    channel=norm_channel,
+                    status="OPTED_OUT",
+                    granted=False,
+                    exclusion_reason="RECIPIENT_OPTED_OUT_OR_REVOKED_ON_DUPLICATE",
+                )
+            if inspection.is_ambiguous:
+                return ConsentEvaluation(
+                    channel=norm_channel,
+                    status="UNAVAILABLE_PENDING_REVIEW",
+                    granted=False,
+                    exclusion_reason=f"AMBIGUOUS_DUPLICATE_LEADS_REVIEW_REQUIRED:{inspection.ambiguity_reason}",
+                )
+            target_lead = inspection.canonical_lead
         if target_lead is None and email and norm_channel == "email":
             target_lead = crud.get_lead_by_email(db, email)
 
@@ -171,6 +188,80 @@ class ConsentService:
                 exclusion_reason="CONSENT_EVIDENCE_UNAVAILABLE_PENDING_REVIEW",
             )
         return cls.evaluate_channel_consent(db, target_lead, norm_channel, require_provenance=require_provenance)
+
+    @classmethod
+    def evaluate_reply_eligibility(
+        cls,
+        db: Optional[Session],
+        *,
+        lead: Optional[models.Lead] = None,
+        lead_id: Optional[int] = None,
+        has_inbound_context: Optional[bool] = None,
+    ) -> ConsentEvaluation:
+        """
+        Evaluate transactional/service reply eligibility (AI_REPLY / USER_REPLY).
+
+        Policy distinction:
+        - Proactive/marketing outbound (WELCOME_MESSAGE, FOLLOW_UP, CAMPAIGN) requires
+          explicit affirmative marketing consent (LeadConsentRecord with source & timestamp).
+        - Direct conversational replies (AI_REPLY / USER_REPLY) respond to an inbound
+          customer message within the 24h WhatsApp Customer Service Window and are NOT
+          unsolicited marketing, so they do not require marketing opt-in.
+        - However, live replies are NOT blindly whitelisted: global opt-out (`opted_out`),
+          deleted/duplicate lead status, and actual inbound conversation association are enforced.
+        """
+        target_lead = lead
+        if target_lead is None and lead_id is not None and db is not None:
+            target_lead = crud.get_lead(db, lead_id)
+
+        if target_lead is not None:
+            if getattr(target_lead, "deleted", False):
+                return ConsentEvaluation(
+                    channel="whatsapp",
+                    status="DENIED",
+                    granted=False,
+                    exclusion_reason="LEAD_DELETED",
+                )
+            if getattr(target_lead, "is_duplicate", False):
+                return ConsentEvaluation(
+                    channel="whatsapp",
+                    status="DENIED",
+                    granted=False,
+                    exclusion_reason="DUPLICATE_LEAD",
+                )
+            if getattr(target_lead, "opted_out", False):
+                return ConsentEvaluation(
+                    channel="whatsapp",
+                    status="OPTED_OUT",
+                    granted=False,
+                    consent_timestamp=_parse_optional_timestamp(getattr(target_lead, "opted_out_at", None)),
+                    exclusion_reason="RECIPIENT_OPTED_OUT",
+                )
+            if getattr(target_lead, "historical_import", False):
+                has_window = bool(getattr(target_lead, "last_customer_message_at", None))
+                if not has_window and has_inbound_context is not True:
+                    return ConsentEvaluation(
+                        channel="whatsapp",
+                        status="DENIED",
+                        granted=False,
+                        exclusion_reason="HISTORICAL_LEAD_NO_INBOUND_CONVERSATION",
+                    )
+
+        if has_inbound_context is False:
+            return ConsentEvaluation(
+                channel="whatsapp",
+                status="DENIED",
+                granted=False,
+                exclusion_reason="LIVE_REPLY_REQUIRES_INBOUND_CONVERSATION",
+            )
+
+        return ConsentEvaluation(
+            channel="whatsapp",
+            status="TRANSACTIONAL_SERVICE_REPLY",
+            granted=True,
+            consent_source="inbound_customer_service_window",
+            evidence_ref="whatsapp_24h_service_reply",
+        )
 
     @classmethod
     def _suppress_channel_queues(cls, db: Session, lead_id: int, channel: Optional[str], reason: str) -> None:

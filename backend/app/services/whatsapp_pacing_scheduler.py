@@ -319,22 +319,22 @@ class WhatsAppPacingScheduler:
             outbound_q._update_event_status(event_id, "PROCESSING")
 
         # Validate Outbound Policy
-        from app.services.outbound_policy import OutboundPolicyManager, MessageCategory
+        from app.services.outbound_policy import OutboundPolicyManager
         db = SessionLocal()
         try:
-            category = MessageCategory.CAMPAIGN
-            if payload.get("welcome_whatsapp"):
-                category = MessageCategory.WELCOME_MESSAGE
-            elif payload.get("crm_notification") or payload.get("message_type") == "CRM_NOTIFICATION":
-                category = MessageCategory.CRM_NOTIFICATION
-            elif payload.get("message_type") == "HUMAN_HANDOFF_ALERT":
-                category = MessageCategory.HUMAN_HANDOFF_ALERT
-            elif payload.get("message_type") == "PIPELINE_FAILURE_ALERT":
-                category = MessageCategory.PIPELINE_FAILURE_ALERT
-            elif payload.get("message_type") == "MANUAL":
-                category = MessageCategory.MANUAL
-            elif payload.get("message_type") == "AI_REPLY":
-                category = MessageCategory.AI_REPLY
+            category = outbound_q.resolve_outbound_category(
+                payload,
+                priority=payload.get("queue_priority"),
+            )
+            inbound_wamid = outbound_q._extract_inbound_id(payload)
+            has_inbound_ctx = outbound_q._has_inbound_context(payload, db)
+
+            logger.info(
+                f"[{request_id}] OUTBOUND_CATEGORY_AFTER_RETRIEVAL | event_id={event_id} | "
+                f"lead_id={payload.get('lead_id')} | message_category={category.value} | "
+                f"original_message_type={payload.get('original_message_type')} | "
+                f"payload_message_type={payload.get('message_type')}"
+            )
 
             recipient = payload.get("phone") or payload.get("group_name") or "unknown"
             valid, reason = OutboundPolicyManager.validate_and_log_outbound(
@@ -346,7 +346,9 @@ class WhatsAppPacingScheduler:
                 request_id=request_id,
                 lead_id=payload.get("lead_id"),
                 trigger_source=payload.get("trigger_source") or "pacer_execution",
-                idempotency_key=task_key
+                idempotency_key=task_key,
+                inbound_wamid=inbound_wamid,
+                has_inbound_context=has_inbound_ctx,
             )
             if not valid:
                 logger.warning(f"[{request_id}] WHATSAPP_PACER_SUPPRESSED | reason={reason}")
@@ -385,7 +387,8 @@ class WhatsAppPacingScheduler:
                 if event_id:
                     outbound_q._update_event_status(event_id, "RETRYING", error_msg=error_str)
                 logger.info(f"[{request_id}] WHATSAPP_PACER_REQUEUED | attempt={attempts}/3")
-                outbound_q.requeue_whatsapp_task(payload, request_id, task_key, priority=1)
+                requeue_prio = payload.get("queue_priority", 1)
+                outbound_q.requeue_whatsapp_task(payload, request_id, task_key, priority=requeue_prio)
             else:
                 if event_id:
                     outbound_q._update_event_status(event_id, "DEAD_LETTER", error_msg=error_str)

@@ -39,6 +39,7 @@ _RECIPIENT_RATE_LIMITS: Dict[str, List[float]] = {}
 
 class MessageCategory(str, Enum):
     AI_REPLY = "AI_REPLY"
+    USER_REPLY = "USER_REPLY"
     CRM_NOTIFICATION = "CRM_NOTIFICATION"
     HUMAN_HANDOFF_ALERT = "HUMAN_HANDOFF_ALERT"
     PIPELINE_FAILURE_ALERT = "PIPELINE_FAILURE_ALERT"
@@ -46,6 +47,17 @@ class MessageCategory(str, Enum):
     CAMPAIGN = "CAMPAIGN"
     FOLLOW_UP = "FOLLOW_UP"
     MANUAL = "MANUAL"
+
+
+_PROACTIVE_CAMPAIGN_MODULES = frozenset({
+    "campaign_scheduler",
+    "followup_scheduler",
+    "follow_up_scheduler",
+    "lead_processor",
+    "awareness_email_scheduler",
+    "catchup_campaign_service",
+    "historical_telecrm_campaign_service",
+})
 
 class OutboundPolicyManager:
     @classmethod
@@ -102,6 +114,8 @@ class OutboundPolicyManager:
         answer_source: Optional[str] = None,
         evidence_ids: Optional[List[str]] = None,
         final_response_contract: Optional[Dict[str, Any]] = None,
+        inbound_wamid: Optional[str] = None,
+        has_inbound_context: Optional[bool] = None,
     ) -> Tuple[bool, str]:
         """
         Validates outgoing messages against Centralized Outbound Policy.
@@ -218,12 +232,27 @@ class OutboundPolicyManager:
                 cls._suppress_and_log(reason, correlation_id, conversation_id, lead_id, phone_or_group, category, trigger_source, originating_module, queue_id, retry_count, idempotency_key)
                 return False, reason
 
-            # Centralized opt-out & WhatsApp marketing consent enforcement for candidate messages
+            # Centralized Consent & Platform Policy Enforcement:
+            # 1. Marketing / proactive outreach (WELCOME_MESSAGE, FOLLOW_UP, CAMPAIGN)
+            #    ALWAYS requires explicit channel-specific marketing opt-in consent
+            #    with valid source + timestamp provenance (fail-closed) and honors
+            #    opted_out, marketing_opted_out, and consent revocation.
+            # 2. Live conversational replies (AI_REPLY, USER_REPLY) respond directly
+            #    to an inbound customer request inside WhatsApp's 24h Customer Service
+            #    Window and are transactional/service replies — NOT unsolicited marketing.
+            #    They do NOT require marketing opt-in, but are NEVER blindly whitelisted:
+            #    they must originate from conversational modules, target a valid active
+            #    non-opted-out recipient, and be backed by an actual inbound conversation.
+            # 3. Internal operational categories remain strictly blocked above.
             from app.services.consent_service import ConsentService
             marketing_categories = {
                 MessageCategory.WELCOME_MESSAGE,
                 MessageCategory.FOLLOW_UP,
                 MessageCategory.CAMPAIGN,
+            }
+            live_reply_categories = {
+                MessageCategory.AI_REPLY,
+                MessageCategory.USER_REPLY,
             }
             if category in marketing_categories:
                 consent_eval = ConsentService.evaluate_for_recipient(
@@ -239,8 +268,34 @@ class OutboundPolicyManager:
                     )
                     cls._suppress_and_log(reason, correlation_id, conversation_id, lead_id, phone_or_group, category, trigger_source, originating_module, queue_id, retry_count, idempotency_key)
                     return False, reason
+            elif category in live_reply_categories:
+                if originating_module in _PROACTIVE_CAMPAIGN_MODULES:
+                    reason = f"Live conversational reply cannot originate from proactive/campaign module: {originating_module}"
+                    cls._suppress_and_log(reason, correlation_id, conversation_id, lead_id, phone_or_group, category, trigger_source, originating_module, queue_id, retry_count, idempotency_key)
+                    return False, reason
+
+                inferred_inbound = has_inbound_context
+                if inferred_inbound is None and inbound_wamid:
+                    inferred_inbound = True
+
+                reply_eval = ConsentService.evaluate_reply_eligibility(
+                    db,
+                    lead=lead,
+                    lead_id=lead_id,
+                    has_inbound_context=inferred_inbound,
+                )
+                if not reply_eval.granted:
+                    reason = (
+                        f"Live conversational reply rejected: {reply_eval.exclusion_reason or reply_eval.status}"
+                    )
+                    cls._suppress_and_log(reason, correlation_id, conversation_id, lead_id, phone_or_group, category, trigger_source, originating_module, queue_id, retry_count, idempotency_key)
+                    return False, reason
             elif lead and getattr(lead, "opted_out", False):
                 reason = "Candidate recipient has globally opted out (opted_out=True)"
+                cls._suppress_and_log(reason, correlation_id, conversation_id, lead_id, phone_or_group, category, trigger_source, originating_module, queue_id, retry_count, idempotency_key)
+                return False, reason
+            elif lead and (getattr(lead, "deleted", False) or getattr(lead, "is_duplicate", False)):
+                reason = "Candidate recipient lead is deleted or duplicate"
                 cls._suppress_and_log(reason, correlation_id, conversation_id, lead_id, phone_or_group, category, trigger_source, originating_module, queue_id, retry_count, idempotency_key)
                 return False, reason
 
@@ -266,7 +321,7 @@ class OutboundPolicyManager:
         resolved_idemp_key = idempotency_key
         if not resolved_idemp_key and lead_id:
             cat_str = category.value if hasattr(category, "value") else str(category)
-            if category == MessageCategory.AI_REPLY and correlation_id:
+            if category in (MessageCategory.AI_REPLY, MessageCategory.USER_REPLY) and correlation_id:
                 resolved_idemp_key = f"whatsapp:{lead_id}:ai_reply:{correlation_id}"
             elif category == MessageCategory.CRM_NOTIFICATION and correlation_id:
                 resolved_idemp_key = f"crm_notification:{lead_id}:{correlation_id}"
@@ -278,7 +333,7 @@ class OutboundPolicyManager:
                     resolved_idemp_key = f"wa_out:{lead_id}:{cat_str}:{msg_hash}"
 
         # ── Provenance & Integrity Gate (Phase 24) ──
-        if category == MessageCategory.AI_REPLY:
+        if category in (MessageCategory.AI_REPLY, MessageCategory.USER_REPLY):
             if answer_source and answer_source in ("PRIMARY_RAG", "CANONICAL_FAQ", "CANONICAL_FACT") and not evidence_ids:
                 logger.warning(
                     f"OUTBOUND_PROVENANCE_MISMATCH | correlation_id={correlation_id} | "
@@ -286,7 +341,7 @@ class OutboundPolicyManager:
                 )
 
         # ── Final Customer Response Contract Safety Boundary Check (Bug 5, 26, 31) ──
-        if category == MessageCategory.AI_REPLY:
+        if category in (MessageCategory.AI_REPLY, MessageCategory.USER_REPLY):
             from app.services.customer_response_validator import CustomerResponseValidator
             contract_res = CustomerResponseValidator.validate(message)
             if not contract_res.is_safe:
@@ -369,8 +424,8 @@ class OutboundPolicyManager:
                                     query = query.filter(models.CommunicationEvent.message_type.in_(allowed_types))
                                 if inbound_msg_id and inbound_msg_id != "unknown":
                                     query = query.filter(models.CommunicationEvent.message_version == inbound_msg_id)
-                            elif category == MessageCategory.AI_REPLY:
-                                query = query.filter(models.CommunicationEvent.message_type == "AI_REPLY")
+                            elif category in (MessageCategory.AI_REPLY, MessageCategory.USER_REPLY):
+                                query = query.filter(models.CommunicationEvent.message_type.in_(["AI_REPLY", "USER_REPLY"]))
                                 if inbound_msg_id and inbound_msg_id != "unknown":
                                     query = query.filter(models.CommunicationEvent.message_version == inbound_msg_id)
                             elif category == MessageCategory.WELCOME_MESSAGE:
@@ -505,8 +560,8 @@ class OutboundPolicyManager:
                                     query = query.filter(models.CommunicationEvent.message_type.in_(allowed_types))
                                 if inbound_msg_id and inbound_msg_id != "unknown":
                                     query = query.filter(models.CommunicationEvent.message_version == inbound_msg_id)
-                            elif category == MessageCategory.AI_REPLY:
-                                query = query.filter(models.CommunicationEvent.message_type == "AI_REPLY")
+                            elif category in (MessageCategory.AI_REPLY, MessageCategory.USER_REPLY):
+                                query = query.filter(models.CommunicationEvent.message_type.in_(["AI_REPLY", "USER_REPLY"]))
                                 if inbound_msg_id and inbound_msg_id != "unknown":
                                     query = query.filter(models.CommunicationEvent.message_version == inbound_msg_id)
                             elif category == MessageCategory.WELCOME_MESSAGE:

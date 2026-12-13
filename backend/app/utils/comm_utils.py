@@ -64,12 +64,13 @@ def normalize_phone(raw: Optional[str]) -> str:
     Return a clean numeric phone string suitable for WhatsApp.
 
     Rules:
-      - Strip 'whatsapp:' prefix
+      - Strip 'whatsapp:' prefix and zero-width / formatting characters
       - Remove +, spaces, dashes, parentheses, dots
-      - Handle leading zeroes and prepend 91 for Indian mobile numbers
+      - Handle leading zeroes (0... or 0091...) and prepend 91 for Indian mobile numbers
 
     Examples:
       "+91 98765 43210"   → "919876543210"
+      "+91-9025279547"    → "919025279547"
       "9876543210"        → "919876543210"
       "09876543210"       → "919876543210"
       "whatsapp:+91..."   → "91..."
@@ -77,18 +78,14 @@ def normalize_phone(raw: Optional[str]) -> str:
     """
     if not raw:
         return ""
-    cleaned = (
-        raw.replace("whatsapp:", "")
-           .replace("+", "")
-           .replace(" ", "")
-           .replace("-", "")
-           .replace("(", "")
-           .replace(")", "")
-           .replace(".", "")
-           .strip()
-    )
+    cleaned = str(raw).replace("whatsapp:", "")
+    cleaned = re.sub(r"[\s\-\(\)\.\+\u200b-\u200f\ufeff]+", "", cleaned).strip()
+
+    # Strip international 00 prefix before country code 91 (e.g. 00919025279547)
+    if len(cleaned) == 14 and cleaned.startswith("0091") and cleaned[4] in "6789":
+        cleaned = cleaned[2:]
     # Strip leading zero for 11-digit Indian phone (e.g. 09876543210)
-    if len(cleaned) == 11 and cleaned.startswith("0") and cleaned[1] in "6789":
+    elif len(cleaned) == 11 and cleaned.startswith("0") and cleaned[1] in "6789":
         cleaned = cleaned[1:]
     # Strip leading zero after 91 (e.g. 9109876543210)
     elif len(cleaned) == 13 and cleaned.startswith("910") and cleaned[3] in "6789":
@@ -98,6 +95,14 @@ def normalize_phone(raw: Optional[str]) -> str:
     if len(cleaned) == 10 and cleaned.isdigit():
         cleaned = "91" + cleaned
     return cleaned
+
+
+def format_e164_phone(raw: Optional[str]) -> str:
+    """Return canonical E.164 representation with leading '+' (e.g. '+919025279547')."""
+    norm = normalize_phone(raw)
+    if not norm:
+        return ""
+    return f"+{norm}" if not norm.startswith("+") else norm
 
 
 # Common dummy numbers that predictably fail on Meta Cloud API
