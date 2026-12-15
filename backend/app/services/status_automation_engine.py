@@ -563,6 +563,14 @@ class StatusAutomationEngine:
                     lead_id=lead.id,
                     reason=f"terminal_status_{status_slug}"
                 )
+                from app.services.onboarding_workflow import OnboardingWorkflow
+                OnboardingWorkflow.on_followups_stopped_or_completed(
+                    db,
+                    lead,
+                    reason=f"closed_status_{status_slug}",
+                    channel="crm",
+                )
+                db.commit()
                 logger.info(
                     f"ALL_FOLLOWUP_SEQUENCES_CANCELLED | lead_id={lead.id} | "
                     f"reason=terminal_status_{status_slug}"

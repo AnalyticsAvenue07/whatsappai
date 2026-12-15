@@ -204,10 +204,295 @@ class LeadNotificationScheduler:
         )
         return queue_item
 
-    async def _worker_loop(self) -> None:
-        """Background worker loop — polls every 5 seconds and dispatches if eligible via Baileys."""
-        from app.services.bridge_readiness import get_bridge_readiness_watcher
+    async def dispatch_for_lead_now(self, lead_id: int) -> bool:
+        """
+        Immediately dispatch the pending internal `Crm Testing` group notification
+        for a newly ingested live lead, falling back safely to `_worker_loop` retry on transient failure.
+        """
+        db = SessionLocal()
+        try:
+            queue_item = (
+                db.query(models.LeadGroupNotificationQueue)
+                .filter(
+                    models.LeadGroupNotificationQueue.lead_id == lead_id,
+                    models.LeadGroupNotificationQueue.status == "PENDING",
+                )
+                .order_by(models.LeadGroupNotificationQueue.id.desc())
+                .first()
+            )
+            if not queue_item:
+                return False
+            qid = queue_item.id
+        finally:
+            db.close()
+
+        return await self._dispatch_queue_item(qid)
+
+    @staticmethod
+    def _is_permanent_notification_error(error_msg: Optional[str]) -> bool:
+        err = (error_msg or "").lower()
+        return any(
+            marker in err
+            for marker in (
+                "group_not_found",
+                "crm_testing_group_not_found",
+                "invalid_group",
+                "invalid target",
+                "unauthorized",
+                "forbidden",
+                "http 400",
+                "http 403",
+                "http 404",
+            )
+        )
+
+    async def _dispatch_queue_item(self, queue_item_id: int) -> bool:
+        """Execute one internal group notification attempt under per-lead lock with duplicate & failure guards."""
         from app.services.baileys_client import get_baileys_client
+        from app.services.onboarding_workflow import OnboardingWorkflow, WorkflowStage, log_workflow_event
+
+        db = SessionLocal()
+        lock_key: Optional[str] = None
+        try:
+            queue_item = (
+                db.query(models.LeadGroupNotificationQueue)
+                .filter(models.LeadGroupNotificationQueue.id == queue_item_id)
+                .first()
+            )
+            if not queue_item:
+                return False
+
+            lead_db_id = queue_item.lead_id
+            lock_key = f"crm_notif_lock_{lead_db_id}"
+            acquired = await DBLockManager.acquire_job_lock(db, lock_key, ttl_seconds=120, timeout_seconds=2)
+            if not acquired:
+                logger.info(f"GROUP_NOTIFICATION_LOCK_BUSY | lead_id={lead_db_id} | queue_id={queue_item_id}")
+                return False
+
+            db.refresh(queue_item)
+            db_lead = db.query(models.Lead).filter(models.Lead.id == lead_db_id).first()
+
+            # Duplicate guard: already sent on queue, lead flag, or CommunicationEvent (with status/wamid)
+            existing_sent_ev = (
+                db.query(models.CommunicationEvent)
+                .filter(
+                    models.CommunicationEvent.lead_id == lead_db_id,
+                    models.CommunicationEvent.channel == "crm_group",
+                    models.CommunicationEvent.message_type == "CRM_NOTIFICATION",
+                )
+                .order_by(models.CommunicationEvent.id.desc())
+                .first()
+            )
+            already_sent = (
+                queue_item.status == "SENT"
+                or (db_lead and getattr(db_lead, "notification_sent", False))
+                or (
+                    existing_sent_ev is not None
+                    and (
+                        existing_sent_ev.wamid is not None
+                        or str(existing_sent_ev.delivery_status or "").upper() in ("SENT", "DELIVERED", "READ", "COMPLETED")
+                    )
+                )
+            )
+            if already_sent:
+                if queue_item.status != "SENT":
+                    queue_item.status = "SENT"
+                    queue_item.sent_at = queue_item.sent_at or datetime.now(tz=timezone.utc)
+                    db.commit()
+                if db_lead and getattr(db_lead, "workflow_stage", None) in (
+                    WorkflowStage.CRM_RECEIVED.value,
+                    WorkflowStage.INTERNAL_NOTIFICATION_PENDING.value,
+                    None,
+                ):
+                    OnboardingWorkflow.on_internal_notification_sent(
+                        db,
+                        db_lead,
+                        provider_message_id=existing_sent_ev.wamid if existing_sent_ev else None,
+                        attempt_count=queue_item.attempts or 1,
+                        request_id=queue_item.correlation_id,
+                    )
+                DBLockManager.release_job_lock(db, lock_key)
+                return True
+
+            if queue_item.status != "PENDING" or (queue_item.attempts or 0) >= MAX_NOTIFICATION_ATTEMPTS:
+                DBLockManager.release_job_lock(db, lock_key)
+                return False
+
+            # Watermark / Historical Lead Check
+            sync_state = db.query(models.TeleCRMSyncState).filter(models.TeleCRMSyncState.id == 1).first()
+            watermark = sync_state.initial_sync_completed_at if sync_state else None
+            if watermark and watermark.tzinfo is None:
+                watermark = watermark.replace(tzinfo=timezone.utc)
+
+            item_created = queue_item.created_at
+            if item_created and item_created.tzinfo is None:
+                item_created = item_created.replace(tzinfo=timezone.utc)
+
+            is_historical = bool(db_lead and getattr(db_lead, "historical_import", False))
+            is_pre_watermark = bool(watermark and item_created and item_created < watermark)
+
+            if is_historical or is_pre_watermark:
+                queue_item.status = "SKIPPED_HISTORICAL"
+                queue_item.error = "Historical lead or created before sync watermark"
+                db.commit()
+                logger.info(
+                    f"GROUP_NOTIFICATION_SKIPPED_HISTORICAL | lead_id={lead_db_id} | "
+                    f"reason={'historical_import' if is_historical else 'pre_watermark'}"
+                )
+                DBLockManager.release_job_lock(db, lock_key)
+                return False
+
+            # Increment attempts counter before outbound request
+            queue_item.attempts = (queue_item.attempts or 0) + 1
+            attempt_no = queue_item.attempts
+            lead_crm_id = queue_item.crm_lead_id
+            correlation_id = queue_item.correlation_id or f"group_notif_{queue_item.id}_{attempt_no}"
+            payload = queue_item.payload or {}
+            group_name = payload.get("group_name") or getattr(settings, "CRM_TESTING_GROUP_NAME", settings.CRM_NEW_LEAD_GROUP)
+            message_text = payload.get("message", "")
+            db.commit()
+        except Exception:
+            if lock_key:
+                try:
+                    DBLockManager.release_job_lock(db, lock_key)
+                except Exception:
+                    pass
+            raise
+        finally:
+            db.close()
+
+        # Dispatch notification via BaileysBridgeClient outside DB session
+        baileys = get_baileys_client()
+        logger.info(
+            f"BAILEYS_GROUP_SEND_STARTED | queue_id={queue_item_id} | "
+            f"lead_id={lead_db_id} | crm_lead_id={lead_crm_id} | "
+            f"correlation_id={correlation_id} | group_name={group_name} | attempt={attempt_no} | "
+            f"transport=baileys | message_category=CRM_NOTIFICATION"
+        )
+
+        res = await baileys.send_group_notification(
+            group_name=group_name,
+            message=message_text,
+            correlation_id=correlation_id,
+        )
+
+        send_success = bool(getattr(res, "success", False))
+        send_error = getattr(res, "error_message", None)
+        provider_msg_id = getattr(res, "message_id", None)
+
+        db = SessionLocal()
+        try:
+            item = db.query(models.LeadGroupNotificationQueue).filter(
+                models.LeadGroupNotificationQueue.id == queue_item_id
+            ).first()
+            db_lead = db.query(models.Lead).filter(models.Lead.id == lead_db_id).first()
+            pstate = db.query(models.WhatsAppPacingState).filter(models.WhatsAppPacingState.id == 2).first()
+            if not pstate:
+                pstate = models.WhatsAppPacingState(id=2)
+                db.add(pstate)
+
+            now_stamp = datetime.now(tz=timezone.utc)
+
+            # Match CRM_NOTIFICATION CommunicationEvent
+            event = (
+                db.query(models.CommunicationEvent)
+                .filter(
+                    models.CommunicationEvent.lead_id == lead_db_id,
+                    models.CommunicationEvent.channel == "crm_group",
+                    models.CommunicationEvent.message_type == "CRM_NOTIFICATION",
+                    models.CommunicationEvent.delivery_status.in_(["QUEUED", "PROCESSING", "RETRY_QUEUED"]),
+                )
+                .order_by(models.CommunicationEvent.id.desc())
+                .first()
+            )
+
+            if send_success:
+                if item:
+                    item.status = "SENT"
+                    item.sent_at = now_stamp
+                    item.error = None
+
+                if event:
+                    event.delivery_status = "SENT"
+                    event.whatsapp_status = "SENT"
+                    event.provider_status = "accepted"
+                    event.sent_at = now_stamp
+                    event.failure_reason = None
+                    if provider_msg_id:
+                        event.wamid = provider_msg_id
+
+                pstate.last_send_at = now_stamp
+                if db_lead:
+                    db_lead.notification_sent = True
+                    OnboardingWorkflow.on_internal_notification_sent(
+                        db,
+                        db_lead,
+                        provider_message_id=provider_msg_id,
+                        attempt_count=attempt_no,
+                        request_id=correlation_id,
+                    )
+                else:
+                    db.commit()
+
+                log_workflow_event(
+                    "GROUP_NOTIFICATION_SENT",
+                    lead_id=lead_db_id,
+                    workflow_stage=getattr(db_lead, "workflow_stage", WorkflowStage.INTERNAL_NOTIFICATION_SENT.value) if db_lead else WorkflowStage.INTERNAL_NOTIFICATION_SENT.value,
+                    attempt_count=attempt_no,
+                    channel="crm_group",
+                    provider_message_id=provider_msg_id,
+                    provider_acceptance_status="accepted",
+                    delivery_status="SENT",
+                    request_id=correlation_id,
+                )
+                return True
+            else:
+                is_perm = self._is_permanent_notification_error(send_error) or attempt_no >= MAX_NOTIFICATION_ATTEMPTS
+                if item:
+                    item.error = send_error or "baileys_notification_failed"
+                    item.status = "FAILED" if is_perm else "PENDING"
+
+                next_retry_at = None if is_perm else (now_stamp + timedelta(seconds=30 * (2 ** max(0, attempt_no - 1))))
+
+                if event:
+                    event.delivery_status = "FAILED" if is_perm else "RETRY_QUEUED"
+                    event.whatsapp_status = event.delivery_status
+                    event.retry_count = attempt_no
+                    event.failure_reason = send_error or "baileys_notification_failed"
+
+                if db_lead:
+                    db_lead.workflow_last_error = send_error or "baileys_notification_failed"
+                    db_lead.workflow_next_retry_at = next_retry_at
+                    db_lead.workflow_attempts = max(db_lead.workflow_attempts or 0, attempt_no)
+
+                db.commit()
+                log_workflow_event(
+                    "GROUP_NOTIFICATION_BAILEYS_FAILED" if is_perm else "GROUP_NOTIFICATION_BAILEYS_RETRY",
+                    lead_id=lead_db_id,
+                    workflow_stage=getattr(db_lead, "workflow_stage", WorkflowStage.INTERNAL_NOTIFICATION_PENDING.value) if db_lead else WorkflowStage.INTERNAL_NOTIFICATION_PENDING.value,
+                    scheduled_time=next_retry_at,
+                    attempt_count=attempt_no,
+                    channel="crm_group",
+                    delivery_status="FAILED" if is_perm else "RETRY_QUEUED",
+                    failure_reason=send_error or "baileys_notification_failed",
+                    request_id=correlation_id,
+                )
+                return False
+        except Exception as update_err:
+            logger.error(f"LEAD_NOTIF_DB_UPDATE_ERROR | error={update_err}")
+            db.rollback()
+            return False
+        finally:
+            if lock_key:
+                try:
+                    DBLockManager.release_job_lock(db, lock_key)
+                except Exception:
+                    pass
+            db.close()
+
+    async def _worker_loop(self) -> None:
+        """Background worker loop — polls every 5 seconds and dispatches pending/retryable notifications via Baileys."""
+        from app.services.bridge_readiness import get_bridge_readiness_watcher
 
         worker_lock_key = "lead_notification_pacer_singleton"
         worker_id = "lead_notif_worker_01"
@@ -241,28 +526,10 @@ class LeadNotificationScheduler:
                 continue
 
             now_dt = datetime.now(tz=timezone.utc)
+            queue_item_id: Optional[int] = None
             db = SessionLocal()
             try:
-                # Step 4: Check 5-minute notification pacing using DB SELECT MAX(sent_at)
-                max_sent_at = db.query(
-                    func.max(models.LeadGroupNotificationQueue.sent_at)
-                ).filter(
-                    models.LeadGroupNotificationQueue.status == "SENT"
-                ).scalar()
-
-                if max_sent_at:
-                    if max_sent_at.tzinfo is None:
-                        max_sent_at = max_sent_at.replace(tzinfo=timezone.utc)
-                    elapsed_notif = (now_dt - max_sent_at).total_seconds()
-                    if elapsed_notif < NOTIFICATION_INTERVAL_SECONDS:
-                        remaining_secs = int(NOTIFICATION_INTERVAL_SECONDS - elapsed_notif)
-                        logger.debug(
-                            f"GROUP_NOTIFICATION_WAITING_FOR_5_MIN_SLOT | elapsed={int(elapsed_notif)}s | "
-                            f"remaining={remaining_secs}s"
-                        )
-                        continue
-
-                # Step 5: Check global 15-second outbound WhatsApp send floor (CRM Baileys clock: id=2)
+                # Step 4: Check global 15-second outbound WhatsApp send floor (CRM Baileys clock: id=2)
                 pacing_state = db.query(models.WhatsAppPacingState).filter(models.WhatsAppPacingState.id == 2).first()
                 if pacing_state and pacing_state.last_send_at:
                     last_wa_send = pacing_state.last_send_at
@@ -276,164 +543,31 @@ class LeadNotificationScheduler:
                         )
                         continue
 
-                # Step 6: Query watermark & oldest PENDING notification row
-                sync_state = db.query(models.TeleCRMSyncState).filter(models.TeleCRMSyncState.id == 1).first()
-                watermark = sync_state.initial_sync_completed_at if sync_state else None
-                if watermark and watermark.tzinfo is None:
-                    watermark = watermark.replace(tzinfo=timezone.utc)
-
-                queue_item = (
+                # Step 5: Query oldest PENDING notification eligible for retry/dispatch
+                pending_items = (
                     db.query(models.LeadGroupNotificationQueue)
                     .filter(
                         models.LeadGroupNotificationQueue.status == "PENDING",
                         models.LeadGroupNotificationQueue.attempts < MAX_NOTIFICATION_ATTEMPTS,
                     )
                     .order_by(models.LeadGroupNotificationQueue.created_at.asc())
-                    .first()
+                    .all()
                 )
-
-                if not queue_item:
-                    continue
-
-                # Watermark / Historical Lead Check
-                item_created = queue_item.created_at
-                if item_created and item_created.tzinfo is None:
-                    item_created = item_created.replace(tzinfo=timezone.utc)
-
-                db_lead = db.query(models.Lead).filter(models.Lead.id == queue_item.lead_id).first()
-                is_historical = (db_lead and getattr(db_lead, "historical_import", False))
-                is_pre_watermark = (watermark and item_created and item_created < watermark)
-
-                if is_historical or is_pre_watermark:
-                    queue_item.status = "SKIPPED_HISTORICAL"
-                    queue_item.error = "Historical lead or created before sync watermark"
-                    db.commit()
-                    logger.info(
-                        f"GROUP_NOTIFICATION_SKIPPED_HISTORICAL | lead_id={queue_item.lead_id} | "
-                        f"reason={'historical_import' if is_historical else 'pre_watermark'}"
-                    )
-                    continue
-
-                # Increment attempts counter
-                queue_item.attempts += 1
-                db.commit()
-                db.refresh(queue_item)
-
-                lead_db_id = queue_item.lead_id
-                lead_crm_id = queue_item.crm_lead_id
-                correlation_id = queue_item.correlation_id or f"group_notif_{queue_item.id}_{queue_item.attempts}"
-                payload = queue_item.payload or {}
-                group_name = payload.get("group_name", settings.CRM_NEW_LEAD_GROUP)
-                message_text = payload.get("message", "")
-
+                for cand in pending_items:
+                    cand_lead = db.query(models.Lead).filter(models.Lead.id == cand.lead_id).first()
+                    if cand.attempts and cand_lead and cand_lead.workflow_next_retry_at:
+                        nrt = cand_lead.workflow_next_retry_at
+                        if nrt.tzinfo is None:
+                            nrt = nrt.replace(tzinfo=timezone.utc)
+                        if nrt > now_dt:
+                            continue
+                    queue_item_id = cand.id
+                    break
             finally:
                 db.close()
 
-            # Step 7: Dispatch notification strictly via BaileysBridgeClient
-            baileys = get_baileys_client()
-            logger.info(
-                f"BAILEYS_GROUP_SEND_STARTED | queue_id={queue_item.id} | "
-                f"lead_id={lead_db_id} | crm_lead_id={lead_crm_id} | "
-                f"correlation_id={correlation_id} | group_name={group_name} | attempt={queue_item.attempts} | "
-                f"transport=baileys | message_category=CRM_NOTIFICATION"
-            )
-
-            res = await baileys.send_group_notification(
-                group_name=group_name,
-                message=message_text,
-                correlation_id=correlation_id,
-            )
-
-            send_success = res.success
-            send_error = res.error_message
-
-            # Step 8: Update queue state and global pacing clock in DB (CRM Baileys clock: id=2)
-            db = SessionLocal()
-            try:
-                item = db.query(models.LeadGroupNotificationQueue).filter(models.LeadGroupNotificationQueue.id == queue_item.id).first()
-                pstate = db.query(models.WhatsAppPacingState).filter(models.WhatsAppPacingState.id == 2).first()
-                if not pstate:
-                    pstate = models.WhatsAppPacingState(id=2)
-                    db.add(pstate)
-
-                now_stamp = datetime.now(tz=timezone.utc)
-
-                if send_success:
-                    if item:
-                        item.status = "SENT"
-                        item.sent_at = now_stamp
-                        item.error = None
-
-                    # Update only the queued CRM event created near this queue item.
-                    event = None
-                    if item and item.created_at:
-                        queue_created_at = item.created_at
-                        if queue_created_at.tzinfo is None:
-                            queue_created_at = queue_created_at.replace(tzinfo=timezone.utc)
-
-                        event = (
-                            db.query(models.CommunicationEvent)
-                            .filter(
-                                models.CommunicationEvent.lead_id == lead_db_id,
-                                models.CommunicationEvent.channel == "crm_group",
-                                models.CommunicationEvent.message_type == "CRM_NOTIFICATION",
-                                models.CommunicationEvent.recipient == group_name,
-                                models.CommunicationEvent.delivery_status.in_(["QUEUED", "PROCESSING"]),
-                                models.CommunicationEvent.created_at >= queue_created_at - timedelta(minutes=2),
-                                models.CommunicationEvent.created_at <= queue_created_at + timedelta(minutes=2),
-                            )
-                            .order_by(models.CommunicationEvent.created_at.desc())
-                            .first()
-                        )
-
-                    if event:
-                        event.delivery_status = "SENT"
-                        event.sent_at = now_stamp
-                        event.failure_reason = None
-                        logger.info(
-                            f"CRM_GROUP_EVENT_STATUS_UPDATED | event_id={event.id} | "
-                            f"lead_id={lead_db_id} | status=SENT"
-                        )
-                    else:
-                        logger.warning(
-                            f"CRM_GROUP_EVENT_STATUS_NOT_MATCHED | lead_id={lead_db_id} | "
-                            f"queue_id={queue_item.id}"
-                        )
-
-                    pstate.last_send_at = now_stamp
-                    logger.info(
-                        f"BAILEYS_GROUP_SEND_SUCCESS | lead_id={lead_db_id} | "
-                        f"crm_lead_id={lead_crm_id} | correlation_id={correlation_id} | "
-                        f"message_id={res.message_id}"
-                    )
-                    logger.info(
-                        f"GROUP_NOTIFICATION_SENT | lead_id={lead_db_id} | "
-                        f"sent_at={now_stamp.isoformat()} | transport=baileys"
-                    )
-
-                else:
-                    if item:
-                        item.error = send_error
-                        if item.attempts >= MAX_NOTIFICATION_ATTEMPTS:
-                            item.status = "FAILED"
-                            logger.error(
-                                f"GROUP_NOTIFICATION_BAILEYS_FAILED | lead_id={lead_db_id} | "
-                                f"crm_lead_id={lead_crm_id} | correlation_id={correlation_id} | "
-                                f"attempts={item.attempts} | error={send_error}"
-                            )
-                        else:
-                            item.status = "PENDING"
-                            logger.warning(
-                                f"GROUP_NOTIFICATION_BAILEYS_RETRY | lead_id={lead_db_id} | "
-                                f"crm_lead_id={lead_crm_id} | correlation_id={correlation_id} | "
-                                f"attempt={item.attempts}/{MAX_NOTIFICATION_ATTEMPTS} | error={send_error}"
-                            )
-                db.commit()
-            except Exception as update_err:
-                logger.error(f"LEAD_NOTIF_DB_UPDATE_ERROR | error={update_err}")
-                db.rollback()
-            finally:
-                db.close()
+            if queue_item_id is not None:
+                await self._dispatch_queue_item(queue_item_id)
 
 
 _scheduler_instance: Optional[LeadNotificationScheduler] = None

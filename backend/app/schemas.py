@@ -39,6 +39,11 @@ class LeadResponse(LeadBase):
     telecrm_push_error: Optional[str] = None
     email_status: Optional[str] = None
     whatsapp_status: Optional[str] = None
+    workflow_stage: Optional[str] = "CRM_RECEIVED"
+    workflow_stage_updated_at: Optional[datetime] = None
+    workflow_last_error: Optional[str] = None
+    workflow_next_retry_at: Optional[datetime] = None
+    workflow_attempts: int = 0
     outreach_status: Optional[Dict[str, Any]] = None
 
     class Config:
@@ -165,6 +170,7 @@ class CommunicationEventCreate(BaseModel):
     wamid: Optional[str] = None
     provider_status: Optional[str] = None
     failure_reason: Optional[str] = None
+    scheduled_at: Optional[datetime] = None
 
 class CommunicationEventResponse(CommunicationEventCreate):
     id: int
@@ -178,6 +184,7 @@ class CommunicationEventResponse(CommunicationEventCreate):
     failure_timestamp: Optional[datetime] = None
     delivered_at: Optional[datetime] = None
     read_at: Optional[datetime] = None
+    scheduled_at: Optional[datetime] = None
     template_params: Optional[Any] = None
 
     class Config:
@@ -214,6 +221,7 @@ class TimelineItem(BaseModel):
     template_params: Optional[Any] = None
     wamid: Optional[str] = None
     failure_reason: Optional[str] = None
+    scheduled_at: Optional[datetime] = None
     retry_count: Optional[int] = 0
     retryable: Optional[bool] = None
     sent_at: Optional[datetime] = None

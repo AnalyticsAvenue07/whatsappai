@@ -734,10 +734,23 @@ class MessageHandler:
                     lead.opted_out = True
                     lead.opted_out_at = now_inbound
                 try:
+                    from app.services.consent_service import ConsentService
                     from app.services.followup_scheduler import FollowupScheduler
+                    from app.services.onboarding_workflow import OnboardingWorkflow
+                    ConsentService.record_opt_out(
+                        db,
+                        lead.id,
+                        opt_out_type="global" if getattr(lead, "opted_out", False) else "marketing",
+                        reason="candidate_replied_opt_out",
+                    )
                     FollowupScheduler.cancel_initial_followups(db, lead.id, reason="candidate_opted_out")
                     FollowupScheduler.cancel_post_conversation_followups(db, lead.id, reason="candidate_opted_out")
                     FollowupScheduler.cancel_memory_followup(db, lead.id, reason="candidate_opted_out")
+                    crud.cancel_all_lead_followup_sequences(db, lead.id, reason="candidate_opted_out")
+                    OnboardingWorkflow.on_followups_stopped_or_completed(
+                        db, lead, reason="candidate_opted_out", channel="whatsapp", request_id=request_id
+                    )
+                    db.commit()
                 except Exception as _fu_cancel_err:
                     logger.warning(f"[{request_id}] FOLLOWUP_CANCEL_ERROR | lead_id={lead.id} | error={_fu_cancel_err}")
                 logger.info(f"[{request_id}] CANDIDATE_OPTED_OUT | lead_id={lead.id} | message={message!r}")
@@ -762,9 +775,14 @@ class MessageHandler:
                 # Cancel pending initial, post-conversation, and memory follow-ups upon candidate response
                 try:
                     from app.services.followup_scheduler import FollowupScheduler
+                    from app.services.onboarding_workflow import OnboardingWorkflow
                     FollowupScheduler.cancel_initial_followups(db, lead.id, reason="candidate_replied")
                     FollowupScheduler.cancel_post_conversation_followups(db, lead.id, reason="candidate_replied")
                     FollowupScheduler.cancel_memory_followup(db, lead.id, reason="candidate_active")
+                    OnboardingWorkflow.on_followups_stopped_or_completed(
+                        db, lead, reason="candidate_replied", channel="whatsapp", request_id=request_id
+                    )
+                    db.commit()
                 except Exception as _fu_cancel_err:
                     logger.warning(f"[{request_id}] FOLLOWUP_CANCEL_ERROR | lead_id={lead.id} | error={_fu_cancel_err}")
 

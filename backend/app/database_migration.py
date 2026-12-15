@@ -55,6 +55,7 @@ def apply_migrations(engine: Engine) -> None:
             # 2. Other required columns
             conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS priority INTEGER DEFAULT 3;"))
             conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS template_params JSON;"))
+            conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS scheduled_at TIMESTAMPTZ;"))
             conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS email_status VARCHAR(50);"))
             conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS whatsapp_status VARCHAR(50);"))
             conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS retry_count INTEGER DEFAULT 0;"))
@@ -149,6 +150,12 @@ def apply_migrations(engine: Engine) -> None:
             conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS greeting_delivered_at TIMESTAMPTZ;"))
             conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS first_seen_at TIMESTAMPTZ;"))
             conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;"))
+            conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS workflow_stage VARCHAR(50) DEFAULT 'CRM_RECEIVED';"))
+            conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS workflow_stage_updated_at TIMESTAMPTZ;"))
+            conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS workflow_last_error TEXT;"))
+            conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS workflow_next_retry_at TIMESTAMPTZ;"))
+            conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS workflow_attempts INTEGER DEFAULT 0;"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_leads_workflow_stage ON leads(workflow_stage);"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_leads_first_seen_at ON leads(first_seen_at);"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_leads_last_seen_at ON leads(last_seen_at);"))
 

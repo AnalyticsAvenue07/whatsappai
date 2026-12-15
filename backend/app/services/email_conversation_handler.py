@@ -270,7 +270,7 @@ class EmailConversationHandler:
             )
 
             # ── Email unsubscribe / opt-out detection & reply cancellation ────
-            body_check = (body_text or "").strip().lower()
+            body_check = (body or "").strip().lower()
             import re as _re
             is_email_optout = any(
                 _re.search(pat, body_check)
@@ -293,7 +293,7 @@ class EmailConversationHandler:
                 except Exception as opt_exc:
                     logger.warning("[{}] EMAIL_OPTOUT_RECORD_ERROR | lead_id={} | err={!r}".format(request_id, lead.id, opt_exc))
 
-            # If this lead has active awareness/status follow-up rows, mark them replied/cancelled.
+            # If this lead has active awareness/status/initial follow-up rows, mark them replied/cancelled.
             try:
                 updated_count = crud.mark_awareness_replied(db, lead.id)
                 if updated_count:
@@ -313,13 +313,31 @@ class EmailConversationHandler:
             if is_email_optout:
                 try:
                     from app.services.followup_scheduler import FollowupScheduler
+                    from app.services.onboarding_workflow import OnboardingWorkflow
                     FollowupScheduler.cancel_initial_followups(db, lead.id, reason="candidate_opted_out")
                     FollowupScheduler.cancel_post_conversation_followups(db, lead.id, reason="candidate_opted_out")
                     FollowupScheduler.cancel_memory_followup(db, lead.id, reason="candidate_opted_out")
+                    crud.cancel_all_lead_followup_sequences(db, lead.id, reason="candidate_opted_out")
+                    OnboardingWorkflow.on_followups_stopped_or_completed(
+                        db, lead, reason="candidate_opted_out", channel="email", request_id=request_id
+                    )
+                    db.commit()
                 except Exception:
                     pass
                 _finalize_dedup_log(db, message_id, lead.id, thread.thread_id, "opted_out")
                 return
+
+            # Candidate replied by email: pause/stop email-dependent & initial follow-ups cleanly
+            try:
+                from app.services.followup_scheduler import FollowupScheduler
+                from app.services.onboarding_workflow import OnboardingWorkflow
+                crud.cancel_lead_status_followups(db, lead.id, reason="candidate_replied_email")
+                FollowupScheduler.cancel_initial_followups(db, lead.id, reason="candidate_replied_email")
+                OnboardingWorkflow.on_followups_stopped_or_completed(
+                    db, lead, reason="candidate_replied_email", channel="email", request_id=request_id
+                )
+            except Exception as rep_err:
+                logger.warning("[{}] EMAIL_REPLY_CANCEL_FOLLOWUPS_WARN | lead_id={} | err={!r}".format(request_id, lead.id, rep_err))
 
 
             # State guards

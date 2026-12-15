@@ -1038,6 +1038,49 @@ class OutboundQueue:
                 if event.delivery_status in ("SENT", "DELIVERED", "READ"):
                     continue
 
+                # Defer/skip tasks owned by dedicated durable onboarding queues so recovery
+                # preserves exact sequential 3-minute email and post-email WhatsApp ordering.
+                if event.lead_id:
+                    from app.models import EmailPacingQueue, LeadCommunicationQueue, LeadGroupNotificationQueue
+                    from app.services.onboarding_workflow import OnboardingWorkflow
+
+                    if event.message_type == "CRM_NOTIFICATION":
+                        has_notif_q = db.query(LeadGroupNotificationQueue).filter(
+                            LeadGroupNotificationQueue.lead_id == event.lead_id
+                        ).first()
+                        if has_notif_q:
+                            logger.info(
+                                f"RECOVERY_TASK_OWNED_BY_NOTIFICATION_QUEUE | lead_id={event.lead_id} | event_id={event.id}"
+                            )
+                            continue
+
+                    if event.message_type == "WELCOME_EMAIL":
+                        has_ep_q = db.query(EmailPacingQueue).filter(
+                            EmailPacingQueue.lead_id == event.lead_id
+                        ).first()
+                        if has_ep_q:
+                            logger.info(
+                                f"RECOVERY_TASK_OWNED_BY_EMAIL_PACER | lead_id={event.lead_id} | event_id={event.id}"
+                            )
+                            continue
+
+                    if event.message_type in ("WELCOME_WHATSAPP", "template") and event.lead is not None:
+                        email_blocked, block_reason = OnboardingWorkflow._is_email_stage_blocking_whatsapp(db, event.lead)
+                        if email_blocked:
+                            logger.info(
+                                f"RECOVERY_TASK_DEFERRED_FOR_EMAIL | lead_id={event.lead_id} | event_id={event.id} | reason={block_reason}"
+                            )
+                            continue
+                        has_comm_q = db.query(LeadCommunicationQueue).filter(
+                            LeadCommunicationQueue.lead_id == event.lead_id,
+                            LeadCommunicationQueue.status.in_(["PENDING", "PROCESSING", "COMPLETED"]),
+                        ).first()
+                        if has_comm_q:
+                            logger.info(
+                                f"RECOVERY_TASK_OWNED_BY_COMM_QUEUE | lead_id={event.lead_id} | event_id={event.id}"
+                            )
+                            continue
+
                 # Check if newer identical event already succeeded
                 newer_success = db.query(CommunicationEvent).filter(
                     CommunicationEvent.lead_id == event.lead_id,
@@ -2569,6 +2612,22 @@ class OutboundQueue:
                 message = CustomerResponseValidator.get_safe_fallback(intent_path="", user_question="")
                 payload["message"] = message
 
+        if not group_name and lead_id and (payload.get("welcome_whatsapp") or message_type == "WELCOME_WHATSAPP"):
+            from app.database import SessionLocal as _SeqSession
+            from app.services.onboarding_workflow import OnboardingWorkflow
+            db_seq = _SeqSession()
+            try:
+                seq_lead = crud.get_lead(db_seq, lead_id)
+                if seq_lead is not None:
+                    blocked, block_reason = OnboardingWorkflow._is_email_stage_blocking_whatsapp(db_seq, seq_lead)
+                    if blocked:
+                        logger.warning(
+                            f"[{request_id}] OUTBOUND_WELCOME_WA_BLOCKED_BY_EMAIL | lead_id={lead_id} | reason={block_reason}"
+                        )
+                        raise ValueError(f"EMAIL_STAGE_BLOCKING_WHATSAPP:{block_reason}")
+            finally:
+                db_seq.close()
+
         client = get_whatsapp_client()
         is_initial_fu = (
             payload.get("followup_type") in ("INITIAL_5M", "INITIAL_30M", "INITIAL_1H", "INITIAL_6H")
@@ -2867,6 +2926,16 @@ class OutboundQueue:
                     crud.set_awaiting_response(db, lead_id, True)
                     crud.mark_campaign_day_sent(db, lead_id, day=1)
                     crud.update_conversation_state(db, lead_id, "WAITING_FOR_REPLY")
+                    lead_wa = crud.get_lead(db, lead_id)
+                    if lead_wa:
+                        from app.services.onboarding_workflow import OnboardingWorkflow
+                        OnboardingWorkflow.on_welcome_whatsapp_accepted(
+                            db,
+                            lead_wa,
+                            wamid=payload.get("_last_wamid"),
+                            provider_status=payload.get("_provider_status") or "accepted",
+                            request_id=request_id,
+                        )
                     db.commit()
                     # Follow-ups are strictly scheduled upon confirmed DELIVERED webhook, not HTTP 200
                 elif next_day:

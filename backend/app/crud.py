@@ -478,6 +478,7 @@ def create_initial_communication_event(
     message_version: Optional[str] = None,
     priority: int = 3,
     queue_lane: Optional[str] = None,
+    scheduled_at: Optional[datetime] = None,
 ) -> Optional[models.CommunicationEvent]:
     """
     Create an initial CommunicationEvent record in CREATED/QUEUED state
@@ -502,6 +503,8 @@ def create_initial_communication_event(
             existing.template_params = template_params
         if queue_lane is not None and not existing.queue_lane:
             existing.queue_lane = queue_lane
+        if scheduled_at is not None and not getattr(existing, "scheduled_at", None):
+            existing.scheduled_at = scheduled_at
         db.commit()
         db.refresh(existing)
         return existing
@@ -524,6 +527,7 @@ def create_initial_communication_event(
         message_version=message_version,
         priority=priority,
         queue_lane=queue_lane,
+        scheduled_at=scheduled_at,
     )
     try:
         db.add(db_event)
@@ -554,9 +558,12 @@ def create_initial_communication_event(
 
 def create_initial_communication_events_transaction(db: Session, lead_id: int) -> List[models.CommunicationEvent]:
     """
-    DB-First Transaction: Create initial timeline audit records for Welcome Email,
-    Welcome WhatsApp, and CRM Notification immediately upon fresh lead admission.
-    Guarantees the UI timeline never displays '0 Events'.
+    DB-First Transaction: Create the immediate CRM internal group notification
+    audit record upon fresh lead admission.
+
+    Welcome Email (3 minutes after ingestion) and Welcome WhatsApp (strictly after
+    SMTP email acceptance) are created by OnboardingWorkflow / EmailPacingScheduler
+    so recovery loops never send out-of-order customer messages at T+0.
     """
     db_lead = get_lead(db, lead_id)
     if not db_lead:
@@ -564,72 +571,8 @@ def create_initial_communication_events_transaction(db: Session, lead_id: int) -
 
     events = []
     from app.config import settings
-    from app.services.consent_service import evaluate_lead_consent
-    from app.services.meta_template_registry import MetaTemplateRegistry
 
-    outbound_enabled = getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False)
-
-    # 1. Welcome Email (Priority 2) — requires explicit email consent
-    if db_lead.email and outbound_enabled:
-        email_consent = evaluate_lead_consent(db, db_lead, "email", lead_id=lead_id)
-        if email_consent.allowed:
-            e_email = create_initial_communication_event(
-                db,
-                lead_id=lead_id,
-                channel="email",
-                message_type="WELCOME_EMAIL",
-                recipient=db_lead.email,
-                subject="Welcome to Analytics Avenue",
-                message=f"Welcome email queued for {db_lead.name or db_lead.email}",
-                delivery_status="QUEUED",
-                template_name="welcome_v2",
-                message_version="2.0",
-                priority=2,
-                queue_lane="CUSTOMER_EMAIL",
-            )
-            if e_email:
-                events.append(e_email)
-                db_lead.email_status = "QUEUED"
-
-    # 2. Welcome WhatsApp (Priority 1) — requires explicit WhatsApp consent
-    if db_lead.phone and outbound_enabled:
-        wa_consent = evaluate_lead_consent(db, db_lead, "whatsapp", lead_id=lead_id)
-        if wa_consent.allowed:
-            tmpl_name = (
-                getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
-                or "aa_freshlead_welcome_v1"
-            ).strip()
-            spec, tmpl_params = MetaTemplateRegistry.extract_parameters_for_template(tmpl_name, db_lead)
-
-            logger.info(
-                f"[lead_{lead_id}] GREETING_PARAMS_CREATED | event_id=None | lead_id={lead_id} | "
-                f"template={tmpl_name} | params={tmpl_params} | params_count={len(tmpl_params)}"
-            )
-
-            e_wa = create_initial_communication_event(
-                db,
-                lead_id=lead_id,
-                channel="whatsapp",
-                message_type="WELCOME_WHATSAPP",
-                recipient=db_lead.phone,
-                message=f"Welcome WhatsApp queued for {db_lead.name or db_lead.phone}",
-                delivery_status="QUEUED",
-                template_name=tmpl_name,
-                template_params=tmpl_params,
-                message_version="1.0",
-                priority=1,
-                queue_lane="CUSTOMER_WHATSAPP_META",
-            )
-            if e_wa:
-                events.append(e_wa)
-                db_lead.whatsapp_status = "QUEUED"
-                logger.info(
-                    f"[{e_wa.id}] GREETING_PARAMS_PERSISTED | event_id={e_wa.id} | lead_id={lead_id} | "
-                    f"template={tmpl_name} | params={e_wa.template_params} | params_count={len(e_wa.template_params) if e_wa.template_params else 0}"
-                )
-
-    # 3. CRM Group Notification (Priority 5)
-    from app.config import settings
+    # CRM Group Notification (Priority 5, immediate)
     testing_group = getattr(settings, "CRM_TESTING_GROUP_NAME", getattr(settings, "CRM_NEW_LEAD_GROUP", "Crm Testing"))
     e_crm = create_initial_communication_event(
         db,
@@ -2116,6 +2059,8 @@ def enqueue_lead_communication(
         attempts=0,
         next_eligible_send_at=next_eligible_send_at,
         expires_at=expires_at,
+        task_category="GREETING" if correlation_id.startswith("notif_greeting_") else "ONBOARDING",
+        transport="cloud_api" if correlation_id.startswith("notif_greeting_") else "baileys",
     )
     db.add(entry)
     db.commit()
@@ -2436,11 +2381,13 @@ def enqueue_email_pacing_task(
     lead_id: int,
     correlation_id: str,
     interval_minutes: int = 3,
+    anchor_time: Optional[datetime] = None,
 ) -> models.EmailPacingQueue:
     """
-    Atomically enqueue a fresh lead into email_pacing_queue with exact sequential interval calculation.
-    Scenario 1: 1 lead -> scheduled_send_at = NOW() + 3 min.
-    Scenario 2: 10 simultaneous leads -> 3m, 6m, 9m, 12m, ..., 30m.
+    Atomically enqueue a fresh lead into email_pacing_queue anchored to lead
+    creation/acceptance time (plus sequential pacing across queued leads).
+    Scenario 1: 1 lead -> scheduled_send_at = anchor_time + 3 min.
+    Scenario 2: N simultaneous leads -> 3m, 6m, 9m, ...
     Historical leads (historical_import=True) are marked SKIPPED_HISTORICAL immediately.
     """
     existing = db.query(models.EmailPacingQueue).filter(
@@ -2480,7 +2427,17 @@ def enqueue_email_pacing_task(
         db.refresh(entry)
         return entry
 
-    # Calculate sequential 3-minute pacing timestamp
+    # Anchor welcome email timing to ingestion time (first_seen_at / created_at), not notification finish time
+    if anchor_time is None and lead is not None:
+        anchor_time = getattr(lead, "first_seen_at", None) or getattr(lead, "created_at", None)
+    if anchor_time is not None:
+        if anchor_time.tzinfo is None:
+            anchor_time = anchor_time.replace(tzinfo=timezone.utc)
+        base_time = anchor_time
+    else:
+        base_time = now_utc
+
+    # Preserve sequential multi-lead pacing if an active task is already scheduled later than base_time
     last_task = (
         db.query(models.EmailPacingQueue)
         .filter(models.EmailPacingQueue.status.in_(["QUEUED", "SCHEDULED", "PROCESSING"]))
@@ -2488,7 +2445,6 @@ def enqueue_email_pacing_task(
         .first()
     )
 
-    base_time = now_utc
     if last_task and last_task.scheduled_send_at:
         last_sched = last_task.scheduled_send_at
         if last_sched.tzinfo is None:
@@ -2535,10 +2491,14 @@ def enqueue_email_pacing_task(
                 template_name="welcome_v2",
                 message_version="2.0",
                 priority=1,
+                scheduled_at=target_scheduled_at,
             ),
         )
     else:
-        existing_comm.delivery_status = "SCHEDULED"
+        if existing_comm.delivery_status not in ("SENT", "DELIVERED", "READ", "COMPLETED"):
+            existing_comm.delivery_status = "SCHEDULED"
+        if not getattr(existing_comm, "scheduled_at", None):
+            existing_comm.scheduled_at = target_scheduled_at
 
     db.commit()
     db.refresh(entry)
@@ -3267,7 +3227,7 @@ def cancel_all_lead_followup_sequences(
         db.query(models.LeadFollowupSchedule)
         .filter(
             models.LeadFollowupSchedule.lead_id == lead_id,
-            models.LeadFollowupSchedule.status.in_(["PENDING", "DEFERRED", "PROCESSING"]),
+            models.LeadFollowupSchedule.status.in_(["PENDING", "DEFERRED", "DEFERRED_WINDOW_CLOSED", "PROCESSING"]),
         )
         .update(
             {

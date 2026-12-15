@@ -423,6 +423,123 @@ class LeadCommunicationQueueService:
                     finally:
                         db.close()
 
+    def _handle_greeting_failure(
+        self,
+        db,
+        db_lead: models.Lead,
+        item: models.LeadCommunicationQueue,
+        lock_key: str,
+        *,
+        error_msg: str,
+        correlation_id: str,
+        is_permanent: bool = False,
+        cooldown_hours: int = 0,
+    ) -> bool:
+        """
+        Handle permanent, cooldown, or transient WhatsApp welcome failures without
+        affecting email completion state or causing duplicate email sends.
+        Returns True if terminal/finished (no immediate worker retry), False if re-queued for backoff retry.
+        """
+        from app.services.onboarding_workflow import WorkflowStage, log_workflow_event
+
+        fresh_item = db.query(models.LeadCommunicationQueue).filter(
+            models.LeadCommunicationQueue.id == item.id
+        ).first()
+        curr_attempts = fresh_item.attempts if fresh_item else (item.attempts or 1)
+        now_utc = datetime.now(tz=timezone.utc)
+
+        comm_ev = db.query(models.CommunicationEvent).filter(
+            models.CommunicationEvent.lead_id == db_lead.id,
+            models.CommunicationEvent.channel == "whatsapp",
+            models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
+        ).order_by(models.CommunicationEvent.created_at.desc()).first()
+
+        db_lead.welcome_whatsapp_sent = False
+        db_lead.workflow_attempts = max(db_lead.workflow_attempts or 0, curr_attempts)
+
+        if cooldown_hours > 0:
+            next_retry_at = now_utc + timedelta(hours=cooldown_hours)
+            if fresh_item:
+                fresh_item.status = "PENDING"
+                fresh_item.next_eligible_send_at = next_retry_at
+                fresh_item.last_error = error_msg
+            db_lead.whatsapp_status = "RETRY_QUEUED"
+            db_lead.workflow_last_error = error_msg
+            db_lead.workflow_next_retry_at = next_retry_at
+            if comm_ev:
+                comm_ev.delivery_status = "RETRY_QUEUED"
+                comm_ev.whatsapp_status = "RETRY_QUEUED"
+                comm_ev.retry_count = curr_attempts
+                comm_ev.failure_reason = error_msg
+            db.commit()
+            log_workflow_event(
+                "GREETING_META_COOLDOWN_RETRY",
+                lead_id=db_lead.id,
+                workflow_stage=getattr(db_lead, "workflow_stage", WorkflowStage.WELCOME_WHATSAPP_SCHEDULED.value),
+                scheduled_time=next_retry_at,
+                attempt_count=curr_attempts,
+                channel="whatsapp",
+                delivery_status="RETRY_QUEUED",
+                failure_reason=error_msg,
+                request_id=correlation_id,
+            )
+            DBLockManager.release_job_lock(db, lock_key)
+            return False
+
+        if not is_permanent and curr_attempts < self.max_attempts:
+            backoff_secs = 30 * (2 ** max(0, curr_attempts - 1))
+            next_retry_at = now_utc + timedelta(seconds=backoff_secs)
+            if fresh_item:
+                fresh_item.status = "PENDING"
+                fresh_item.next_eligible_send_at = next_retry_at
+                fresh_item.last_error = error_msg
+            db_lead.whatsapp_status = "RETRY_QUEUED"
+            db_lead.workflow_last_error = error_msg
+            db_lead.workflow_next_retry_at = next_retry_at
+            if comm_ev:
+                comm_ev.delivery_status = "RETRY_QUEUED"
+                comm_ev.whatsapp_status = "RETRY_QUEUED"
+                comm_ev.retry_count = curr_attempts
+                comm_ev.failure_reason = error_msg
+            db.commit()
+            log_workflow_event(
+                "GREETING_META_RETRY_SCHEDULED",
+                lead_id=db_lead.id,
+                workflow_stage=getattr(db_lead, "workflow_stage", WorkflowStage.WELCOME_WHATSAPP_SCHEDULED.value),
+                scheduled_time=next_retry_at,
+                attempt_count=curr_attempts,
+                channel="whatsapp",
+                delivery_status="RETRY_QUEUED",
+                failure_reason=error_msg,
+                request_id=correlation_id,
+            )
+            DBLockManager.release_job_lock(db, lock_key)
+            return False
+
+        # Permanent error or max retries exceeded -> FAILED
+        db_lead.whatsapp_status = "FAILED"
+        db_lead.workflow_last_error = error_msg
+        db_lead.workflow_next_retry_at = None
+        if comm_ev:
+            comm_ev.delivery_status = "FAILED"
+            comm_ev.whatsapp_status = "FAILED"
+            comm_ev.retry_count = curr_attempts
+            comm_ev.failure_reason = error_msg
+        db.commit()
+        crud.update_communication_queue_status(db, item.id, status="FAILED", error=error_msg)
+        log_workflow_event(
+            "GREETING_META_PERMANENT_FAILURE" if is_permanent else "GREETING_META_MAX_RETRIES_FAILED",
+            lead_id=db_lead.id,
+            workflow_stage=getattr(db_lead, "workflow_stage", WorkflowStage.WELCOME_WHATSAPP_SCHEDULED.value),
+            attempt_count=curr_attempts,
+            channel="whatsapp",
+            delivery_status="FAILED",
+            failure_reason=error_msg,
+            request_id=correlation_id,
+        )
+        DBLockManager.release_job_lock(db, lock_key)
+        return True
+
     async def _process_queue_item(self, item: models.LeadCommunicationQueue, worker_id: str = "worker_01") -> bool:
         """
         Process a single queued lead item end-to-end with Post-Send Safety.
@@ -650,8 +767,93 @@ class LeadCommunicationQueueService:
                         DBLockManager.release_job_lock(db, lock_key)
                         return True
 
-                    if db_lead.welcome_whatsapp_sent:
+                    from app.services.onboarding_workflow import OnboardingWorkflow, WorkflowStage, log_workflow_event
+
+                    if getattr(db_lead, "historical_import", False):
+                        crud.update_communication_queue_status(db, item.id, status="COMPLETED", error="historical_import")
+                        DBLockManager.release_job_lock(db, lock_key)
+                        return True
+
+                    # Check sequential email gate before any Meta WhatsApp send
+                    email_blocked, email_block_reason = OnboardingWorkflow._is_email_stage_blocking_whatsapp(db, db_lead)
+                    if email_blocked:
+                        if "failed" in email_block_reason or "dead_letter" in email_block_reason:
+                            crud.update_communication_queue_status(db, item.id, status="BLOCKED", error=email_block_reason)
+                            db_lead.whatsapp_status = "BLOCKED"
+                            db_lead.workflow_last_error = f"whatsapp_blocked:{email_block_reason}"
+                            comm_block = db.query(models.CommunicationEvent).filter(
+                                models.CommunicationEvent.lead_id == lead_id,
+                                models.CommunicationEvent.channel == "whatsapp",
+                                models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
+                            ).order_by(models.CommunicationEvent.created_at.desc()).first()
+                            if comm_block and comm_block.delivery_status not in ("SENT", "DELIVERED", "READ"):
+                                comm_block.delivery_status = "BLOCKED"
+                                comm_block.whatsapp_status = "BLOCKED"
+                                comm_block.failure_reason = email_block_reason
+                            db.commit()
+                            log_workflow_event(
+                                "GREETING_BLOCKED_BY_FAILED_EMAIL",
+                                lead_id=lead_id,
+                                workflow_stage=getattr(db_lead, "workflow_stage", WorkflowStage.CRM_RECEIVED.value),
+                                channel="whatsapp",
+                                delivery_status="BLOCKED",
+                                failure_reason=email_block_reason,
+                                request_id=correlation_id,
+                            )
+                            DBLockManager.release_job_lock(db, lock_key)
+                            return False
+                        else:
+                            # Waiting for 3-minute email completion; defer without consuming failure attempt
+                            fresh_q = db.query(models.LeadCommunicationQueue).filter(
+                                models.LeadCommunicationQueue.id == item.id
+                            ).first()
+                            if fresh_q:
+                                fresh_q.status = "PENDING"
+                                fresh_q.attempts = max(0, (fresh_q.attempts or 1) - 1)
+                                fresh_q.next_eligible_send_at = datetime.now(tz=timezone.utc) + timedelta(seconds=30)
+                                db.commit()
+                            log_workflow_event(
+                                "GREETING_WAITING_FOR_EMAIL_COMPLETION",
+                                lead_id=lead_id,
+                                workflow_stage=getattr(db_lead, "workflow_stage", WorkflowStage.CRM_RECEIVED.value),
+                                scheduled_time=fresh_q.next_eligible_send_at if fresh_q else None,
+                                channel="whatsapp",
+                                delivery_status="PENDING",
+                                failure_reason=email_block_reason,
+                                request_id=correlation_id,
+                            )
+                            DBLockManager.release_job_lock(db, lock_key)
+                            return False
+
+                    # Full duplicate check (lead flag + existing SENT/DELIVERED/READ or WAMID CommunicationEvent)
+                    existing_sent_wa = (
+                        db.query(models.CommunicationEvent)
+                        .filter(
+                            models.CommunicationEvent.lead_id == lead_id,
+                            models.CommunicationEvent.channel == "whatsapp",
+                            models.CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "template"]),
+                        )
+                        .order_by(models.CommunicationEvent.id.desc())
+                        .all()
+                    )
+                    already_sent_ev = next(
+                        (
+                            ev for ev in existing_sent_wa
+                            if ev.wamid is not None or str(ev.delivery_status or "").upper() in ("SENT", "DELIVERED", "READ", "COMPLETED")
+                        ),
+                        None,
+                    )
+                    if db_lead.welcome_whatsapp_sent or already_sent_ev is not None:
                         crud.update_communication_queue_status(db, item.id, status="COMPLETED")
+                        OnboardingWorkflow.on_welcome_whatsapp_accepted(
+                            db,
+                            db_lead,
+                            wamid=already_sent_ev.wamid if already_sent_ev else None,
+                            provider_status=(already_sent_ev.provider_status if already_sent_ev and already_sent_ev.provider_status else "accepted"),
+                            attempt_count=item.attempts or 1,
+                            request_id=correlation_id,
+                        )
+                        db.commit()
                         logger.info(f"GREETING_SKIPPED_ALREADY_SENT | lead_id={lead_id} | correlation_id={correlation_id}")
                         DBLockManager.release_job_lock(db, lock_key)
                         return True
@@ -662,9 +864,24 @@ class LeadCommunicationQueueService:
 
                     consent_res = evaluate_lead_consent(db, db_lead, "whatsapp", lead_id=lead_id)
                     if not consent_res.allowed:
+                        supp_status = "OPTED_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"
+                        db_lead.whatsapp_status = supp_status
+                        comm_supp = db.query(models.CommunicationEvent).filter(
+                            models.CommunicationEvent.lead_id == lead_id,
+                            models.CommunicationEvent.channel == "whatsapp",
+                            models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
+                        ).order_by(models.CommunicationEvent.created_at.desc()).first()
+                        if comm_supp and comm_supp.delivery_status not in ("SENT", "DELIVERED", "READ"):
+                            comm_supp.delivery_status = supp_status
+                            comm_supp.whatsapp_status = supp_status
+                            comm_supp.failure_reason = consent_res.reason
                         crud.update_communication_queue_status(
                             db, item.id, status="COMPLETED", error=f"suppressed:{consent_res.reason}"
                         )
+                        OnboardingWorkflow.on_followups_stopped_or_completed(
+                            db, db_lead, reason=consent_res.reason, channel="whatsapp", request_id=correlation_id
+                        )
+                        db.commit()
                         logger.info(
                             f"GREETING_SUPPRESSED_BY_CONSENT | lead_id={lead_id} | "
                             f"correlation_id={correlation_id} | reason={consent_res.reason}"
@@ -672,18 +889,19 @@ class LeadCommunicationQueueService:
                         DBLockManager.release_job_lock(db, lock_key)
                         return True
 
-                    if getattr(db_lead, "handoff_active", False) or str(db_lead.status or "").strip().lower() in (
-                        "won", "lost", "enrolled", "not interested", "dropped", "payment received", "completed", "inactive"
-                    ):
+                    if OnboardingWorkflow.is_closed_or_handoff(db_lead):
                         crud.update_communication_queue_status(
                             db, item.id, status="COMPLETED", error="suppressed:handoff_or_closed_status"
                         )
+                        OnboardingWorkflow.on_followups_stopped_or_completed(
+                            db, db_lead, reason="closed_or_handoff", channel="whatsapp", request_id=correlation_id
+                        )
+                        db.commit()
                         DBLockManager.release_job_lock(db, lock_key)
                         return True
 
                     from app.utils.comm_utils import normalize_phone
                     from app.services.whatsapp_client import (
-                        get_whatsapp_client,
                         MetaCloudAPIError,
                         MetaRecipientNotAllowlistedError,
                         MetaTemplateNotFoundError,
@@ -797,6 +1015,11 @@ class LeadCommunicationQueueService:
                             return True
 
                         wamid = meta_res.get("wamid") if isinstance(meta_res, dict) else getattr(meta_res, "wamid", None)
+                        prov_status = (
+                            meta_res.get("status", "accepted")
+                            if isinstance(meta_res, dict)
+                            else (getattr(meta_res, "status", None) or "accepted")
+                        )
                         now_sent = datetime.now(tz=timezone.utc)
                         db_lead.welcome_whatsapp_sent = True
                         db_lead.welcome_sent_at = now_sent
@@ -805,7 +1028,7 @@ class LeadCommunicationQueueService:
                         db_lead.whatsapp_status = "SENT"
                         db_lead.conversation_state = "WAITING_FOR_CANDIDATE_REPLY"
 
-                        # Update CommunicationEvent
+                        # Update CommunicationEvent as SENT (accepted by Meta; DELIVERED arrives strictly via webhook)
                         comm_ev = db.query(models.CommunicationEvent).filter(
                             models.CommunicationEvent.lead_id == lead_id,
                             models.CommunicationEvent.channel == "whatsapp",
@@ -814,8 +1037,10 @@ class LeadCommunicationQueueService:
                         if comm_ev:
                             comm_ev.delivery_status = "SENT"
                             comm_ev.whatsapp_status = "SENT"
+                            comm_ev.provider_status = prov_status
                             comm_ev.wamid = wamid
                             comm_ev.sent_at = now_sent
+                            comm_ev.failure_reason = None
                             comm_ev.template_name = tmpl_name
                             comm_ev.template_params = dispatch_payload.template_params
                             if wamid:
@@ -825,6 +1050,15 @@ class LeadCommunicationQueueService:
                                 comm_ev.message = _build_greeting_whatsapp(db_lead.name, lead_id, getattr(db_lead, "source", ""))
                             except Exception:
                                 pass
+
+                        OnboardingWorkflow.on_welcome_whatsapp_accepted(
+                            db,
+                            db_lead,
+                            wamid=wamid,
+                            provider_status=prov_status,
+                            attempt_count=item.attempts or 1,
+                            request_id=correlation_id,
+                        )
                         db.commit()
                         # Initial follow-ups are strictly scheduled upon confirmed DELIVERED webhook, not HTTP 200
 
@@ -871,89 +1105,41 @@ class LeadCommunicationQueueService:
                         )
                         return True
 
-                    except MetaRecipientNotAllowlistedError as allow_err:
-                        logger.error(
-                            f"GREETING_META_PERMANENT_FAILURE | lead_id={lead_id} | correlation_id={correlation_id} | "
-                            f"reason=RECIPIENT_NOT_ALLOWED | code=131030 | status_code={allow_err.status_code} | error={allow_err}"
+                    except MetaRecipientNotAllowlistedError:
+                        return self._handle_greeting_failure(
+                            db, db_lead, item, lock_key,
+                            error_msg="RECIPIENT_NOT_ALLOWED (131030)",
+                            correlation_id=correlation_id,
+                            is_permanent=True,
                         )
-                        db_lead.welcome_whatsapp_sent = False
-                        db_lead.whatsapp_status = "FAILED"
-                        comm_ev = db.query(models.CommunicationEvent).filter(
-                            models.CommunicationEvent.lead_id == lead_id,
-                            models.CommunicationEvent.channel == "whatsapp",
-                            models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
-                        ).order_by(models.CommunicationEvent.created_at.desc()).first()
-                        if comm_ev:
-                            comm_ev.delivery_status = "FAILED"
-                            comm_ev.whatsapp_status = "FAILED"
-                            comm_ev.failure_reason = "RECIPIENT_NOT_ALLOWED (131030)"
-                        db.commit()
-                        crud.update_communication_queue_status(db, item.id, status="FAILED", error="RECIPIENT_NOT_ALLOWED (131030)")
-                        DBLockManager.release_job_lock(db, lock_key)
-                        return True
-                    except MetaTemplateNotFoundError as tmpl_err:
-                        logger.error(
-                            f"GREETING_META_PERMANENT_FAILURE | lead_id={lead_id} | correlation_id={correlation_id} | "
-                            f"reason=TEMPLATE_NOT_FOUND | code=132001 | status_code={tmpl_err.status_code} | error={tmpl_err}"
+                    except MetaTemplateNotFoundError:
+                        return self._handle_greeting_failure(
+                            db, db_lead, item, lock_key,
+                            error_msg="TEMPLATE_NOT_FOUND (132001)",
+                            correlation_id=correlation_id,
+                            is_permanent=True,
                         )
-                        db_lead.welcome_whatsapp_sent = False
-                        db_lead.whatsapp_status = "FAILED"
-                        comm_ev = db.query(models.CommunicationEvent).filter(
-                            models.CommunicationEvent.lead_id == lead_id,
-                            models.CommunicationEvent.channel == "whatsapp",
-                            models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
-                        ).order_by(models.CommunicationEvent.created_at.desc()).first()
-                        if comm_ev:
-                            comm_ev.delivery_status = "FAILED"
-                            comm_ev.whatsapp_status = "FAILED"
-                            comm_ev.failure_reason = "TEMPLATE_NOT_FOUND (132001)"
-                        db.commit()
-                        crud.update_communication_queue_status(db, item.id, status="FAILED", error="TEMPLATE_NOT_FOUND (132001)")
-                        DBLockManager.release_job_lock(db, lock_key)
-                        return True
                     except MetaCloudAPIError as meta_err:
                         err_code = meta_err.error_data.get("error", {}).get("code")
-                        is_perm = err_code in (131030, 132001)
-                        log_tag = "GREETING_META_PERMANENT_FAILURE" if is_perm else "GREETING_META_RETRYABLE_FAILURE"
-                        logger.error(
-                            f"{log_tag} | lead_id={lead_id} | correlation_id={correlation_id} | "
-                            f"status_code={meta_err.status_code} | code={err_code} | error={meta_err}"
+                        from app.services.provider_error_classifier import MetaErrorClassifier
+                        classified = MetaErrorClassifier.classify(err_code or meta_err.status_code, message=str(meta_err))
+                        explicit_perm = err_code in (131030, 132001, 132000, 131026, 131051)
+                        http_transient = getattr(meta_err, "status_code", 0) in (429, 500, 502, 503, 504)
+                        is_perm = explicit_perm or (not classified.is_retryable and not http_transient)
+                        return self._handle_greeting_failure(
+                            db, db_lead, item, lock_key,
+                            error_msg=str(meta_err),
+                            correlation_id=correlation_id,
+                            is_permanent=is_perm and err_code != 131049,
+                            cooldown_hours=24 if err_code == 131049 else 0,
                         )
-                        db_lead.welcome_whatsapp_sent = False
-                        db_lead.whatsapp_status = "FAILED"
-                        comm_ev = db.query(models.CommunicationEvent).filter(
-                            models.CommunicationEvent.lead_id == lead_id,
-                            models.CommunicationEvent.channel == "whatsapp",
-                            models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
-                        ).order_by(models.CommunicationEvent.created_at.desc()).first()
-                        if comm_ev:
-                            comm_ev.delivery_status = "FAILED"
-                            comm_ev.whatsapp_status = "FAILED"
-                            comm_ev.failure_reason = str(meta_err)
-                        db.commit()
-                        crud.update_communication_queue_status(db, item.id, status="FAILED", error=str(meta_err))
-                        DBLockManager.release_job_lock(db, lock_key)
-                        return True
                     except Exception as send_err:
-                        logger.error(
-                            f"GREETING_META_RETRYABLE_FAILURE | lead_id={lead_id} | correlation_id={correlation_id} | "
-                            f"error={send_err}"
+                        return self._handle_greeting_failure(
+                            db, db_lead, item, lock_key,
+                            error_msg=str(send_err),
+                            correlation_id=correlation_id,
+                            is_permanent=False,
                         )
-                        db_lead.welcome_whatsapp_sent = False
-                        db_lead.whatsapp_status = "FAILED"
-                        comm_ev = db.query(models.CommunicationEvent).filter(
-                            models.CommunicationEvent.lead_id == lead_id,
-                            models.CommunicationEvent.channel == "whatsapp",
-                            models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
-                        ).order_by(models.CommunicationEvent.created_at.desc()).first()
-                        if comm_ev:
-                            comm_ev.delivery_status = "FAILED"
-                            comm_ev.whatsapp_status = "FAILED"
-                            comm_ev.failure_reason = str(send_err)
-                        db.commit()
-                        crud.update_communication_queue_status(db, item.id, status="FAILED", error=str(send_err))
-                        DBLockManager.release_job_lock(db, lock_key)
-                        return True
                 finally:
                     db.close()
 

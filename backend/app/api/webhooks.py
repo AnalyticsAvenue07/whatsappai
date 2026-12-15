@@ -335,18 +335,10 @@ async def _run_lead_created_tasks(
     request_id: Optional[str] = None,
 ) -> None:
     """
-    Run all three lead_created actions SIMULTANEOUSLY using asyncio.gather().
-
-    Tasks:
-      1. CRM group notification  → Crm Testing group
-      2. Greeting WhatsApp       → lead's personal phone
-      3. Greeting email          → lead's personal email
-
-    Rules:
-      - A fresh DB session is created inside this task (NOT inherited from request).
-      - Failure of any one task does NOT stop the others.
-      - Each task checks idempotency flags before sending.
-      - All tasks log with structured keys for observability.
+    Sequential fallback runner when COMMUNICATION_QUEUE_ENABLED=False:
+      1. Send internal CRM notification to Crm Testing immediately.
+      2. Enroll lead in EmailPacingScheduler (T_ingest + 3 minutes).
+      3. Only allow WhatsApp welcome if email is inapplicable/suppressed (never before email succeeds).
     """
     timestamp = datetime.now(tz=timezone.utc).isoformat()
     logger.info(
@@ -354,36 +346,30 @@ async def _run_lead_created_tasks(
         f"lead_id={lead.lead_id} | "
         f"event={lead.event_type} | "
         f"db_id={db_lead_id} | "
-        f"tasks=crm_notification+greeting_whatsapp+greeting_email | "
+        f"tasks=crm_notification+sequential_onboarding | "
         f"timestamp={timestamp}"
     )
 
-    # Run all three concurrently — failures are caught inside each coroutine
-    results = await asyncio.gather(
-        _task_crm_notification(lead, db_lead_id, "created", telecrm_svc, request_id),
-        _task_greeting_whatsapp(lead, db_lead_id, request_id),
-        _task_greeting_email(lead, db_lead_id, request_id),
-        return_exceptions=True,
-    )
-
-    # Log any unexpected exceptions that leaked through gather
-    task_names = ["crm_notification", "greeting_whatsapp", "greeting_email"]
-    all_ok = True
-    for name, result in zip(task_names, results):
-        if isinstance(result, Exception):
-            all_ok = False
-            logger.error(
-                f"BACKGROUND_TASK_FAILED | "
-                f"task={name} | "
-                f"lead_id={lead.lead_id} | "
-                f"error={result!r} | "
-                f"timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+    db = _get_fresh_db()
+    try:
+        db_lead = crud.get_lead(db, db_lead_id)
+        if db_lead and not getattr(db_lead, "historical_import", False):
+            from app.services.onboarding_workflow import OnboardingWorkflow
+            OnboardingWorkflow.start_lead_onboarding(
+                db,
+                db_lead,
+                raw_payload=lead.raw_payload,
+                request_id=request_id,
+                trigger_source="telecrm_webhook_fallback",
             )
+    except Exception:
+        logger.error(f"FALLBACK_WORKFLOW_START_ERROR | lead_id={lead.lead_id}\n{traceback.format_exc()}")
+    finally:
+        db.close()
 
-    status_tag = "BACKGROUND_TASK_COMPLETED" if all_ok else "BACKGROUND_TASK_PARTIALLY_COMPLETED"
+    await _task_crm_notification(lead, db_lead_id, "created", telecrm_svc, request_id)
     logger.info(
-        f"{status_tag} | "
-        f"lead_id={lead.lead_id} | "
+        f"BACKGROUND_TASK_COMPLETED | lead_id={lead.lead_id} | "
         f"timestamp={datetime.now(tz=timezone.utc).isoformat()}"
     )
 
@@ -491,7 +477,33 @@ async def _task_crm_notification(
             )
             return
 
-        # ── Send CRM notification ────────────────────────────────────────
+        # For new leads queued in LeadGroupNotificationQueue, prefer durable LeadNotificationScheduler
+        if notif_type == CRMNotificationType.NEW_LEAD:
+            pending_nq = (
+                db.query(models.LeadGroupNotificationQueue)
+                .filter(
+                    models.LeadGroupNotificationQueue.lead_id == db_lead_id,
+                    models.LeadGroupNotificationQueue.status == "PENDING",
+                )
+                .order_by(models.LeadGroupNotificationQueue.id.desc())
+                .first()
+            )
+            if pending_nq:
+                from app.services.lead_notification_scheduler import get_lead_notification_scheduler
+                dispatched_ok = await get_lead_notification_scheduler().dispatch_for_lead_now(db_lead_id)
+                if dispatched_ok:
+                    notif_record = (
+                        db.query(models.Notification)
+                        .filter(models.Notification.type == lead.event_type)
+                        .order_by(models.Notification.created_at.desc())
+                        .first()
+                    )
+                    if notif_record and not notif_record.sent_to_whatsapp:
+                        crud.update_notification_whatsapp_status(db, notif_record.id)
+                    _webhook_health["last_successful_crm_notification"] = datetime.now(tz=timezone.utc).isoformat()
+                return
+
+        # ── Fallback / update CRM notification ────────────────────────────
         try:
             success = await telecrm_svc.send_whatsapp_notification(lead, request_id=request_id)
             if success:
@@ -1032,16 +1044,19 @@ async def telecrm_webhook(
     _webhook_health["last_lead_id"] = lead.lead_id
 
     # ------------------------------------------------------------------ #
-    # 6. Persist / update lead in database (request-scoped session)       #
+    # 6. Persist / update lead in database (with concurrent webhook lock) #
     # ------------------------------------------------------------------ #
+    from sqlalchemy.exc import IntegrityError
+    from app.utils.lock_manager import DBLockManager
+
+    ingest_lock_key = f"telecrm_ingest_{lead.lead_id}"
+    ingest_locked = await DBLockManager.acquire_job_lock(
+        db, ingest_lock_key, ttl_seconds=60, timeout_seconds=5
+    )
     try:
         existing_lead = crud.get_lead_by_external_id(db, lead.lead_id)
 
         if not existing_lead:
-            # GAP-1: Check if initial sync is still in progress.
-            # Leads arriving during the initial sync window are treated as historical
-            # (communication_pending=False, historical_import=True) to prevent accidental
-            # automated outreach to pre-existing contacts.
             _sync_db = _get_fresh_db()
             try:
                 sync_state = crud.get_sync_state(_sync_db)
@@ -1051,71 +1066,70 @@ async def telecrm_webhook(
             finally:
                 _sync_db.close()
 
-            if not _is_live_mode:
-                # Initial sync or INITIAL_IMPORT_LOCK in progress — treat as historical
-                lead_create = schemas.LeadCreate(
-                    lead_id=lead.lead_id,
-                    name=lead.name or None,
-                    phone=lead.phone or None,
-                    email=lead.email or None,
-                    status=lead.status or "new",
-                    source=lead.source or "telecrm",
-                    data=lead.to_dict(),
-                )
-                db_lead = crud.create_historical_lead(db, lead_create)
-                db_action = "created_historical"
-                logger.info(
-                    "LEAD_CREATED_HISTORICAL_VIA_WEBHOOK | "
-                    f"db_id={db_lead.id} | lead_id={lead.lead_id} | "
-                    f"phone={mask_phone(lead.phone) if lead.phone else None} | "
-                    f"reason=sync_or_lock_in_progress | lock_state={_lock_state} | "
-                    f"timestamp={datetime.now(tz=timezone.utc).isoformat()}"
-                )
-            else:
-                # Sync completed — this is a genuinely new live lead
-                lead_create = schemas.LeadCreate(
-                    lead_id=lead.lead_id,
-                    name=lead.name or None,
-                    phone=lead.phone or None,
-                    email=lead.email or None,
-                    status=lead.status or "new",
-                    source=lead.source or "telecrm",
-                    data=lead.to_dict(),
-                )
-                db_lead = crud.create_lead(db, lead_create)
-                db_action = "created"
-                if not getattr(db_lead, "historical_import", False):
-                    from app.services.consent_service import ConsentService
-                    ConsentService.sync_explicit_consent_from_payload(db, db_lead, lead.raw_payload)
-                    try:
-                        ConsentService.create_consent_capture_link(db, db_lead.id)
-                    except Exception as link_err:
-                        logger.warning(f"[{request_id}] CONSENT_LINK_CREATE_WARN | lead_id={db_lead.id} | err={link_err}")
-                logger.info(
-                    "LEAD_CREATED_DB | "
-                    f"db_id={db_lead.id} | "
-                    f"lead_id={lead.lead_id} | "
-                    f"phone={mask_phone(lead.phone) if lead.phone else None} | "
-                    f"email={mask_email(lead.email) if lead.email else None} | "
-                    f"event_type={lead.event_type} | "
-                    f"timestamp={datetime.now(tz=timezone.utc).isoformat()}"
-                )
-
-            # Create notification record
-            notification = schemas.NotificationBase(
-                type=lead.event_type,
-                title=f"New Lead: {lead.name or lead.lead_id}",
-                message=(
-                    f"TeleCRM event '{lead.event_type}' — "
-                    f"Lead {lead.name or lead.lead_id} "
-                    f"({'phone: ' + lead.phone if lead.phone else 'no phone'})"
-                ),
+            lead_create = schemas.LeadCreate(
+                lead_id=lead.lead_id,
+                name=lead.name or None,
+                phone=lead.phone or None,
+                email=lead.email or None,
+                status=lead.status or "new",
+                source=lead.source or "telecrm",
                 data=lead.to_dict(),
             )
-            crud.create_notification(db, notification)
+            try:
+                if not _is_live_mode:
+                    db_lead = crud.create_historical_lead(db, lead_create)
+                    db_action = "created_historical"
+                    logger.info(
+                        "LEAD_CREATED_HISTORICAL_VIA_WEBHOOK | "
+                        f"db_id={db_lead.id} | lead_id={lead.lead_id} | "
+                        f"phone={mask_phone(lead.phone) if lead.phone else None} | "
+                        f"reason=sync_or_lock_in_progress | lock_state={_lock_state} | "
+                        f"timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+                    )
+                else:
+                    db_lead = crud.create_lead(db, lead_create)
+                    db_action = "created"
+                    if not getattr(db_lead, "historical_import", False):
+                        from app.services.consent_service import ConsentService
+                        ConsentService.sync_explicit_consent_from_payload(db, db_lead, lead.raw_payload)
+                        try:
+                            ConsentService.create_consent_capture_link(db, db_lead.id)
+                        except Exception as link_err:
+                            logger.warning(f"[{request_id}] CONSENT_LINK_CREATE_WARN | lead_id={db_lead.id} | err={link_err}")
+                    logger.info(
+                        "LEAD_CREATED_DB | "
+                        f"db_id={db_lead.id} | "
+                        f"lead_id={lead.lead_id} | "
+                        f"phone={mask_phone(lead.phone) if lead.phone else None} | "
+                        f"email={mask_email(lead.email) if lead.email else None} | "
+                        f"event_type={lead.event_type} | "
+                        f"timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+                    )
 
+                notification = schemas.NotificationBase(
+                    type=lead.event_type,
+                    title=f"New Lead: {lead.name or lead.lead_id}",
+                    message=(
+                        f"TeleCRM event '{lead.event_type}' — "
+                        f"Lead {lead.name or lead.lead_id} "
+                        f"({'phone: ' + lead.phone if lead.phone else 'no phone'})"
+                    ),
+                    data=lead.to_dict(),
+                )
+                crud.create_notification(db, notification)
+            except IntegrityError:
+                db.rollback()
+                existing_lead = crud.get_lead_by_external_id(db, lead.lead_id)
+                if not existing_lead:
+                    raise
+                db_lead = existing_lead
+                db_action = "updated"
+                logger.info(
+                    "LEAD_CONCURRENT_WEBHOOK_DEDUPED | "
+                    f"db_id={db_lead.id} | lead_id={lead.lead_id} | request_id={request_id}"
+                )
         else:
-            # --- Update existing lead ---
+            # --- Update existing lead (prevents duplicate creation & duplicate onboarding) ---
             update_fields: Dict[str, Any] = {}
             if lead.name:
                 update_fields["name"] = lead.name
@@ -1150,6 +1164,9 @@ async def telecrm_webhook(
             "reason": "database_failure",
             "lead_id": lead.lead_id,
         }
+    finally:
+        if ingest_locked:
+            DBLockManager.release_job_lock(db, ingest_lock_key)
 
     # ------------------------------------------------------------------ #
     # 7. Dispatch background tasks                                        #
@@ -1170,98 +1187,42 @@ async def telecrm_webhook(
     db_lead_id = db_lead.id  # capture ID before session potentially closes
 
     if lead.event_type == "lead_created":
-        if settings.COMMUNICATION_QUEUE_ENABLED:
-            # Only enqueue live (non-historical) leads for automated outreach.
-            # Historical leads created during initial sync must never receive
-            # automated greetings, emails or campaigns (GAP-1 enforcement).
-            if db_action == "created_historical":
-                logger.info(
-                    "COMMUNICATION_QUEUE_SKIPPED_HISTORICAL | "
-                    f"lead_id={lead.lead_id} | db_id={db_lead_id} | "
-                    f"reason=initial_sync_in_progress"
-                )
-            else:
-                import random
-                from datetime import timedelta
-                from app.services.lead_communication_queue import get_lead_comm_queue_service
-                from app.database import SessionLocal as _SL
-                from app import models as _m
-
-                # SCHED-1: Calculate persistent pacing timestamp at enqueue time
-                _eq_db = _SL()
-                _db_eligible = None
-                try:
-                    _last_completed = (
-                        _eq_db.query(_m.LeadCommunicationQueue)
-                        .filter(_m.LeadCommunicationQueue.status.in_(["COMPLETED", "PROCESSING"]))
-                        .order_by(_m.LeadCommunicationQueue.completed_at.desc())
-                        .first()
-                    )
-                    _pending_count = (
-                        _eq_db.query(_m.LeadCommunicationQueue)
-                        .filter(_m.LeadCommunicationQueue.status == "PENDING")
-                        .count()
-                    )
-                    if _last_completed or _pending_count > 0:
-                        _delay = random.uniform(
-                            max(0, settings.COMMUNICATION_DELAY_MIN),
-                            max(0, settings.COMMUNICATION_DELAY_MAX),
-                        )
-                        _base = (
-                            _last_completed.completed_at
-                            if _last_completed and _last_completed.completed_at
-                            else datetime.now(tz=timezone.utc)
-                        )
-                        _db_eligible = _base + timedelta(seconds=_delay)
-                finally:
-                    _eq_db.close()
-
-                from app.services.consent_service import evaluate_lead_consent
-                wa_ok = evaluate_lead_consent(db, db_lead, "whatsapp", lead_id=db_lead_id).allowed
-                em_ok = evaluate_lead_consent(db, db_lead, "email", lead_id=db_lead_id).allowed
-
-                if em_ok:
-                    try:
-                        from app.services.email_pacing_scheduler import get_email_pacing_scheduler
-                        get_email_pacing_scheduler().enqueue_lead(db_lead_id, request_id)
-                    except Exception as email_sched_err:
-                        logger.error(f"[{request_id}] EMAIL_PACING_ENQUEUE_ERROR | lead_id={lead.lead_id} | error={email_sched_err}")
-
-                if wa_ok or em_ok:
-                    # Fire immediate internal CRM group notification cleanly (idempotent via notification_sent)
-                    background_tasks.add_task(
-                        _task_crm_notification,
-                        lead,
-                        db_lead_id,
-                        db_action,
-                        telecrm_svc,
-                        request_id,
-                    )
-                    get_lead_comm_queue_service().enqueue_lead(
-                        db_lead_id, request_id,
-                        next_eligible_send_at=_db_eligible,
-                    )
-                    logger.info(
-                        "COMMUNICATION_QUEUE_ENQUEUED | "
-                        f"lead_id={lead.lead_id} | db_id={db_lead_id} | "
-                        f"next_eligible_send_at={_db_eligible.isoformat() if _db_eligible else 'immediate'} | "
-                        f"request_id={request_id}"
-                    )
-                else:
-                    # Keep internal CRM group notification active without creating candidate outbound queues
-                    background_tasks.add_task(
-                        _task_crm_notification,
-                        lead,
-                        db_lead_id,
-                        db_action,
-                        telecrm_svc,
-                        request_id,
-                    )
-                    logger.info(
-                        "COMMUNICATION_QUEUE_SKIPPED_NO_CONSENT | "
-                        f"lead_id={lead.lead_id} | db_id={db_lead_id} | "
-                        f"crm_notification_triggered=True | request_id={request_id}"
-                    )
+        if db_action == "created_historical" or getattr(db_lead, "historical_import", False):
+            logger.info(
+                "COMMUNICATION_QUEUE_SKIPPED_HISTORICAL | "
+                f"lead_id={lead.lead_id} | db_id={db_lead_id} | "
+                f"reason=initial_sync_in_progress"
+            )
+        elif db_action == "updated":
+            logger.info(
+                "DUPLICATE_LEAD_CREATED_WEBHOOK_IGNORED | "
+                f"lead_id={lead.lead_id} | db_id={db_lead_id} | "
+                f"reason=lead_already_exists | request_id={request_id}"
+            )
+        elif settings.COMMUNICATION_QUEUE_ENABLED:
+            from app.services.onboarding_workflow import OnboardingWorkflow
+            onb_res = OnboardingWorkflow.start_lead_onboarding(
+                db,
+                db_lead,
+                raw_payload=lead.raw_payload,
+                request_id=request_id,
+                trigger_source="telecrm_webhook",
+            )
+            # Fire immediate internal CRM group notification cleanly (idempotent & lock-guarded)
+            background_tasks.add_task(
+                _task_crm_notification,
+                lead,
+                db_lead_id,
+                db_action,
+                telecrm_svc,
+                request_id,
+            )
+            logger.info(
+                "SEQUENTIAL_ONBOARDING_STARTED | "
+                f"lead_id={lead.lead_id} | db_id={db_lead_id} | "
+                f"stage={onb_res.get('workflow_stage')} | email_scheduled={onb_res.get('email_scheduled')} | "
+                f"whatsapp_scheduled={onb_res.get('whatsapp_scheduled')} | request_id={request_id}"
+            )
         else:
             background_tasks.add_task(
                 _run_lead_created_tasks,
@@ -1273,7 +1234,7 @@ async def telecrm_webhook(
             logger.info(
                 "CRM_NOTIFICATION_TRIGGERED | "
                 f"lead_id={lead.lead_id} | "
-                f"tasks=crm_notification+greeting_whatsapp+greeting_email | "
+                f"tasks=crm_notification+sequential_onboarding | "
                 f"email={mask_email(lead.email) if lead.email else 'N/A'} | "
                 f"phone={mask_phone(lead.phone) if lead.phone else 'N/A'} | "
                 f"request_id={request_id}"

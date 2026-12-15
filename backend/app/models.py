@@ -127,6 +127,16 @@ class Lead(Base):
     provider_retry_blocked            = Column(Boolean, default=False, nullable=False, server_default="false")
     greeting_delivered_at             = Column(DateTime(timezone=True), nullable=True)
 
+    # ── Durable Sequential Onboarding Workflow State Machine ──────────────
+    # States: CRM_RECEIVED -> INTERNAL_NOTIFICATION_PENDING -> INTERNAL_NOTIFICATION_SENT ->
+    #         WELCOME_EMAIL_SCHEDULED -> WELCOME_EMAIL_SENT -> WELCOME_WHATSAPP_SCHEDULED ->
+    #         WELCOME_WHATSAPP_SENT -> FOLLOWUP_ACTIVE -> COMPLETED
+    workflow_stage                    = Column(String(50), default="CRM_RECEIVED", server_default="CRM_RECEIVED", nullable=False, index=True)
+    workflow_stage_updated_at         = Column(DateTime(timezone=True), nullable=True)
+    workflow_last_error               = Column(Text, nullable=True)
+    workflow_next_retry_at            = Column(DateTime(timezone=True), nullable=True)
+    workflow_attempts                 = Column(Integer, default=0, nullable=False, server_default="0")
+
     conversations = relationship("Conversation", back_populates="lead", cascade="all, delete-orphan")
     communications = relationship(
         "CommunicationEvent",
@@ -212,6 +222,7 @@ class CommunicationEvent(Base):
     delivered_at = Column(DateTime(timezone=True), nullable=True)
     read_at = Column(DateTime(timezone=True), nullable=True)
     template_params = Column(JSON, nullable=True)
+    scheduled_at    = Column(DateTime(timezone=True), nullable=True, index=True)
     sent_at         = Column(DateTime(timezone=True), nullable=True)
     created_at      = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), index=True)
 

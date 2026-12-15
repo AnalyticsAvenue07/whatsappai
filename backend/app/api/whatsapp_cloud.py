@@ -498,6 +498,7 @@ def _dispatch_inbound_message(
                 try:
                     from app.services.followup_scheduler import FollowupScheduler
                     from app.services.consent_service import ConsentService
+                    from app.services.onboarding_workflow import OnboardingWorkflow
                     ConsentService.record_opt_out(
                         db_win,
                         lead.id,
@@ -507,6 +508,10 @@ def _dispatch_inbound_message(
                     FollowupScheduler.cancel_initial_followups(db_win, lead.id, reason="candidate_opted_out")
                     FollowupScheduler.cancel_post_conversation_followups(db_win, lead.id, reason="candidate_opted_out")
                     FollowupScheduler.cancel_memory_followup(db_win, lead.id, reason="candidate_opted_out")
+                    crud.cancel_all_lead_followup_sequences(db_win, lead.id, reason="candidate_opted_out")
+                    OnboardingWorkflow.on_followups_stopped_or_completed(
+                        db_win, lead, reason="candidate_opted_out", channel="whatsapp", request_id=request_id
+                    )
                 except Exception as _opt_err:
                     logger.warning(f"[{request_id}] OPT_OUT_CANCEL_WARN | lead_id={lead.id} | error={_opt_err}")
                 db_win.commit()
@@ -536,7 +541,12 @@ def _dispatch_inbound_message(
             else:
                 try:
                     from app.services.followup_scheduler import FollowupScheduler
+                    from app.services.onboarding_workflow import OnboardingWorkflow
                     FollowupScheduler.cancel_initial_followups(db_win, lead.id, reason="candidate_replied")
+                    crud.mark_awareness_replied(db_win, lead.id)
+                    OnboardingWorkflow.on_followups_stopped_or_completed(
+                        db_win, lead, reason="candidate_replied", channel="whatsapp", request_id=request_id
+                    )
                 except Exception as _rep_err:
                     logger.warning(f"[{request_id}] INBOUND_CANCEL_INITIAL_WARN | lead_id={lead.id} | error={_rep_err}")
 
@@ -942,12 +952,26 @@ def _dispatch_status_update(
 
                             # Schedule/reconcile initial followups strictly when greeting confirmed DELIVERED
                             # Executes if this is the first delivery confirmation, or if sequence was reactivated
+                            scheduled_fu_count = 0
                             if not was_already_delivered or reactivated:
                                 try:
-                                    FollowupScheduler.schedule_initial_followups(db, lead.id, lead.greeting_delivered_at, request_id)
+                                    scheduled_res = FollowupScheduler.schedule_initial_followups(db, lead.id, lead.greeting_delivered_at, request_id)
+                                    scheduled_fu_count = len(scheduled_res) if isinstance(scheduled_res, (list, tuple, set)) else int(scheduled_res or 0)
                                     get_followup_scheduler().wake()
                                 except Exception as fu_err:
                                     logger.error(f"[{request_id}] FAILED_TO_SCHEDULE_FOLLOWUPS_ON_DELIVERED | lead_id={lead.id} | error={fu_err}")
+
+                            try:
+                                from app.services.onboarding_workflow import OnboardingWorkflow
+                                OnboardingWorkflow.on_welcome_whatsapp_delivered(
+                                    db,
+                                    lead,
+                                    wamid=wamid,
+                                    followups_scheduled=scheduled_fu_count,
+                                    request_id=request_id,
+                                )
+                            except Exception as wf_err:
+                                logger.warning(f"[{request_id}] WORKFLOW_WA_DELIVERED_SYNC_WARN | lead_id={lead.id} | err={wf_err}")
 
         try:
             from app.services.historical_telecrm_campaign_service import sync_historical_campaign_webhook_status

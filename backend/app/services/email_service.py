@@ -358,6 +358,20 @@ class EmailService:
         self._smtp_configured: bool = bool(
             settings.SMTP_HOST and settings.SMTP_USERNAME
         )
+        self._last_outcomes: dict[str, dict] = {}
+
+    def _outcome_key(self, lead_id: Optional[int], email: Optional[str]) -> str:
+        return f"lead:{lead_id}" if lead_id is not None else f"email:{(email or '').strip().lower()}"
+
+    def _clear_last_outcome(self, lead_id: Optional[int], email: Optional[str]) -> None:
+        self._last_outcomes.pop(self._outcome_key(lead_id, email), None)
+
+    def _record_last_outcome(self, lead_id: Optional[int], email: Optional[str], outcome: dict) -> dict:
+        self._last_outcomes[self._outcome_key(lead_id, email)] = dict(outcome)
+        return outcome
+
+    def get_last_outcome(self, lead_id: Optional[int] = None, email: Optional[str] = None) -> Optional[dict]:
+        return self._last_outcomes.get(self._outcome_key(lead_id, email))
 
     @staticmethod
     def _is_historical_campaign_authorized(
@@ -415,6 +429,7 @@ class EmailService:
         -------
         bool — True if delivered successfully, False on any failure.
         """
+        self._clear_last_outcome(lead_id, email)
         result = await self.send_welcome_email_detailed(
             name=name,
             email=email,
@@ -457,7 +472,11 @@ class EmailService:
             logger.warning(
                 f"EMAIL_SKIPPED | reason={reason} | recipient_email={mask_email(email or '')}"
             )
-            return {"success": False, "status": "blocked", "reason": reason, "is_permanent": True, "is_timeout": False}
+            return self._record_last_outcome(
+                lead_id,
+                email,
+                {"success": False, "status": "blocked", "reason": reason, "is_permanent": True, "is_timeout": False},
+            )
 
         if not self._smtp_configured:
             logger.warning(
@@ -535,18 +554,26 @@ class EmailService:
                     logger.warning(
                         f"EMAIL_SKIPPED | reason={suppression_reason} | lead_id={lead_id}"
                     )
-                    return {
-                        "success": False,
-                        "status": "suppressed",
-                        "reason": suppression_reason,
-                        "is_permanent": True,
-                        "is_timeout": False,
-                    }
+                    return self._record_last_outcome(
+                        lead_id,
+                        email,
+                        {
+                            "success": False,
+                            "status": "suppressed",
+                            "reason": suppression_reason,
+                            "is_permanent": True,
+                            "is_timeout": False,
+                        },
+                    )
             except Exception:
                 logger.exception(
                     f"EMAIL_SKIPPED | reason=eligibility_check_failed | lead_id={lead_id}"
                 )
-                return {"success": False, "status": "error", "reason": "eligibility_check_failed", "is_permanent": False, "is_timeout": False}
+                return self._record_last_outcome(
+                    lead_id,
+                    email,
+                    {"success": False, "status": "error", "reason": "eligibility_check_failed", "is_permanent": False, "is_timeout": False},
+                )
             finally:
                 if eligibility_db is not None:
                     eligibility_db.close()
@@ -600,7 +627,7 @@ class EmailService:
         outcome.setdefault("subject", subject)
         outcome.setdefault("template_name", TEMPLATE_NAME)
         outcome.setdefault("template_version", MESSAGE_VERSION)
-        return outcome
+        return self._record_last_outcome(lead_id, email, outcome)
 
     async def send_conversational_reply(
         self,

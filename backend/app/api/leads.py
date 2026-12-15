@@ -72,56 +72,26 @@ async def create_manual_lead(
     from app.websocket_manager import manager
     await manager.send_new_lead_event(db_lead.lead_id)
 
-    # Trigger dedicated 3-minute email pacing scheduler & awareness sequence only if outbound enabled & email consented
-    from app.config import settings
-    from app.services.consent_service import evaluate_lead_consent
-    if getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False) and db_lead.email:
-        email_consent = evaluate_lead_consent(db, db_lead, "email", lead_id=db_lead.id)
-        if email_consent.allowed:
-            try:
-                from app.services.email_pacing_scheduler import get_email_pacing_scheduler
-                get_email_pacing_scheduler().enqueue_lead(db_lead.id, request_id)
-            except Exception as email_sched_err:
-                logger.error(f"[{request_id}] EMAIL_PACING_ENQUEUE_ERROR | lead_id={db_lead.lead_id} | error={email_sched_err}")
+    # Sequential onboarding workflow:
+    # 1. Enqueue & immediately attempt internal CRM group notification
+    # 2. Schedule welcome email at creation_time + 3 minutes
+    # 3. Defer welcome WhatsApp until welcome email SMTP acceptance (unless email inapplicable)
+    from app.services.onboarding_workflow import OnboardingWorkflow
+    from app.services.lead_notification_scheduler import get_lead_notification_scheduler
 
-            # Seed 5-stage awareness email follow-up sequence
-            try:
-                from app.utils.comm_utils import validate_email
-                from datetime import datetime, timezone
-                if validate_email(db_lead.email):
-                    crud.create_awareness_followup_sequence(
-                        db,
-                        lead_id=db_lead.id,
-                        lead_created_at=db_lead.created_at or datetime.now(tz=timezone.utc),
-                        window_start_hour=settings.AWARENESS_SEND_WINDOW_START_HOUR,
-                        window_end_hour=settings.AWARENESS_SEND_WINDOW_END_HOUR,
-                    )
-                    logger.info(f"[{request_id}] AWARENESS_SEQUENCE_SEEDED | lead_id={db_lead.lead_id} | db_id={db_lead.id}")
-            except Exception as aw_sched_err:
-                logger.error(f"[{request_id}] AWARENESS_SEQUENCE_SEED_ERROR | lead_id={db_lead.lead_id} | error={aw_sched_err}")
-        else:
-            logger.info(
-                f"[{request_id}] MANUAL_LEAD_EMAIL_SUPPRESSED | lead_id={db_lead.lead_id} | reason={email_consent.reason}"
-            )
+    OnboardingWorkflow.start_lead_onboarding(
+        db,
+        db_lead,
+        raw_payload=db_lead.data,
+        request_id=request_id,
+        trigger_source="manual_create",
+    )
+    try:
+        await get_lead_notification_scheduler().dispatch_for_lead_now(db_lead.id)
+    except Exception as notif_err:
+        logger.warning(f"[{request_id}] MANUAL_LEAD_NOTIF_IMMEDIATE_WARN | lead_id={db_lead.id} | error={notif_err}")
 
-    # Trigger background delivery via durable FIFO queue for WhatsApp & CRM notifications
-    if settings.COMMUNICATION_QUEUE_ENABLED:
-        from app.services.lead_communication_queue import get_lead_comm_queue_service
-        get_lead_comm_queue_service().enqueue_lead(db_lead.id, request_id, trigger_source="manual_create")
-    else:
-        from app.services.telecrm_service import NormalisedLead
-        from app.services.lead_processor import process_new_lead
-        import asyncio
-        norm_lead = NormalisedLead(
-            lead_id=db_lead.lead_id,
-            name=db_lead.name or "",
-            phone=db_lead.phone or "",
-            email=db_lead.email or "",
-            source=db_lead.source or "manual",
-            status=db_lead.status or "Fresh Lead",
-        )
-        asyncio.create_task(process_new_lead(norm_lead, db_lead.id, request_id=request_id))
-
+    db.refresh(db_lead)
     return db_lead
 
 
@@ -228,6 +198,26 @@ def get_lead_timeline(
 
     timeline = crud.get_lead_timeline(db, lead_id)
     return timeline
+
+
+@router.get(
+    "/{lead_id}/workflow-status",
+    summary="Read-only Onboarding Workflow & Channel Status",
+    description=(
+        "Returns durable onboarding workflow stage, per-channel timestamps, "
+        "attempt counts, provider message IDs, acceptance/delivery status, and follow-ups."
+    ),
+)
+def get_lead_workflow_status(
+    lead_id: int,
+    db: Session = Depends(get_db),
+):
+    """GET /leads/{lead_id}/workflow-status (read-only)."""
+    from app.services.onboarding_workflow import OnboardingWorkflow
+    snapshot = OnboardingWorkflow.get_workflow_status(db, lead_id)
+    if not snapshot:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    return snapshot
 
 
 @router.get(
