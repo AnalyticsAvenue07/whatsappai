@@ -778,6 +778,107 @@ class LeadCommunicationQueueService:
                         DBLockManager.release_job_lock(db, lock_key)
                         return True
 
+                    OnboardingWorkflow.reconcile_lead_workflow_state(
+                        db, db_lead, commit=False, cancel_blocked_queues=False, request_id=correlation_id
+                    )
+
+                    if OnboardingWorkflow.is_closed_or_handoff(db_lead):
+                        crud.update_communication_queue_status(
+                            db, item.id, status="COMPLETED", error="suppressed:handoff_or_closed_status"
+                        )
+                        OnboardingWorkflow.on_followups_stopped_or_completed(
+                            db, db_lead, reason="closed_or_handoff", channel="whatsapp", request_id=correlation_id
+                        )
+                        db.commit()
+                        DBLockManager.release_job_lock(db, lock_key)
+                        return True
+
+                    has_reply, reply_reason = OnboardingWorkflow.has_incoming_conversation_or_reply(db, db_lead)
+                    if has_reply:
+                        comm_supp = db.query(models.CommunicationEvent).filter(
+                            models.CommunicationEvent.lead_id == lead_id,
+                            models.CommunicationEvent.channel == "whatsapp",
+                            models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
+                        ).order_by(models.CommunicationEvent.created_at.desc()).first()
+                        if comm_supp and str(comm_supp.delivery_status or "").upper() not in ("SENT", "DELIVERED", "READ"):
+                            comm_supp.delivery_status = "SUPPRESSED"
+                            comm_supp.whatsapp_status = "SUPPRESSED"
+                            comm_supp.failure_reason = reply_reason or "incoming_conversation_exists"
+                        crud.update_communication_queue_status(
+                            db, item.id, status="COMPLETED", error=f"suppressed:{reply_reason or 'incoming_conversation_exists'}"
+                        )
+                        OnboardingWorkflow.on_followups_stopped_or_completed(
+                            db,
+                            db_lead,
+                            reason=reply_reason or "candidate_replied",
+                            channel="whatsapp",
+                            request_id=correlation_id,
+                        )
+                        db.commit()
+                        logger.info(
+                            f"GREETING_SUPPRESSED_INCOMING_CONVERSATION | lead_id={lead_id} | "
+                            f"correlation_id={correlation_id} | reason={reply_reason}"
+                        )
+                        DBLockManager.release_job_lock(db, lock_key)
+                        return True
+
+                    # Check full WhatsApp duplicate before email gate (never mark already-sent WA as BLOCKED)
+                    existing_sent_wa = (
+                        db.query(models.CommunicationEvent)
+                        .filter(
+                            models.CommunicationEvent.lead_id == lead_id,
+                            models.CommunicationEvent.channel == "whatsapp",
+                            models.CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "template"]),
+                        )
+                        .order_by(models.CommunicationEvent.id.desc())
+                        .all()
+                    )
+                    already_sent_ev = next(
+                        (
+                            ev for ev in existing_sent_wa
+                            if (
+                                str(ev.delivery_status or "").upper() in ("SENT", "DELIVERED", "READ", "COMPLETED")
+                                or (
+                                    ev.wamid is not None
+                                    and str(ev.delivery_status or "").upper() not in ("FAILED", "UNCERTAIN_TIMEOUT", "SUPPRESSED", "OPTED_OUT", "BLOCKED", "SKIPPED")
+                                )
+                            )
+                        ),
+                        None,
+                    )
+                    if db_lead.welcome_whatsapp_sent or already_sent_ev is not None:
+                        crud.update_communication_queue_status(db, item.id, status="COMPLETED")
+                        if already_sent_ev and str(already_sent_ev.delivery_status or "").upper() in ("DELIVERED", "READ"):
+                            OnboardingWorkflow.reconcile_lead_workflow_state(
+                                db, db_lead, commit=False, request_id=correlation_id
+                            )
+                        else:
+                            OnboardingWorkflow.on_welcome_whatsapp_accepted(
+                                db,
+                                db_lead,
+                                wamid=already_sent_ev.wamid if already_sent_ev else None,
+                                provider_status=(already_sent_ev.provider_status if already_sent_ev and already_sent_ev.provider_status else "accepted"),
+                                attempt_count=item.attempts or 1,
+                                request_id=correlation_id,
+                            )
+                        db.commit()
+                        logger.info(f"GREETING_SKIPPED_ALREADY_SENT | lead_id={lead_id} | correlation_id={correlation_id}")
+                        DBLockManager.release_job_lock(db, lock_key)
+                        return True
+
+                    uncertain_wa = any(
+                        str(ev.delivery_status or "").upper() == "UNCERTAIN_TIMEOUT" for ev in existing_sent_wa
+                    )
+                    if uncertain_wa:
+                        crud.update_communication_queue_status(
+                            db, item.id, status="UNCERTAIN_TIMEOUT", error="ambiguous_whatsapp_submission_requires_reconciliation"
+                        )
+                        db_lead.whatsapp_status = "UNCERTAIN_TIMEOUT"
+                        db.commit()
+                        logger.warning(f"GREETING_SKIPPED_UNCERTAIN_TIMEOUT | lead_id={lead_id} | correlation_id={correlation_id}")
+                        DBLockManager.release_job_lock(db, lock_key)
+                        return False
+
                     # Check sequential email gate before any Meta WhatsApp send
                     email_blocked, email_block_reason = OnboardingWorkflow._is_email_stage_blocking_whatsapp(db, db_lead)
                     if email_blocked:
@@ -829,39 +930,7 @@ class LeadCommunicationQueueService:
                             DBLockManager.release_job_lock(db, lock_key)
                             return False
 
-                    # Full duplicate check (lead flag + existing SENT/DELIVERED/READ or WAMID CommunicationEvent)
-                    existing_sent_wa = (
-                        db.query(models.CommunicationEvent)
-                        .filter(
-                            models.CommunicationEvent.lead_id == lead_id,
-                            models.CommunicationEvent.channel == "whatsapp",
-                            models.CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "template"]),
-                        )
-                        .order_by(models.CommunicationEvent.id.desc())
-                        .all()
-                    )
-                    already_sent_ev = next(
-                        (
-                            ev for ev in existing_sent_wa
-                            if ev.wamid is not None or str(ev.delivery_status or "").upper() in ("SENT", "DELIVERED", "READ", "COMPLETED")
-                        ),
-                        None,
-                    )
-                    if db_lead.welcome_whatsapp_sent or already_sent_ev is not None:
-                        crud.update_communication_queue_status(db, item.id, status="COMPLETED")
-                        OnboardingWorkflow.on_welcome_whatsapp_accepted(
-                            db,
-                            db_lead,
-                            wamid=already_sent_ev.wamid if already_sent_ev else None,
-                            provider_status=(already_sent_ev.provider_status if already_sent_ev and already_sent_ev.provider_status else "accepted"),
-                            attempt_count=item.attempts or 1,
-                            request_id=correlation_id,
-                        )
-                        db.commit()
-                        logger.info(f"GREETING_SKIPPED_ALREADY_SENT | lead_id={lead_id} | correlation_id={correlation_id}")
-                        DBLockManager.release_job_lock(db, lock_key)
-                        return True
-
+                    # Already-sent check moved earlier; preserve consent & closed/handoff verification right before dispatch
                     # Re-check centralized consent, opt-outs, and handoff/closed status before greeting send
                     from app.services.consent_service import evaluate_lead_consent
                     from app.services.meta_template_registry import MetaTemplateRegistry
@@ -976,6 +1045,23 @@ class LeadCommunicationQueueService:
                         f"GREETING_META_DISPATCHING | lead_id={lead_id} | phone={clean_phone} | "
                         f"template={tmpl_name} | language={tmpl_lang} | transport=cloud_api | correlation_id={correlation_id}"
                     )
+
+                    # Final safety switch & reply guard immediately before Meta API call
+                    if not getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
+                        fresh_pause = db.query(models.LeadCommunicationQueue).filter(
+                            models.LeadCommunicationQueue.id == item.id
+                        ).first()
+                        if fresh_pause:
+                            fresh_pause.status = "PENDING"
+                            fresh_pause.attempts = max(0, (fresh_pause.attempts or 1) - 1)
+                        if comm_ev and comm_ev.delivery_status == "PROCESSING":
+                            comm_ev.delivery_status = "QUEUED"
+                        db.commit()
+                        logger.warning(
+                            f"GREETING_META_ABORTED_OUTBOUND_DISABLED | lead_id={lead_id} | correlation_id={correlation_id}"
+                        )
+                        DBLockManager.release_job_lock(db, lock_key)
+                        return False
 
                     wa_client = get_whatsapp_client()
                     try:
@@ -1138,6 +1224,33 @@ class LeadCommunicationQueueService:
                             cooldown_hours=24 if err_code == 131049 else 0,
                         )
                     except Exception as send_err:
+                        err_name = type(send_err).__name__.lower()
+                        err_text = str(send_err).lower()
+                        is_ambiguous_timeout = (
+                            isinstance(send_err, (asyncio.TimeoutError, TimeoutError))
+                            or "timeout" in err_name
+                            or "timed out" in err_text
+                        )
+                        if is_ambiguous_timeout:
+                            fresh_t = db.query(models.LeadCommunicationQueue).filter(
+                                models.LeadCommunicationQueue.id == item.id
+                            ).first()
+                            if fresh_t:
+                                fresh_t.status = "UNCERTAIN_TIMEOUT"
+                                fresh_t.last_error = str(send_err)
+                            db_lead.whatsapp_status = "UNCERTAIN_TIMEOUT"
+                            db_lead.workflow_last_error = str(send_err)
+                            if comm_ev:
+                                comm_ev.delivery_status = "UNCERTAIN_TIMEOUT"
+                                comm_ev.whatsapp_status = "UNCERTAIN_TIMEOUT"
+                                comm_ev.failure_reason = str(send_err)
+                            db.commit()
+                            logger.warning(
+                                f"GREETING_AMBIGUOUS_TIMEOUT_RECONCILIATION_REQUIRED | lead_id={lead_id} | "
+                                f"correlation_id={correlation_id} | error={send_err}"
+                            )
+                            DBLockManager.release_job_lock(db, lock_key)
+                            return False
                         return self._handle_greeting_failure(
                             db, db_lead, item, lock_key,
                             error_msg=str(send_err),

@@ -236,6 +236,15 @@ class FollowupArbiter:
                     reason=reason,
                 )
 
+            from app.services.onboarding_workflow import OnboardingWorkflow
+            has_reply, reply_reason = OnboardingWorkflow.has_incoming_conversation_or_reply(db, lead)
+            if has_reply:
+                return ArbiterDecision(
+                    allowed=False,
+                    status="CANCEL",
+                    reason=reply_reason or "candidate_already_replied",
+                )
+
             # Check if sequence was stopped
             if getattr(lead, "initial_followup_sequence_stopped", False):
                 stop_reason = str(getattr(lead, "sequence_stop_reason", "") or "")

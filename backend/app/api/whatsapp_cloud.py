@@ -869,18 +869,36 @@ def _dispatch_status_update(
                 f"recipient={recipient} | status={status_val}"
             )
 
+            status_rank = {
+                "QUEUED": 0,
+                "PENDING": 0,
+                "SCHEDULED": 0,
+                "RETRY_QUEUED": 0,
+                "ACCEPTED": 1,
+                "SENT": 2,
+                "DELIVERED": 3,
+                "READ": 4,
+            }
+            incoming_rank = status_rank.get(status_val.upper(), 0)
+            prev_ev_status = str(comm_event.delivery_status or "").upper() if comm_event else ""
+            prev_ev_rank = status_rank.get(prev_ev_status, -1)
+            is_duplicate_or_stale = bool(comm_event and prev_ev_rank >= incoming_rank)
+
             if comm_event:
-                comm_event.provider_status = status_val
-                comm_event.provider_recipient_id = recipient
-                comm_event.provider_timestamp = provider_dt
+                if incoming_rank > prev_ev_rank:
+                    comm_event.provider_status = status_val
+                    comm_event.provider_recipient_id = recipient
+                    comm_event.provider_timestamp = provider_dt
 
                 if status_val == "sent":
-                    comm_event.delivery_status = "SENT"
-                    comm_event.whatsapp_status = "SENT"
+                    if prev_ev_rank < 2:
+                        comm_event.delivery_status = "SENT"
+                        comm_event.whatsapp_status = "SENT"
                 elif status_val == "delivered":
-                    comm_event.delivery_status = "DELIVERED"
-                    comm_event.whatsapp_status = "DELIVERED"
-                    comm_event.delivered_at = provider_dt
+                    if prev_ev_rank < 3:
+                        comm_event.delivery_status = "DELIVERED"
+                        comm_event.whatsapp_status = "DELIVERED"
+                        comm_event.delivered_at = comm_event.delivered_at or provider_dt
                     if str(comm_event.message_type or "").startswith("INITIAL_") or comm_event.message_type == "FOLLOW_UP":
                         base_fu_type = comm_event.message_type.replace("_TEXT", "") if comm_event.message_type else "INITIAL_5M"
                         fu_row = (
@@ -906,11 +924,14 @@ def _dispatch_status_update(
                             f"event_id={comm_event.id} | wamid={wamid} | status=DELIVERED"
                         )
                 elif status_val == "read":
-                    comm_event.delivery_status = "READ"
-                    comm_event.whatsapp_status = "READ"
-                    comm_event.read_at = provider_dt
+                    if prev_ev_rank < 4:
+                        comm_event.delivery_status = "READ"
+                        comm_event.whatsapp_status = "READ"
+                        comm_event.read_at = comm_event.read_at or provider_dt
+                        if not comm_event.delivered_at:
+                            comm_event.delivered_at = provider_dt
 
-            if status_val == "delivered":
+            if status_val == "delivered" and not is_duplicate_or_stale:
                 try:
                     from app.services.outbound_queue import get_outbound_queue
                     get_outbound_queue().mark_customer_delivered(provider_dt)
@@ -920,58 +941,69 @@ def _dispatch_status_update(
             if lead_id:
                 lead = db.query(Lead).filter(Lead.id == lead_id).first()
                 if lead:
+                    curr_lead_rank = status_rank.get(str(getattr(lead, "whatsapp_status", "") or "").upper(), -1)
                     if status_val in ("delivered", "read"):
-                        lead.whatsapp_status = status_val.upper()
+                        if incoming_rank > curr_lead_rank:
+                            lead.whatsapp_status = status_val.upper()
                         if comm_event and comm_event.message_type == "WELCOME_WHATSAPP":
-                            was_already_delivered = bool(lead.greeting_delivered_at)
+                            was_already_delivered = bool(lead.greeting_delivered_at) or prev_ev_status in ("DELIVERED", "READ")
                             lead.welcome_whatsapp_sent = True
-                            if not lead.greeting_delivered_at or status_val == "delivered":
+                            if not lead.greeting_delivered_at:
                                 lead.greeting_delivered_at = provider_dt
                             lead.provider_retry_blocked = False
                             lead.next_retry_at = None
                             if not lead.greeting_sent_at:
                                 lead.greeting_sent_at = provider_dt
 
-                            logger.info(
-                                f"[{request_id}] GREETING_DELIVERED | lead_id={lead_id} | "
-                                f"event_id={comm_event.id} | wamid={wamid} | provider_status={status_val}"
-                            )
-                            logger.info(
-                                f"[{request_id}] GREETING_RESEND_DELIVERED | lead_id={lead_id} | "
-                                f"event_id={comm_event.id} | wamid={wamid} | provider_status={status_val}"
-                            )
-
-                            # Re-evaluate and reactivate initial follow-up sequence if previously stopped
-                            from app.services.followup_scheduler import FollowupScheduler, get_followup_scheduler
-                            reactivated = FollowupScheduler.reactivate_initial_followups(
-                                db=db,
-                                lead_id=lead.id,
-                                request_id=request_id,
-                                event_id=comm_event.id,
-                            )
-
-                            # Schedule/reconcile initial followups strictly when greeting confirmed DELIVERED
-                            # Executes if this is the first delivery confirmation, or if sequence was reactivated
-                            scheduled_fu_count = 0
-                            if not was_already_delivered or reactivated:
-                                try:
-                                    scheduled_res = FollowupScheduler.schedule_initial_followups(db, lead.id, lead.greeting_delivered_at, request_id)
-                                    scheduled_fu_count = len(scheduled_res) if isinstance(scheduled_res, (list, tuple, set)) else int(scheduled_res or 0)
-                                    get_followup_scheduler().wake()
-                                except Exception as fu_err:
-                                    logger.error(f"[{request_id}] FAILED_TO_SCHEDULE_FOLLOWUPS_ON_DELIVERED | lead_id={lead.id} | error={fu_err}")
-
-                            try:
-                                from app.services.onboarding_workflow import OnboardingWorkflow
-                                OnboardingWorkflow.on_welcome_whatsapp_delivered(
-                                    db,
-                                    lead,
-                                    wamid=wamid,
-                                    followups_scheduled=scheduled_fu_count,
-                                    request_id=request_id,
+                            if is_duplicate_or_stale and was_already_delivered:
+                                logger.info(
+                                    f"[{request_id}] GREETING_WEBHOOK_DUPLICATE_IGNORED | lead_id={lead_id} | "
+                                    f"event_id={comm_event.id} | wamid={wamid} | status={status_val} | prev_status={prev_ev_status}"
                                 )
-                            except Exception as wf_err:
-                                logger.warning(f"[{request_id}] WORKFLOW_WA_DELIVERED_SYNC_WARN | lead_id={lead.id} | err={wf_err}")
+                            else:
+                                logger.info(
+                                    f"[{request_id}] GREETING_DELIVERED | lead_id={lead_id} | "
+                                    f"event_id={comm_event.id} | wamid={wamid} | provider_status={status_val}"
+                                )
+                                logger.info(
+                                    f"[{request_id}] GREETING_RESEND_DELIVERED | lead_id={lead_id} | "
+                                    f"event_id={comm_event.id} | wamid={wamid} | provider_status={status_val}"
+                                )
+
+                                # Re-evaluate and reactivate initial follow-up sequence ONLY if stopped & eligible
+                                from app.services.followup_scheduler import FollowupScheduler, get_followup_scheduler
+                                from app.services.onboarding_workflow import OnboardingWorkflow
+                                was_stopped = bool(getattr(lead, "initial_followup_sequence_stopped", False))
+                                reactivated = False
+                                if was_stopped:
+                                    reactivated = FollowupScheduler.reactivate_initial_followups(
+                                        db=db,
+                                        lead_id=lead.id,
+                                        request_id=request_id,
+                                        event_id=comm_event.id,
+                                    )
+
+                                # Schedule/reconcile initial followups strictly on first delivery confirmation or valid reactivation
+                                scheduled_fu_count = 0
+                                has_reply, _ = OnboardingWorkflow.has_incoming_conversation_or_reply(db, lead)
+                                if (not was_already_delivered or reactivated) and not has_reply and not OnboardingWorkflow.is_closed_or_handoff(lead):
+                                    try:
+                                        scheduled_res = FollowupScheduler.schedule_initial_followups(db, lead.id, lead.greeting_delivered_at, request_id)
+                                        scheduled_fu_count = len(scheduled_res) if isinstance(scheduled_res, (list, tuple, set)) else int(scheduled_res or 0)
+                                        get_followup_scheduler().wake()
+                                    except Exception as fu_err:
+                                        logger.error(f"[{request_id}] FAILED_TO_SCHEDULE_FOLLOWUPS_ON_DELIVERED | lead_id={lead.id} | error={fu_err}")
+
+                                try:
+                                    OnboardingWorkflow.on_welcome_whatsapp_delivered(
+                                        db,
+                                        lead,
+                                        wamid=wamid,
+                                        followups_scheduled=scheduled_fu_count,
+                                        request_id=request_id,
+                                    )
+                                except Exception as wf_err:
+                                    logger.warning(f"[{request_id}] WORKFLOW_WA_DELIVERED_SYNC_WARN | lead_id={lead.id} | err={wf_err}")
 
         try:
             from app.services.historical_telecrm_campaign_service import sync_historical_campaign_webhook_status

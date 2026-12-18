@@ -207,11 +207,312 @@ class OnboardingWorkflow:
         return eff_stage
 
     @classmethod
+    def has_incoming_conversation_or_reply(
+        cls, db: Session, lead: models.Lead
+    ) -> tuple[bool, Optional[str]]:
+        """
+        Check whether the lead already has an incoming WhatsApp/conversation record
+        or replied after CRM ingestion according to existing conversation policy.
+        """
+        status_norm = str(getattr(lead, "status", "") or "").strip().lower()
+        if status_norm == "replied":
+            return True, "lead_status_replied"
+
+        conv_state = str(getattr(lead, "conversation_state", "") or "").strip().upper()
+        active_or_replied_states = {
+            "ACTIVE_CONVERSATION",
+            "REPLIED",
+            "QUALIFICATION",
+            "INTEREST",
+            "COURSE_SELECTION",
+            "FEE_DISCUSSION",
+            "OBJECTION_HANDLING",
+            "CONSULTATION",
+            "PAYMENT",
+            "ENROLLED",
+            "HANDOFF_ACTIVE",
+            "HANDOFF_REQUESTED",
+        }
+        if conv_state in active_or_replied_states:
+            return True, f"conversation_state_{conv_state.lower()}"
+
+        stop_reason = str(getattr(lead, "sequence_stop_reason", "") or "").strip().lower()
+        if getattr(lead, "initial_followup_sequence_stopped", False) and stop_reason in (
+            "candidate_replied",
+            "candidate_active",
+            "replied",
+        ):
+            return True, f"sequence_stopped_{stop_reason}"
+
+        anchor = cls.get_ingestion_anchor_time(lead)
+        if anchor and anchor.tzinfo is None:
+            anchor = anchor.replace(tzinfo=timezone.utc)
+
+        last_cust = getattr(lead, "last_customer_message_at", None)
+        if isinstance(last_cust, datetime):
+            if last_cust.tzinfo is None:
+                last_cust = last_cust.replace(tzinfo=timezone.utc)
+            if anchor and last_cust >= anchor:
+                return True, "replied_after_ingestion"
+            return True, "incoming_customer_message_present"
+
+        incoming_conv = (
+            db.query(models.Conversation)
+            .filter(
+                models.Conversation.lead_id == lead.id,
+                models.Conversation.direction.in_(["incoming", "inbound"]),
+            )
+            .order_by(models.Conversation.timestamp.desc(), models.Conversation.id.desc())
+            .first()
+        )
+        if isinstance(incoming_conv, models.Conversation):
+            conv_ts = getattr(incoming_conv, "timestamp", None)
+            if isinstance(conv_ts, datetime):
+                if conv_ts.tzinfo is None:
+                    conv_ts = conv_ts.replace(tzinfo=timezone.utc)
+                if anchor and conv_ts >= anchor:
+                    return True, "replied_after_ingestion"
+            return True, "incoming_conversation_exists"
+
+        return False, None
+
+    @classmethod
+    def reconcile_lead_workflow_state(
+        cls,
+        db: Session,
+        lead_or_id: models.Lead | int,
+        *,
+        commit: bool = False,
+        cancel_blocked_queues: bool = True,
+        request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Safely reconcile lead workflow_stage and channel status flags from persisted
+        CommunicationEvent, Queue, Followup, and Conversation evidence.
+        Never fabricates DELIVERED status without provider evidence, never resends
+        existing messages, and never advances past what actual communication history supports.
+        """
+        lead = lead_or_id if isinstance(lead_or_id, models.Lead) else crud.get_lead(db, int(lead_or_id))
+        if not lead:
+            return {"status": "lead_not_found"}
+
+        req_id = request_id or f"reconcile_{lead.id}"
+        previous_stage = getattr(lead, "workflow_stage", None) or WorkflowStage.CRM_RECEIVED.value
+
+        events = (
+            db.query(models.CommunicationEvent)
+            .filter(models.CommunicationEvent.lead_id == lead.id)
+            .order_by(models.CommunicationEvent.id.desc())
+            .all()
+        )
+        crm_evs = [e for e in events if e.channel == "crm_group" and e.message_type == "CRM_NOTIFICATION"]
+        email_evs = [e for e in events if e.channel == "email" and e.message_type == "WELCOME_EMAIL"]
+        wa_evs = [e for e in events if e.channel == "whatsapp" and e.message_type in ("WELCOME_WHATSAPP", "template")]
+
+        ep = db.query(models.EmailPacingQueue).filter(models.EmailPacingQueue.lead_id == lead.id).first()
+        cq = db.query(models.LeadCommunicationQueue).filter(models.LeadCommunicationQueue.lead_id == lead.id).first()
+
+        followups = (
+            db.query(models.LeadFollowupSchedule)
+            .filter(
+                models.LeadFollowupSchedule.lead_id == lead.id,
+                models.LeadFollowupSchedule.followup_type.in_(["INITIAL_5M", "INITIAL_30M", "INITIAL_1H", "INITIAL_6H"]),
+            )
+            .all()
+        )
+        active_fu = [
+            f for f in followups if f.status in ("PENDING", "PROCESSING", "DEFERRED", "DEFERRED_WINDOW_CLOSED")
+        ]
+        sent_fu = [f for f in followups if f.status in ("SENT", "DELIVERED", "COMPLETED")]
+
+        has_crm_notif = bool(getattr(lead, "notification_sent", False)) or any(
+            str(e.delivery_status or "").upper() in ("SENT", "DELIVERED", "READ", "COMPLETED") or e.wamid is not None
+            for e in crm_evs
+        )
+
+        def _is_delivered_ev(ev: models.CommunicationEvent) -> bool:
+            st = str(getattr(ev, "delivery_status", "") or "").upper()
+            return st in ("DELIVERED", "READ") or getattr(ev, "delivered_at", None) is not None
+
+        def _is_accepted_ev(ev: models.CommunicationEvent) -> bool:
+            st = str(getattr(ev, "delivery_status", "") or "").upper()
+            if st in (
+                "QUEUED",
+                "PENDING",
+                "SCHEDULED",
+                "PROCESSING",
+                "RETRY_QUEUED",
+                "FAILED",
+                "DEAD_LETTER",
+                "UNCERTAIN_TIMEOUT",
+                "SUPPRESSED",
+                "OPTED_OUT",
+                "BLOCKED",
+                "SKIPPED",
+            ):
+                return False
+            if st in ("SENT", "DELIVERED", "READ", "COMPLETED"):
+                return True
+            return ev.wamid is not None
+
+        has_reply, reply_reason = cls.has_incoming_conversation_or_reply(db, lead)
+        closed_or_handoff = cls.is_closed_or_handoff(lead)
+        opted_out = bool(getattr(lead, "opted_out", False) or getattr(lead, "marketing_opted_out", False))
+
+        email_delivered = any(_is_delivered_ev(e) for e in email_evs)
+        email_accepted = (
+            email_delivered
+            or any(_is_accepted_ev(e) for e in email_evs)
+            or bool(getattr(lead, "welcome_email_sent", False))
+            or crud.has_sent_email(db, lead.id, "welcome", "2.0")
+        )
+        email_uncertain = any(
+            str(getattr(e, "delivery_status", "") or "").upper() == "UNCERTAIN_TIMEOUT" for e in email_evs
+        ) or (ep is not None and ep.status == "UNCERTAIN_TIMEOUT")
+
+        wa_delivered = any(_is_delivered_ev(e) for e in wa_evs) or getattr(lead, "greeting_delivered_at", None) is not None
+        wa_accepted = (
+            wa_delivered
+            or any(_is_accepted_ev(e) for e in wa_evs)
+            or (bool(getattr(lead, "welcome_whatsapp_sent", False)) and not has_reply)
+        )
+        wa_uncertain = any(
+            str(getattr(e, "delivery_status", "") or "").upper() == "UNCERTAIN_TIMEOUT" for e in wa_evs
+        ) or (cq is not None and cq.status == "UNCERTAIN_TIMEOUT")
+
+        # Sync non-destructive channel flags from persisted evidence (never fabricate DELIVERED)
+        if has_crm_notif and not getattr(lead, "notification_sent", False):
+            lead.notification_sent = True
+
+        if email_accepted and not getattr(lead, "welcome_email_sent", False):
+            lead.welcome_email_sent = True
+        if email_delivered:
+            if str(getattr(lead, "email_status", "") or "").upper() != "READ":
+                lead.email_status = "DELIVERED"
+        elif email_accepted:
+            if str(getattr(lead, "email_status", "") or "").upper() not in ("DELIVERED", "READ", "SENT"):
+                lead.email_status = "SENT"
+
+        if email_accepted and ep and ep.status in ("QUEUED", "SCHEDULED", "PROCESSING"):
+            ep.status = "COMPLETED"
+            ep.worker_id = None
+            ep.sent_at = ep.sent_at or datetime.now(tz=timezone.utc)
+
+        if wa_delivered:
+            lead.welcome_whatsapp_sent = True
+            if str(getattr(lead, "whatsapp_status", "") or "").upper() != "READ":
+                lead.whatsapp_status = "DELIVERED"
+            delivered_ev = next((e for e in wa_evs if _is_delivered_ev(e) and getattr(e, "delivered_at", None)), None)
+            if not getattr(lead, "greeting_delivered_at", None) and delivered_ev is not None:
+                lead.greeting_delivered_at = delivered_ev.delivered_at
+        elif wa_accepted:
+            lead.welcome_whatsapp_sent = True
+            if str(getattr(lead, "whatsapp_status", "") or "").upper() not in ("DELIVERED", "READ", "SENT"):
+                lead.whatsapp_status = "SENT"
+
+        if wa_accepted and cq and cq.status in ("PENDING", "PROCESSING"):
+            cq.status = "COMPLETED"
+
+        # Stop un-sent outbound queues & followups if inbound conversation/reply, closed, or opted out
+        if cancel_blocked_queues and (has_reply or closed_or_handoff or opted_out):
+            block_tag = reply_reason or ("closed_or_handoff" if closed_or_handoff else "opted_out")
+            if cq and cq.status in ("PENDING", "PROCESSING") and not wa_accepted:
+                cq.status = "COMPLETED"
+                cq.last_error = f"suppressed:{block_tag}"
+                for ev in wa_evs:
+                    if str(ev.delivery_status or "").upper() in ("QUEUED", "PENDING", "SCHEDULED", "RETRY_QUEUED"):
+                        ev.delivery_status = "SUPPRESSED"
+                        ev.whatsapp_status = "SUPPRESSED"
+                        ev.failure_reason = block_tag
+            if ep and ep.status in ("QUEUED", "SCHEDULED") and (closed_or_handoff or opted_out) and not email_accepted:
+                ep.status = "OPTED_OUT" if opted_out else "SUPPRESSED"
+                ep.last_error = block_tag
+                ep.worker_id = None
+            if active_fu:
+                for fu in active_fu:
+                    fu.status = "CANCELLED"
+                    fu.cancel_reason = block_tag
+                crud.set_initial_followup_stopped(db, lead.id, reason=block_tag)
+                active_fu = []
+
+        # Derive target stage strictly from actual communication history
+        if closed_or_handoff or opted_out or has_reply:
+            derived_stage = WorkflowStage.COMPLETED
+        elif wa_delivered and (active_fu or sent_fu):
+            derived_stage = WorkflowStage.FOLLOWUP_ACTIVE
+        elif wa_accepted:
+            derived_stage = WorkflowStage.WELCOME_WHATSAPP_SENT
+        elif cq is not None and cq.status in ("PENDING", "PROCESSING") and not wa_uncertain:
+            derived_stage = WorkflowStage.WELCOME_WHATSAPP_SCHEDULED
+        elif email_accepted:
+            derived_stage = WorkflowStage.WELCOME_EMAIL_SENT
+        elif ep is not None and ep.status in ("QUEUED", "SCHEDULED", "PROCESSING") and not email_uncertain:
+            derived_stage = WorkflowStage.WELCOME_EMAIL_SCHEDULED
+        elif has_crm_notif:
+            derived_stage = WorkflowStage.INTERNAL_NOTIFICATION_SENT
+        else:
+            derived_stage = WorkflowStage.CRM_RECEIVED
+
+        curr_rank = STAGE_ORDER.get(previous_stage, 0)
+        derived_rank = STAGE_ORDER.get(derived_stage.value, 0)
+
+        if derived_rank > curr_rank:
+            cls.transition_stage(
+                db,
+                lead,
+                derived_stage,
+                commit=False,
+                channel="workflow",
+                delivery_status="RECONCILED",
+                failure_reason=reply_reason if has_reply else None,
+                clear_error=not (has_reply or closed_or_handoff or opted_out),
+                request_id=req_id,
+            )
+
+        reconciled_stage = getattr(lead, "workflow_stage", previous_stage)
+        changed = reconciled_stage != previous_stage
+        if changed:
+            log_workflow_event(
+                "WORKFLOW_STATE_RECONCILED",
+                lead_id=lead.id,
+                workflow_stage=reconciled_stage,
+                channel="workflow",
+                delivery_status="RECONCILED",
+                failure_reason=f"from={previous_stage}",
+                request_id=req_id,
+            )
+
+        if commit:
+            db.commit()
+            db.refresh(lead)
+
+        return {
+            "status": "ok",
+            "lead_id": lead.id,
+            "previous_stage": previous_stage,
+            "reconciled_stage": reconciled_stage,
+            "changed": changed,
+            "evidence": {
+                "has_crm_notif": has_crm_notif,
+                "email_accepted": email_accepted,
+                "email_delivered": email_delivered,
+                "email_uncertain": email_uncertain,
+                "wa_accepted": wa_accepted,
+                "wa_delivered": wa_delivered,
+                "wa_uncertain": wa_uncertain,
+                "has_incoming_conversation": has_reply,
+                "incoming_reason": reply_reason,
+                "closed_or_handoff": closed_or_handoff,
+                "opted_out": opted_out,
+            },
+        }
+
+    @classmethod
     def _has_existing_email_send_or_queue(cls, db: Session, lead: models.Lead) -> bool:
         if getattr(lead, "welcome_email_sent", False) or crud.has_sent_email(db, lead.id, "welcome", "2.0"):
             return True
         ep = db.query(models.EmailPacingQueue).filter(models.EmailPacingQueue.lead_id == lead.id).first()
-        if ep and ep.status in ("QUEUED", "SCHEDULED", "PROCESSING", "COMPLETED"):
+        if ep and ep.status in ("QUEUED", "SCHEDULED", "PROCESSING", "COMPLETED", "UNCERTAIN_TIMEOUT"):
             return True
         ev = (
             db.query(models.CommunicationEvent)
@@ -219,7 +520,9 @@ class OnboardingWorkflow:
                 models.CommunicationEvent.lead_id == lead.id,
                 models.CommunicationEvent.channel == "email",
                 models.CommunicationEvent.message_type == "WELCOME_EMAIL",
-                models.CommunicationEvent.delivery_status.in_(["SENT", "DELIVERED", "READ", "COMPLETED", "SCHEDULED", "PROCESSING"]),
+                models.CommunicationEvent.delivery_status.in_(
+                    ["SENT", "DELIVERED", "READ", "COMPLETED", "SCHEDULED", "PROCESSING", "UNCERTAIN_TIMEOUT"]
+                ),
             )
             .first()
         )
@@ -227,7 +530,7 @@ class OnboardingWorkflow:
 
     @classmethod
     def _has_existing_whatsapp_send_or_queue(cls, db: Session, lead: models.Lead) -> bool:
-        if getattr(lead, "welcome_whatsapp_sent", False) or getattr(lead, "greeting_delivered_at", None) is not None:
+        if getattr(lead, "greeting_delivered_at", None) is not None:
             return True
         ev = (
             db.query(models.CommunicationEvent)
@@ -239,15 +542,19 @@ class OnboardingWorkflow:
             .all()
         )
         for item in ev:
-            if item.wamid:
+            st = str(item.delivery_status or "").upper()
+            if st in ("FAILED", "SUPPRESSED", "OPTED_OUT", "BLOCKED", "SKIPPED"):
+                continue
+            if item.wamid or st in ("SENT", "DELIVERED", "READ", "COMPLETED", "QUEUED", "PROCESSING", "UNCERTAIN_TIMEOUT"):
                 return True
-            if str(item.delivery_status or "").upper() in ("SENT", "DELIVERED", "READ", "COMPLETED", "QUEUED", "PROCESSING"):
-                return True
+        has_reply, _ = cls.has_incoming_conversation_or_reply(db, lead)
+        if getattr(lead, "welcome_whatsapp_sent", False) and not has_reply:
+            return True
         q_item = (
             db.query(models.LeadCommunicationQueue)
             .filter(
                 models.LeadCommunicationQueue.lead_id == lead.id,
-                models.LeadCommunicationQueue.status.in_(["PENDING", "PROCESSING", "COMPLETED"]),
+                models.LeadCommunicationQueue.status.in_(["PENDING", "PROCESSING", "COMPLETED", "UNCERTAIN_TIMEOUT"]),
             )
             .first()
         )
@@ -258,21 +565,49 @@ class OnboardingWorkflow:
         """
         Determine whether welcome WhatsApp must wait for welcome email.
         Returns (blocked: bool, reason: str).
-        - If welcome_email_sent is True -> not blocked.
+        - If welcome_email_sent or WELCOME_EMAIL SENT/DELIVERED/READ/COMPLETED event exists -> not blocked.
         - If EmailPacingQueue has an entry:
             - COMPLETED -> not blocked.
             - QUEUED / SCHEDULED / PROCESSING -> blocked (waiting for 3-minute email).
-            - FAILED / DEAD_LETTER -> blocked (email failed; do not send WhatsApp before email succeeds).
+            - FAILED / DEAD_LETTER / UNCERTAIN_TIMEOUT -> blocked (do not send WhatsApp).
             - SKIPPED_OPT_OUT / SUPPRESSED / CANCELLED / SKIPPED_HISTORICAL -> not blocked if WA consent exists (unless opted out globally).
         """
         if getattr(lead, "welcome_email_sent", False) or crud.has_sent_email(db, lead.id, "welcome", "2.0"):
             return False, "welcome_email_sent"
+
+        sent_ev = (
+            db.query(models.CommunicationEvent)
+            .filter(
+                models.CommunicationEvent.lead_id == lead.id,
+                models.CommunicationEvent.channel == "email",
+                models.CommunicationEvent.message_type == "WELCOME_EMAIL",
+                models.CommunicationEvent.delivery_status.in_(["SENT", "DELIVERED", "READ", "COMPLETED"]),
+            )
+            .first()
+        )
+        if sent_ev is not None:
+            return False, "welcome_email_sent"
+
+        uncertain_ev = (
+            db.query(models.CommunicationEvent)
+            .filter(
+                models.CommunicationEvent.lead_id == lead.id,
+                models.CommunicationEvent.channel == "email",
+                models.CommunicationEvent.message_type == "WELCOME_EMAIL",
+                models.CommunicationEvent.delivery_status == "UNCERTAIN_TIMEOUT",
+            )
+            .first()
+        )
+        if uncertain_ev is not None:
+            return True, "welcome_email_failed_uncertain_timeout"
 
         ep = db.query(models.EmailPacingQueue).filter(models.EmailPacingQueue.lead_id == lead.id).first()
         if ep:
             st = str(ep.status or "").upper()
             if st == "COMPLETED":
                 return False, "email_queue_completed"
+            if st == "UNCERTAIN_TIMEOUT":
+                return True, "welcome_email_failed_uncertain_timeout"
             if st in ("QUEUED", "SCHEDULED", "PROCESSING"):
                 return True, f"welcome_email_pending_{st.lower()}"
             if st in ("FAILED", "DEAD_LETTER"):
@@ -336,6 +671,9 @@ class OnboardingWorkflow:
 
         anchor_time = cls.get_ingestion_anchor_time(lead)
 
+        # Reconcile any pre-existing communication events / inbound replies before advancing stage
+        reconcile_res = cls.reconcile_lead_workflow_state(db, lead, commit=False, request_id=req_id)
+
         # Ensure CRM_RECEIVED logged at start
         if not getattr(lead, "workflow_stage", None):
             lead.workflow_stage = WorkflowStage.CRM_RECEIVED.value
@@ -347,19 +685,29 @@ class OnboardingWorkflow:
         notif_entry = notif_sched.enqueue_notification_in_tx(db, lead, raw_payload or lead.data)
 
         target_group = getattr(settings, "CRM_TESTING_GROUP_NAME", getattr(settings, "CRM_NEW_LEAD_GROUP", "Crm Testing"))
-        crud.create_initial_communication_event(
-            db,
-            lead_id=lead.id,
-            channel="crm_group",
-            message_type="CRM_NOTIFICATION",
-            recipient=target_group,
-            message=f"New Lead Received: {lead.name or lead.phone or lead.lead_id}",
-            delivery_status="QUEUED",
-            template_name="crm_notification_v2",
-            message_version="2.0",
-            priority=5,
-            queue_lane="CRM_INTERNAL_BAILEYS",
+        existing_crm_ev = (
+            db.query(models.CommunicationEvent)
+            .filter(
+                models.CommunicationEvent.lead_id == lead.id,
+                models.CommunicationEvent.channel == "crm_group",
+                models.CommunicationEvent.message_type == "CRM_NOTIFICATION",
+            )
+            .first()
         )
+        if existing_crm_ev is None and not getattr(lead, "notification_sent", False):
+            crud.create_initial_communication_event(
+                db,
+                lead_id=lead.id,
+                channel="crm_group",
+                message_type="CRM_NOTIFICATION",
+                recipient=target_group,
+                message=f"New Lead Received: {lead.name or lead.phone or lead.lead_id}",
+                delivery_status="QUEUED",
+                template_name="crm_notification_v2",
+                message_version="2.0",
+                priority=5,
+                queue_lane="CRM_INTERNAL_BAILEYS",
+            )
 
         if not getattr(lead, "notification_sent", False):
             cls.transition_stage(
@@ -381,7 +729,9 @@ class OnboardingWorkflow:
 
         # 2. Schedule Welcome Email at ingestion_time + 3 minutes (never wait on notification completion)
         if enqueue_email and outbound_enabled:
-            if cls.is_closed_or_handoff(lead):
+            if cls._has_existing_email_send_or_queue(db, lead):
+                email_skip_reason = "already_sent_or_queued"
+            elif cls.is_closed_or_handoff(lead):
                 email_skip_reason = "closed_or_handoff"
             elif not lead.email or not validate_email(lead.email):
                 email_skip_reason = "missing_or_invalid_email"
@@ -415,10 +765,11 @@ class OnboardingWorkflow:
         elif not outbound_enabled:
             email_skip_reason = "outbound_automation_disabled"
 
-        # 3. Only if email is NOT applicable/consented (not failed!), allow WhatsApp to schedule if WA consent exists
+        # 3. Only if email is NOT applicable/consented (not failed!) and no inbound reply exists, allow WA
         if enqueue_whatsapp_if_email_inapplicable and outbound_enabled and not email_scheduled:
             blocked, _ = cls._is_email_stage_blocking_whatsapp(db, lead)
-            if not blocked and not cls.is_closed_or_handoff(lead):
+            has_reply, _ = cls.has_incoming_conversation_or_reply(db, lead)
+            if not blocked and not has_reply and not cls.is_closed_or_handoff(lead):
                 wa_res = cls.schedule_welcome_whatsapp_for_lead(
                     db,
                     lead,
@@ -437,6 +788,7 @@ class OnboardingWorkflow:
             "status": "started",
             "lead_id": lead.id,
             "workflow_stage": lead.workflow_stage,
+            "reconciled": bool(reconcile_res.get("changed")),
             "notification_queue_id": notif_qid if isinstance(notif_qid, int) else None,
             "email_scheduled": email_scheduled,
             "email_scheduled_at": email_sched_at if isinstance(email_sched_at, datetime) else None,
@@ -470,62 +822,39 @@ class OnboardingWorkflow:
             request_id=request_id,
         )
 
-        # Advance to the next already-scheduled stage if applicable
-        if getattr(lead, "welcome_whatsapp_sent", False):
-            target = WorkflowStage.WELCOME_WHATSAPP_SENT
-        elif getattr(lead, "welcome_email_sent", False):
-            target = WorkflowStage.WELCOME_EMAIL_SENT
-        else:
-            ep = db.query(models.EmailPacingQueue).filter(models.EmailPacingQueue.lead_id == lead.id).first()
-            if ep and ep.status in ("QUEUED", "SCHEDULED", "PROCESSING"):
-                target = WorkflowStage.WELCOME_EMAIL_SCHEDULED
-                cls.transition_stage(
-                    db,
-                    lead,
-                    target,
-                    commit=False,
-                    channel="email",
-                    scheduled_time=ep.scheduled_send_at,
-                    attempt_count=ep.attempts or 0,
-                    delivery_status=ep.status,
-                    request_id=request_id,
-                )
-            else:
-                cq = (
-                    db.query(models.LeadCommunicationQueue)
-                    .filter(
-                        models.LeadCommunicationQueue.lead_id == lead.id,
-                        models.LeadCommunicationQueue.status.in_(["PENDING", "PROCESSING"]),
-                    )
-                    .first()
-                )
-                if cq:
-                    target = WorkflowStage.WELCOME_WHATSAPP_SCHEDULED
-                    cls.transition_stage(
-                        db,
-                        lead,
-                        target,
-                        commit=False,
-                        channel="whatsapp",
-                        scheduled_time=cq.next_eligible_send_at,
-                        attempt_count=cq.attempts or 0,
-                        delivery_status=cq.status,
-                        request_id=request_id,
-                    )
-                elif ep and ep.status in ("FAILED", "DEAD_LETTER"):
-                    # Keep stage at INTERNAL_NOTIFICATION_SENT with failure recorded
-                    target = WorkflowStage.INTERNAL_NOTIFICATION_SENT
-                else:
-                    target = WorkflowStage.COMPLETED
-                    cls.transition_stage(
-                        db,
-                        lead,
-                        target,
-                        commit=False,
-                        channel="workflow",
-                        delivery_status="COMPLETED",
-                        request_id=request_id,
-                    )
+        # Reconcile actual communication history (including delivered/sent email & WA events, replies, queues)
+        reconcile_res = cls.reconcile_lead_workflow_state(db, lead, commit=False, request_id=request_id)
+        ev = reconcile_res.get("evidence", {})
+
+        ep = db.query(models.EmailPacingQueue).filter(models.EmailPacingQueue.lead_id == lead.id).first()
+        cq = (
+            db.query(models.LeadCommunicationQueue)
+            .filter(
+                models.LeadCommunicationQueue.lead_id == lead.id,
+                models.LeadCommunicationQueue.status.in_(["PENDING", "PROCESSING"]),
+            )
+            .first()
+        )
+        if ep and ep.status in ("FAILED", "DEAD_LETTER", "UNCERTAIN_TIMEOUT"):
+            # Keep stage at INTERNAL_NOTIFICATION_SENT when email failed or is uncertain
+            pass
+        elif (
+            getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False)
+            and not ev.get("email_accepted")
+            and not ev.get("wa_accepted")
+            and not (ep and ep.status in ("QUEUED", "SCHEDULED", "PROCESSING"))
+            and cq is None
+            and not cls._is_email_stage_blocking_whatsapp(db, lead)[0]
+        ):
+            cls.transition_stage(
+                db,
+                lead,
+                WorkflowStage.COMPLETED,
+                commit=False,
+                channel="workflow",
+                delivery_status="COMPLETED",
+                request_id=request_id,
+            )
 
         db.commit()
         db.refresh(lead)
@@ -549,6 +878,9 @@ class OnboardingWorkflow:
         if not lead:
             return {"status": "lead_not_found"}
 
+        cls.reconcile_lead_workflow_state(db, lead, commit=False, request_id=request_id)
+
+        preserve_status = "DELIVERED" if str(getattr(lead, "email_status", "") or "").upper() == "DELIVERED" else "SENT"
         cls.transition_stage(
             db,
             lead,
@@ -558,13 +890,21 @@ class OnboardingWorkflow:
             attempt_count=attempt_count,
             provider_message_id=provider_message_id,
             provider_acceptance_status="accepted",
-            delivery_status="SENT",
+            delivery_status=preserve_status,
             clear_error=True,
             request_id=request_id,
         )
 
-        # Seed awareness email follow-up sequence if eligible (preserves existing behavior)
-        if getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False) and lead.email and validate_email(lead.email):
+        has_reply, _ = cls.has_incoming_conversation_or_reply(db, lead)
+
+        # Seed awareness email follow-up sequence if eligible (respects reply, closed/handoff, opt-out)
+        if (
+            getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False)
+            and lead.email
+            and validate_email(lead.email)
+            and not has_reply
+            and not cls.is_closed_or_handoff(lead)
+        ):
             try:
                 from app.services.consent_service import evaluate_lead_consent
                 if evaluate_lead_consent(db, lead, "email", lead_id=lead.id).allowed:
@@ -617,13 +957,36 @@ class OnboardingWorkflow:
         if getattr(lead, "historical_import", False):
             return {"scheduled": False, "reason": "historical_import"}
 
-        if not getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
-            return {"scheduled": False, "reason": "outbound_automation_disabled"}
+        cls.reconcile_lead_workflow_state(db, lead, commit=False, cancel_blocked_queues=False, request_id=req_id)
+
+        has_reply, reply_reason = cls.has_incoming_conversation_or_reply(db, lead)
+        if has_reply:
+            log_workflow_event(
+                "WELCOME_WHATSAPP_SUPPRESSED_INCOMING_CONVERSATION",
+                lead_id=lead.id,
+                workflow_stage=lead.workflow_stage,
+                channel="whatsapp",
+                delivery_status="SUPPRESSED",
+                failure_reason=reply_reason or "incoming_conversation_exists",
+                request_id=req_id,
+            )
+            if advance_stage:
+                cls.on_followups_stopped_or_completed(
+                    db,
+                    lead,
+                    reason=reply_reason or "candidate_replied",
+                    channel="whatsapp",
+                    request_id=req_id,
+                )
+            return {"scheduled": False, "reason": reply_reason or "incoming_conversation_exists"}
 
         if cls.is_closed_or_handoff(lead):
             if advance_stage:
                 cls.transition_stage(db, lead, WorkflowStage.COMPLETED, commit=False, channel="whatsapp", failure_reason="closed_or_handoff", request_id=req_id)
             return {"scheduled": False, "reason": "closed_or_handoff"}
+
+        if not getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
+            return {"scheduled": False, "reason": "outbound_automation_disabled"}
 
         blocked, block_reason = cls._is_email_stage_blocking_whatsapp(db, lead)
         if blocked:

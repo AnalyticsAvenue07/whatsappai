@@ -657,9 +657,22 @@ class LeadSyncScheduler:
                         from app.services.meta_template_registry import MetaTemplateRegistry
 
                         email_blocked, block_reason = OnboardingWorkflow._is_email_stage_blocking_whatsapp(db, new_lead)
+                        has_reply, reply_reason = OnboardingWorkflow.has_incoming_conversation_or_reply(db, new_lead)
                         if email_blocked:
                             logger.info(
                                 f"[{request_id}] CANDIDATE_WHATSAPP_DEFERRED | lead_id={new_lead.id} | reason={block_reason}"
+                            )
+                        elif OnboardingWorkflow.is_closed_or_handoff(new_lead):
+                            logger.info(
+                                f"[{request_id}] CANDIDATE_WHATSAPP_SUPPRESSED | lead_id={new_lead.id} | reason=closed_or_handoff"
+                            )
+                        elif has_reply:
+                            logger.info(
+                                f"[{request_id}] CANDIDATE_WHATSAPP_SUPPRESSED | lead_id={new_lead.id} | reason={reply_reason}"
+                            )
+                        elif OnboardingWorkflow._has_existing_whatsapp_send_or_queue(db, new_lead):
+                            logger.info(
+                                f"[{request_id}] CANDIDATE_WHATSAPP_SUPPRESSED | lead_id={new_lead.id} | reason=already_sent_or_queued"
                             )
                         else:
                             consent_res = evaluate_lead_consent(db, new_lead, "whatsapp", lead_id=new_lead.id)

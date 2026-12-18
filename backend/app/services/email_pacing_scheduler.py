@@ -49,6 +49,11 @@ class _PermanentEmailDispatchError(Exception):
     pass
 
 
+class _UncertainEmailDispatchError(Exception):
+    """Raised when SMTP outcome is ambiguous (e.g. timeout after data write); do not blind-retry."""
+    pass
+
+
 class EmailPacingScheduler:
     """
     Dedicated Email-Only Pacing Scheduler.
@@ -403,13 +408,18 @@ class EmailPacingScheduler:
                 already_sent = db_lead.welcome_email_sent or crud.has_sent_email(db, lead_id, "welcome", "2.0") or ev_already_sent
                 if already_sent:
                     crud.update_email_pacing_status(db, item.id, status="COMPLETED", sent_at=datetime.now(tz=timezone.utc))
-                    OnboardingWorkflow.on_welcome_email_accepted(
-                        db,
-                        lead_id,
-                        provider_message_id=existing_sent_ev.wamid if existing_sent_ev else None,
-                        attempt_count=item.attempts or 1,
-                        request_id=correlation_id,
+                    OnboardingWorkflow.reconcile_lead_workflow_state(
+                        db, db_lead, commit=False, request_id=correlation_id
                     )
+                    if not OnboardingWorkflow._has_existing_whatsapp_send_or_queue(db, db_lead):
+                        OnboardingWorkflow.schedule_welcome_whatsapp_for_lead(
+                            db,
+                            db_lead,
+                            request_id=correlation_id,
+                            trigger_source="welcome_email_already_sent_reconciled",
+                            advance_stage=True,
+                        )
+                    db.commit()
                     logger.info(f"EMAIL_SKIPPED_ALREADY_SENT | lead_id={lead_id} | worker_id={worker_id}")
                     return True
 
@@ -471,6 +481,18 @@ class EmailPacingScheduler:
                         )
                     )
                 else:
+                    if str(getattr(comm_event, "delivery_status", "") or "").upper() == "UNCERTAIN_TIMEOUT":
+                        crud.update_email_pacing_status(
+                            db,
+                            item.id,
+                            status="UNCERTAIN_TIMEOUT",
+                            last_error=comm_event.failure_reason or "ambiguous_provider_submission_requires_reconciliation",
+                        )
+                        logger.warning(
+                            f"EMAIL_SKIPPED_UNCERTAIN_TIMEOUT | lead_id={lead_id} | "
+                            f"comm_event_id={comm_event.id} | worker_id={worker_id}"
+                        )
+                        return False
                     comm_event.delivery_status = "PROCESSING"
                     db.commit()
                 comm_event_id = comm_event.id
@@ -532,6 +554,8 @@ class EmailPacingScheduler:
 
                     if not send_success:
                         reason = (last_outcome or {}).get("reason") or "SMTP transmission returned False or was suppressed"
+                        if last_outcome and (last_outcome.get("is_timeout") or last_outcome.get("status") == "uncertain_timeout"):
+                            raise _UncertainEmailDispatchError(reason)
                         if last_outcome and last_outcome.get("is_permanent"):
                             raise _PermanentEmailDispatchError(reason)
                         raise Exception(reason)
@@ -607,6 +631,7 @@ class EmailPacingScheduler:
                 err_str = str(exc)
                 err_trace = traceback.format_exc()
                 exec_time = time.time() - start_time
+                is_uncertain = isinstance(exc, _UncertainEmailDispatchError)
                 is_permanent = isinstance(exc, (PermanentSMTPError, _PermanentEmailDispatchError))
 
                 db = SessionLocal()
@@ -617,6 +642,40 @@ class EmailPacingScheduler:
 
                     curr_attempts = fresh_item.attempts if fresh_item else 1
                     lead_obj = crud.get_lead(db, lead_id)
+
+                    if is_uncertain:
+                        if fresh_item:
+                            fresh_item.status = "UNCERTAIN_TIMEOUT"
+                            fresh_item.last_error = err_str
+                            fresh_item.worker_id = None
+                        if lead_obj:
+                            lead_obj.email_status = "UNCERTAIN_TIMEOUT"
+                            lead_obj.workflow_last_error = err_str
+                            lead_obj.workflow_next_retry_at = None
+                            lead_obj.workflow_attempts = max(lead_obj.workflow_attempts or 0, curr_attempts)
+                        db.commit()
+
+                        if comm_event_id:
+                            ev = db.query(models.CommunicationEvent).filter(models.CommunicationEvent.id == comm_event_id).first()
+                            if ev:
+                                ev.delivery_status = "UNCERTAIN_TIMEOUT"
+                                ev.email_status = "UNCERTAIN_TIMEOUT"
+                                ev.retry_count = curr_attempts
+                                ev.failure_reason = err_str
+                                db.commit()
+
+                        from app.services.onboarding_workflow import WorkflowStage, log_workflow_event
+                        log_workflow_event(
+                            "EMAIL_AMBIGUOUS_TIMEOUT_RECONCILIATION_REQUIRED",
+                            lead_id=lead_id,
+                            workflow_stage=getattr(lead_obj, "workflow_stage", WorkflowStage.WELCOME_EMAIL_SCHEDULED.value),
+                            attempt_count=curr_attempts,
+                            channel="email",
+                            delivery_status="UNCERTAIN_TIMEOUT",
+                            failure_reason=err_str,
+                            request_id=correlation_id,
+                        )
+                        return False
 
                     if not is_permanent and curr_attempts < self.max_attempts:
                         # Exponential Backoff: 60s, 120s, 240s

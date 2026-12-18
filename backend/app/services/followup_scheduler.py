@@ -196,6 +196,22 @@ class FollowupScheduler:
             logger.warning(f"[{request_id}] FOLLOWUP_REACTIVATION_SKIPPED | lead_id={lead_id} | reason=lead_not_found")
             return False
 
+        from app.services.onboarding_workflow import OnboardingWorkflow
+        if OnboardingWorkflow.is_closed_or_handoff(lead):
+            logger.info(
+                f"[{request_id}] FOLLOWUP_REACTIVATION_BLOCKED | lead_id={lead_id} | "
+                f"event_id={event_id} | reason=closed_or_handoff"
+            )
+            return False
+
+        has_reply, reply_reason = OnboardingWorkflow.has_incoming_conversation_or_reply(db, lead)
+        if has_reply:
+            logger.info(
+                f"[{request_id}] FOLLOWUP_REACTIVATION_BLOCKED | lead_id={lead_id} | "
+                f"event_id={event_id} | reason={reply_reason}"
+            )
+            return False
+
         if not getattr(lead, "initial_followup_sequence_stopped", False):
             return True
 
@@ -262,6 +278,16 @@ class FollowupScheduler:
 
         if getattr(lead, "historical_import", False):
             logger.info(f"[{request_id}] FOLLOWUP_SCHEDULE_SKIPPED | reason=historical_lead | lead_id={lead_id}")
+            return 0
+
+        from app.services.onboarding_workflow import OnboardingWorkflow
+        if OnboardingWorkflow.is_closed_or_handoff(lead):
+            logger.info(f"[{request_id}] FOLLOWUP_SCHEDULE_SKIPPED | reason=closed_or_handoff | lead_id={lead_id}")
+            return 0
+
+        has_reply, reply_reason = OnboardingWorkflow.has_incoming_conversation_or_reply(db, lead)
+        if has_reply:
+            logger.info(f"[{request_id}] FOLLOWUP_SCHEDULE_SKIPPED | reason={reply_reason} | lead_id={lead_id}")
             return 0
 
         from app.services.consent_service import evaluate_lead_consent
