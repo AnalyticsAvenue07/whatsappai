@@ -58,6 +58,8 @@ def isolated_env(monkeypatch):
 
     for target in (
         "app.database.SessionLocal",
+        "app.api.webhooks.SessionLocal",
+        "app.api.webhooks._get_fresh_db",
         "app.services.lead_notification_scheduler.SessionLocal",
         "app.services.email_pacing_scheduler.SessionLocal",
         "app.services.lead_communication_queue.SessionLocal",
@@ -775,3 +777,182 @@ async def test_12_replies_optouts_and_terminal_statuses_stop_followups(db):
     assert lead_stop.workflow_stage == WorkflowStage.COMPLETED.value
     assert db.query(models.LeadFollowupSchedule).filter_by(lead_id=lead_stop.id, status="PENDING").count() == 0
     assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=lead_stop.id).first().status == "SUPPRESSED"
+
+
+# ── 13. Startup & Entry Recovery When Outbound Automation Is Disabled ────────
+
+@pytest.mark.asyncio
+async def test_13_startup_and_entry_recovery_when_outbound_disabled(db, monkeypatch):
+    lead = _create_lead(db, ext_id="rec_off_13")
+    _grant_consent(db, lead.id, "email", granted=True, source="telecrm_form")
+
+    # Simulate crashed task left in PROCESSING before restart with OUTBOUND_AUTOMATION_ENABLED=False
+    ep = models.EmailPacingQueue(
+        lead_id=lead.id,
+        correlation_id="req_13",
+        status="PROCESSING",
+        worker_id="crashed_worker",
+        attempts=1,
+        scheduled_send_at=datetime.now(tz=timezone.utc) - timedelta(minutes=2),
+    )
+    ev = models.CommunicationEvent(
+        lead_id=lead.id,
+        channel="email",
+        message_type="WELCOME_EMAIL",
+        recipient=lead.email,
+        delivery_status="PROCESSING",
+    )
+    db.add_all([ep, ev])
+    db.commit()
+
+    monkeypatch.setattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False)
+
+    # A. Entry check on _process_email_task resets PROCESSING -> SCHEDULED cleanly without altering attempts
+    sched = EmailPacingScheduler()
+    smtp_mock = AsyncMock(return_value=True)
+    with patch("app.services.email_pacing_scheduler._email_service.send_welcome_email", smtp_mock):
+        res = await sched._process_email_task(ep, worker_id="w_13")
+    assert res is False
+    smtp_mock.assert_not_awaited()
+
+    db.expire_all()
+    ep = db.query(models.EmailPacingQueue).filter_by(lead_id=lead.id).first()
+    ev = db.query(models.CommunicationEvent).filter_by(lead_id=lead.id, message_type="WELCOME_EMAIL").first()
+    assert ep.status == "SCHEDULED"
+    assert ep.worker_id is None
+    assert ep.attempts == 1
+    assert ev.delivery_status == "SCHEDULED"
+
+    # B. Put back in PROCESSING and verify start() recovers it even while OUTBOUND_AUTOMATION_ENABLED=False
+    ep.status = "PROCESSING"
+    ep.worker_id = "crashed_worker_2"
+    ev.delivery_status = "PROCESSING"
+    db.commit()
+
+    with patch("app.services.email_pacing_scheduler._email_service.send_welcome_email", smtp_mock):
+        await sched.start()
+        await sched.stop()
+    smtp_mock.assert_not_awaited()
+
+    db.expire_all()
+    ep = db.query(models.EmailPacingQueue).filter_by(lead_id=lead.id).first()
+    ev = db.query(models.CommunicationEvent).filter_by(lead_id=lead.id, message_type="WELCOME_EMAIL").first()
+    assert ep.status == "SCHEDULED"
+    assert ep.worker_id is None
+    assert ep.attempts == 1
+    assert ev.delivery_status == "SCHEDULED"
+
+
+# ── 14. Lock Cleanup on Exceptions & Non-Release of Unacquired Locks ─────────
+
+@pytest.mark.asyncio
+async def test_14_lock_cleanup_on_exceptions_and_busy_lock(db):
+    lead = _create_lead(db, ext_id="lock_exc_14")
+    _grant_consent(db, lead.id, "email", granted=True, source="telecrm_form")
+
+    sched = EmailPacingScheduler()
+    sched.enqueue_lead(lead.id, "req_14")
+    ep = db.query(models.EmailPacingQueue).filter_by(lead_id=lead.id).first()
+    ep.scheduled_send_at = datetime.now(tz=timezone.utc) - timedelta(seconds=10)
+    db.commit()
+
+    lock_key = f"email_lead_lock_{lead.id}"
+
+    # A. Lock already held by another worker -> must NOT release another worker's lock
+    db.add(models.JobLock(
+        lock_key=lock_key,
+        acquired_at=datetime.now(tz=timezone.utc),
+        expires_at=datetime.now(tz=timezone.utc) + timedelta(minutes=5),
+    ))
+    db.commit()
+
+    with patch("app.services.email_pacing_scheduler.DBLockManager.acquire_job_lock", new=AsyncMock(return_value=False)):
+        res_busy = await sched._process_email_task(ep, worker_id="w_14_busy")
+    assert res_busy is False
+    assert DBLockManager.is_locked(db, lock_key) is True
+
+    # Clean up simulated foreign lock
+    DBLockManager.release_job_lock(db, lock_key)
+    assert DBLockManager.is_locked(db, lock_key) is False
+
+    # B. Unexpected exception in Step 1 after lock acquired -> lock released
+    with patch("app.services.email_pacing_scheduler.crud.update_email_pacing_status", side_effect=RuntimeError("db write fail")):
+        res_step1_err = await sched._process_email_task(ep, worker_id="w_14_step1")
+    assert res_step1_err is False
+    assert DBLockManager.is_locked(db, lock_key) is False
+
+    # C. Unexpected exception in Step 2 after PROCESSING set -> lock released & task not stuck in PROCESSING
+    with patch("app.services.consent_service.evaluate_lead_consent", side_effect=RuntimeError("consent query error")):
+        res_step2_err = await sched._process_email_task(ep, worker_id="w_14_step2")
+    assert res_step2_err is False
+    assert DBLockManager.is_locked(db, lock_key) is False
+    db.expire_all()
+    ep = db.query(models.EmailPacingQueue).filter_by(lead_id=lead.id).first()
+    assert ep.status == "SCHEDULED"
+    assert ep.worker_id is None
+
+    # D. Unexpected exception in Step 3 CommunicationEvent setup -> lock released & task not stuck in PROCESSING
+    db.query(models.CommunicationEvent).filter_by(lead_id=lead.id, message_type="WELCOME_EMAIL").delete()
+    ep.scheduled_send_at = datetime.now(tz=timezone.utc) - timedelta(seconds=10)
+    db.commit()
+    smtp_guard = AsyncMock(side_effect=AssertionError("SMTP must not be reached when Step 3 fails"))
+    with patch("app.services.email_pacing_scheduler.crud.create_communication_event", side_effect=RuntimeError("event insert fail")), \
+         patch("app.services.email_pacing_scheduler._email_service.send_welcome_email", smtp_guard):
+        res_step3_err = await sched._process_email_task(ep, worker_id="w_14_step3")
+    assert res_step3_err is False
+    smtp_guard.assert_not_awaited()
+    assert DBLockManager.is_locked(db, lock_key) is False
+    db.expire_all()
+    ep = db.query(models.EmailPacingQueue).filter_by(lead_id=lead.id).first()
+    assert ep.status in ("SCHEDULED", "FAILED")
+    assert ep.status != "PROCESSING"
+
+
+# ── 15. Secondary Welcome Email Paths Enforce Consent, Closed/Handoff & Pacing
+
+@pytest.mark.asyncio
+async def test_15_all_welcome_email_paths_enforce_safety_guards(db, monkeypatch):
+    from app.api.webhooks import _task_greeting_email as webhook_greeting_email
+    from app.services.outbound_queue import OutboundQueue
+    from app.services.telecrm_service import NormalisedLead
+
+    # A. EmailService.send_welcome_email_detailed blocks closed/handoff leads
+    lead_won = _create_lead(db, ext_id="won_15", status="Won", email="won15@example.com")
+    _grant_consent(db, lead_won.id, "email", granted=True, source="telecrm_form")
+
+    es = EmailService()
+    with patch.object(es, "_smtp_send", AsyncMock(return_value="250 OK")) as smtp_spy:
+        res_won = await es.send_welcome_email_detailed(name=lead_won.name, email=lead_won.email, lead_id=lead_won.id)
+    assert res_won["success"] is False
+    assert res_won["reason"] == "closed_or_handoff"
+    smtp_spy.assert_not_awaited()
+
+    # B. webhooks._task_greeting_email routes through EmailPacingScheduler (never sends directly)
+    lead_wh = _create_lead(db, ext_id="wh_15", email="wh15@example.com")
+    _grant_consent(db, lead_wh.id, "email", granted=True, source="telecrm_form")
+    norm_wh = NormalisedLead(lead_id="wh_15", name=lead_wh.name, phone=lead_wh.phone, email=lead_wh.email, status="Fresh Lead", source="TeleCRM")
+
+    with patch.object(EmailService, "send_welcome_email", AsyncMock(return_value=True)) as direct_mock:
+        await webhook_greeting_email(norm_wh, lead_wh.id, "req_wh_15")
+    direct_mock.assert_not_awaited()
+    ep_wh = db.query(models.EmailPacingQueue).filter_by(lead_id=lead_wh.id).first()
+    assert ep_wh is not None and ep_wh.status == "SCHEDULED"
+
+    # C. OutboundQueue._send_email blocks duplicate and disabled outbound automation
+    lead_oq = _create_lead(db, ext_id="oq_15", email="oq15@example.com")
+    _grant_consent(db, lead_oq.id, "email", granted=True, source="telecrm_form")
+    lead_oq.welcome_email_sent = True
+    db.commit()
+
+    oq = OutboundQueue()
+    with patch.object(EmailService, "send_welcome_email", AsyncMock(return_value=True)) as oq_smtp:
+        await oq._send_email({"lead_id": lead_oq.id, "email": lead_oq.email, "name": lead_oq.name}, "req_oq_dup")
+    oq_smtp.assert_not_awaited()
+
+    lead_oq.welcome_email_sent = False
+    db.commit()
+    monkeypatch.setattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False)
+    with patch.object(EmailService, "send_welcome_email", AsyncMock(return_value=True)) as oq_off_smtp:
+        with pytest.raises(ValueError, match="OUTBOUND_AUTOMATION_DISABLED"):
+            await oq._send_email({"lead_id": lead_oq.id, "email": lead_oq.email, "name": lead_oq.name}, "req_oq_off")
+    oq_off_smtp.assert_not_awaited()

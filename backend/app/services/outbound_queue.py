@@ -2779,8 +2779,14 @@ class OutboundQueue:
         is_catchup = bool(payload.get("is_catchup_campaign"))
         event_id = payload.get("event_id")
 
-        # Re-enforce centralized email consent immediately before queued SMTP dispatch
+        # Re-enforce centralized email consent & safety guards immediately before queued SMTP dispatch
         if lead_id and not is_catchup and not payload.get("historical_campaign_id"):
+            if not getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
+                logger.warning(
+                    f"[{request_id}] QUEUE_EMAIL_PAUSED | lead_id={lead_id} | reason=outbound_automation_disabled"
+                )
+                raise ValueError("OUTBOUND_AUTOMATION_DISABLED")
+
             from app.services.consent_service import evaluate_lead_consent
             consent_res = evaluate_lead_consent(None, None, "email", lead_id=lead_id)
             if not consent_res.allowed:
@@ -2791,6 +2797,25 @@ class OutboundQueue:
                     st = "OPTED_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"
                     self._update_event_status(event_id, st, f"Email suppressed: {consent_res.reason}")
                 raise ValueError(f"CONSENT_SUPPRESSED:{consent_res.reason}")
+
+            if not payload.get("is_status_email"):
+                db_chk = SessionLocal()
+                try:
+                    chk_lead = crud.get_lead(db_chk, lead_id)
+                    if not chk_lead or getattr(chk_lead, "historical_import", False):
+                        if event_id:
+                            self._update_event_status(event_id, "SKIPPED_HISTORICAL", "Historical or missing lead")
+                        return
+                    from app.services.onboarding_workflow import OnboardingWorkflow
+                    if OnboardingWorkflow.is_closed_or_handoff(chk_lead):
+                        if event_id:
+                            self._update_event_status(event_id, "SUPPRESSED", "closed_or_handoff")
+                        return
+                    if chk_lead.welcome_email_sent or crud.has_sent_email(db_chk, lead_id, "welcome", "2.0"):
+                        logger.info(f"[{request_id}] QUEUE_EMAIL_SKIPPED_DUPLICATE | lead_id={lead_id}")
+                        return
+                finally:
+                    db_chk.close()
 
         if (not name or not str(name).strip()) and lead_id:
             db_resolve = SessionLocal()

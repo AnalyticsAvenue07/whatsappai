@@ -2567,7 +2567,8 @@ def recover_in_flight_email_tasks(db: Session) -> int:
     """
     Reset any 'PROCESSING' email queue tasks left behind by backend restart.
     - If email already marked welcome_email_sent=True -> status = COMPLETED
-    - Otherwise -> status = SCHEDULED with scheduled_send_at = max(NOW(), original_scheduled_send_at).
+    - Otherwise -> status = SCHEDULED with scheduled_send_at = max(NOW(), original_scheduled_send_at)
+      and any stuck PROCESSING WELCOME_EMAIL CommunicationEvent reset to SCHEDULED.
     Returns count of recovered items.
     """
     processing_items = (
@@ -2585,6 +2586,7 @@ def recover_in_flight_email_tasks(db: Session) -> int:
         elif has_sent_email(db, item.lead_id, "welcome", "2.0"):
             already_sent = True
 
+        item.worker_id = None
         if already_sent:
             item.status = "COMPLETED"
             item.sent_at = item.sent_at or now_utc
@@ -2594,6 +2596,18 @@ def recover_in_flight_email_tasks(db: Session) -> int:
             if original_sched and original_sched.tzinfo is None:
                 original_sched = original_sched.replace(tzinfo=timezone.utc)
             item.scheduled_send_at = max(now_utc, original_sched) if original_sched else now_utc
+            stuck_evs = (
+                db.query(models.CommunicationEvent)
+                .filter(
+                    models.CommunicationEvent.lead_id == item.lead_id,
+                    models.CommunicationEvent.channel == "email",
+                    models.CommunicationEvent.message_type == "WELCOME_EMAIL",
+                    models.CommunicationEvent.delivery_status == "PROCESSING",
+                )
+                .all()
+            )
+            for ev in stuck_evs:
+                ev.delivery_status = "SCHEDULED"
         recovered_count += 1
 
     if recovered_count > 0:

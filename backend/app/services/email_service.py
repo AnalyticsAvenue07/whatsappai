@@ -549,6 +549,10 @@ class EmailService:
                         )
                         if not consent_res.allowed:
                             suppression_reason = consent_res.reason
+                        elif not catchup_authorized:
+                            from app.services.onboarding_workflow import OnboardingWorkflow
+                            if OnboardingWorkflow.is_closed_or_handoff(eligibility_lead):
+                                suppression_reason = "closed_or_handoff"
 
                 if suppression_reason:
                     logger.warning(

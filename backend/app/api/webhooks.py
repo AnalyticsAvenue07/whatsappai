@@ -755,70 +755,44 @@ async def _task_greeting_email(
             )
             return
 
-        if db_lead.welcome_email_sent:
+        from app.services.onboarding_workflow import OnboardingWorkflow
+        if OnboardingWorkflow.is_closed_or_handoff(db_lead):
             logger.info(
-                f"[{request_id}] WELCOME_EMAIL_SKIPPED | reason=already_sent | "
-                f"lead_id={lead.lead_id} | email={lead.email}"
-            )
-            return
-
-        if not lead.email:
-            logger.info(
-                f"[{request_id}] WELCOME_EMAIL_SKIPPED | reason=no_email_address | "
+                f"[{request_id}] WELCOME_EMAIL_SKIPPED | reason=closed_or_handoff | "
                 f"lead_id={lead.lead_id}"
             )
             return
 
-        # ── Send welcome email ───────────────────────────────────────────
-        try:
-            success = await _email_service.send_welcome_email(
-                name=lead.name,
-                email=lead.email,
-                lead_id=db_lead_id,
+        if db_lead.welcome_email_sent or OnboardingWorkflow._has_existing_email_send_or_queue(db, db_lead):
+            logger.info(
+                f"[{request_id}] WELCOME_EMAIL_SKIPPED | reason=already_sent_or_queued | "
+                f"lead_id={lead.lead_id} | email={lead.email}"
             )
-            if success:
-                crud.mark_welcome_email_sent(db, db_lead_id)
+            return
 
-                # NEW: Persist CommunicationEvent for timeline
-                try:
-                    crud.create_communication_event(
-                        db,
-                        schemas.CommunicationEventCreate(
-                            lead_id=db_lead_id,
-                            channel="email",
-                            message_type="WELCOME_EMAIL",
-                            recipient=lead.email,
-                            subject="Welcome to Analytics Avenue",
-                            message=f"Welcome email sent to {lead.name or lead.email}",
-                            delivery_status="sent",
-                        ),
-                    )
-                except Exception:
-                    logger.warning(
-                        f"[{request_id}] WELCOME_EMAIL_EVENT_PERSIST_FAILED | lead_id={lead.lead_id}\n"
-                        + traceback.format_exc()
-                    )
+        from app.utils.comm_utils import validate_email
+        if not lead.email or not validate_email(lead.email):
+            logger.info(
+                f"[{request_id}] WELCOME_EMAIL_SKIPPED | reason=no_or_invalid_email_address | "
+                f"lead_id={lead.lead_id}"
+            )
+            return
 
-                # Update health state
-                _webhook_health["last_successful_greeting_email"] = timestamp
-
+        # ── Route through EmailPacingScheduler (never bypass 3-minute pacing) ──
+        try:
+            from app.services.email_pacing_scheduler import get_email_pacing_scheduler
+            entry = get_email_pacing_scheduler().enqueue_lead(
+                db_lead_id,
+                request_id or f"webhook_email_{db_lead_id}",
+            )
+            if entry is not None:
                 logger.info(
-                    f"[{request_id}] WELCOME_EMAIL_SENT | "
-                    f"lead_id={lead.lead_id} | "
-                    f"email={lead.email} | "
-                    f"name={lead.name!r} | "
-                    f"timestamp={timestamp}"
-                )
-            else:
-                logger.warning(
-                    f"[{request_id}] EMAIL_FAILED | "
-                    f"lead_id={lead.lead_id} | "
-                    f"email={lead.email} | "
-                    "reason=service_returned_false"
+                    f"[{request_id}] WELCOME_EMAIL_PACING_ENQUEUED | "
+                    f"lead_id={lead.lead_id} | email={lead.email} | status={entry.status}"
                 )
         except Exception:
             logger.error(
-                f"[{request_id}] EMAIL_FAILED | "
+                f"[{request_id}] EMAIL_ENQUEUE_FAILED | "
                 f"lead_id={lead.lead_id} | "
                 f"email={lead.email} | "
                 f"timestamp={timestamp}\n"

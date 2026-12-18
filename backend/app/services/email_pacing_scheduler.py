@@ -74,17 +74,16 @@ class EmailPacingScheduler:
             f"max_attempts={self.max_attempts}"
         )
 
-        # Run startup recovery for in-flight tasks (if outbound automation enabled)
-        if getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
-            db = SessionLocal()
-            try:
-                recovered_count = crud.recover_in_flight_email_tasks(db)
-                if recovered_count > 0:
-                    logger.info(f"EMAIL_PACING_RESTART_RECOVERED | tasks_recovered={recovered_count}")
-            except Exception as rec_err:
-                logger.error(f"EMAIL_PACING_RECOVERY_ERROR | error={rec_err}")
-            finally:
-                db.close()
+        # Run startup recovery for in-flight tasks (never dispatches SMTP; resets stuck PROCESSING rows)
+        db = SessionLocal()
+        try:
+            recovered_count = crud.recover_in_flight_email_tasks(db)
+            if recovered_count > 0:
+                logger.info(f"EMAIL_PACING_RESTART_RECOVERED | tasks_recovered={recovered_count}")
+        except Exception as rec_err:
+            logger.error(f"EMAIL_PACING_RECOVERY_ERROR | error={rec_err}")
+        finally:
+            db.close()
 
         self._stop_event.clear()
         self._worker_task = asyncio.create_task(self._worker_loop())
@@ -263,6 +262,8 @@ class EmailPacingScheduler:
         correlation_id = item.correlation_id
         lock_key = f"email_lead_lock_{lead_id}"
         now_iso = datetime.now(tz=timezone.utc).isoformat()
+        lock_acquired = False
+        comm_event_id: Optional[int] = None
 
         # Safety switch check before acquiring lock / incrementing attempts
         if not getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
@@ -280,6 +281,18 @@ class EmailPacingScheduler:
                     fresh_item.worker_id = None
                     if not fresh_item.scheduled_send_at:
                         fresh_item.scheduled_send_at = datetime.now(tz=timezone.utc)
+                    stuck_evs = (
+                        db_pause_entry.query(models.CommunicationEvent)
+                        .filter(
+                            models.CommunicationEvent.lead_id == lead_id,
+                            models.CommunicationEvent.channel == "email",
+                            models.CommunicationEvent.message_type == "WELCOME_EMAIL",
+                            models.CommunicationEvent.delivery_status == "PROCESSING",
+                        )
+                        .all()
+                    )
+                    for ev_stuck in stuck_evs:
+                        ev_stuck.delivery_status = "SCHEDULED"
                     db_pause_entry.commit()
             except Exception:
                 db_pause_entry.rollback()
@@ -288,428 +301,471 @@ class EmailPacingScheduler:
                 db_pause_entry.close()
             return False
 
-        # Step 1: Acquire per-lead lock
-        db = SessionLocal()
         try:
-            lock_acquired = await DBLockManager.acquire_job_lock(db, lock_key, ttl_seconds=300, timeout_seconds=2)
-            if not lock_acquired:
-                logger.warning(f"EMAIL_LEAD_LOCK_BUSY | lead_id={lead_id} | worker_id={worker_id}")
-                return False
+            # Step 1: Acquire per-lead lock
+            db = SessionLocal()
+            try:
+                lock_acquired = await DBLockManager.acquire_job_lock(db, lock_key, ttl_seconds=300, timeout_seconds=2)
+                if not lock_acquired:
+                    logger.warning(f"EMAIL_LEAD_LOCK_BUSY | lead_id={lead_id} | worker_id={worker_id}")
+                    return False
 
-            crud.update_email_pacing_status(db, item.id, status="PROCESSING", worker_id=worker_id, increment_attempts=True)
-            logger.info(f"EMAIL_TASK_PROCESSING | lead_id={lead_id} | correlation_id={correlation_id} | worker_id={worker_id}")
-        finally:
-            db.close()
+                crud.update_email_pacing_status(db, item.id, status="PROCESSING", worker_id=worker_id, increment_attempts=True)
+                logger.info(f"EMAIL_TASK_PROCESSING | lead_id={lead_id} | correlation_id={correlation_id} | worker_id={worker_id}")
+            finally:
+                db.close()
 
-        # Step 2: Validate lead and check historical / idempotency state
-        db = SessionLocal()
-        try:
-            db_lead = crud.get_lead(db, lead_id)
-            if not db_lead:
-                crud.update_email_pacing_status(db, item.id, status="FAILED", last_error="Lead not found in DB")
-                DBLockManager.release_job_lock(db, lock_key)
-                return False
+            # Step 2: Validate lead and check historical / idempotency state
+            db = SessionLocal()
+            try:
+                db_lead = crud.get_lead(db, lead_id)
+                if not db_lead:
+                    crud.update_email_pacing_status(db, item.id, status="FAILED", worker_id=None, last_error="Lead not found in DB")
+                    return False
 
-            if getattr(db_lead, "historical_import", False):
-                crud.update_email_pacing_status(db, item.id, status="SKIPPED_HISTORICAL", last_error="Historical lead")
-                logger.info(f"EMAIL_SKIPPED_HISTORICAL | lead_id={lead_id} | worker_id={worker_id}")
-                DBLockManager.release_job_lock(db, lock_key)
-                return True
+                if getattr(db_lead, "historical_import", False):
+                    crud.update_email_pacing_status(db, item.id, status="SKIPPED_HISTORICAL", last_error="Historical lead")
+                    logger.info(f"EMAIL_SKIPPED_HISTORICAL | lead_id={lead_id} | worker_id={worker_id}")
+                    return True
 
-            from app.services.consent_service import evaluate_lead_consent
-            from app.services.onboarding_workflow import OnboardingWorkflow, WorkflowStage, log_workflow_event
+                from app.services.consent_service import evaluate_lead_consent
+                from app.services.onboarding_workflow import OnboardingWorkflow, WorkflowStage, log_workflow_event
 
-            consent_res = evaluate_lead_consent(db, db_lead, "email", lead_id=lead_id)
-            if not consent_res.allowed:
-                skip_status = "SKIPPED_OPT_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"
-                crud.update_email_pacing_status(
-                    db, item.id, status=skip_status,
-                    last_error=consent_res.reason
-                )
-                db_lead.email_status = "OPTED_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"
-                existing_ev = (
+                consent_res = evaluate_lead_consent(db, db_lead, "email", lead_id=lead_id)
+                if not consent_res.allowed:
+                    skip_status = "SKIPPED_OPT_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"
+                    crud.update_email_pacing_status(
+                        db, item.id, status=skip_status,
+                        last_error=consent_res.reason
+                    )
+                    db_lead.email_status = "OPTED_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"
+                    existing_ev = (
+                        db.query(models.CommunicationEvent)
+                        .filter(
+                            models.CommunicationEvent.lead_id == lead_id,
+                            models.CommunicationEvent.channel == "email",
+                            models.CommunicationEvent.message_type == "WELCOME_EMAIL",
+                        )
+                        .first()
+                    )
+                    if existing_ev and existing_ev.delivery_status not in ("SENT", "DELIVERED", "READ"):
+                        existing_ev.delivery_status = skip_status
+                        existing_ev.failure_reason = consent_res.reason
+                    log_workflow_event(
+                        "EMAIL_SKIPPED_CONSENT",
+                        lead_id=lead_id,
+                        workflow_stage=getattr(db_lead, "workflow_stage", WorkflowStage.CRM_RECEIVED.value),
+                        attempt_count=item.attempts or 0,
+                        channel="email",
+                        delivery_status=skip_status,
+                        failure_reason=consent_res.reason,
+                        request_id=correlation_id,
+                    )
+                    if not OnboardingWorkflow.is_closed_or_handoff(db_lead):
+                        OnboardingWorkflow.schedule_welcome_whatsapp_for_lead(
+                            db,
+                            db_lead,
+                            request_id=correlation_id,
+                            trigger_source="email_suppressed_by_consent",
+                            advance_stage=True,
+                        )
+                    db.commit()
+                    return True
+
+                if getattr(db_lead, "handoff_active", False) or OnboardingWorkflow.is_closed_or_handoff(db_lead):
+                    crud.update_email_pacing_status(
+                        db, item.id, status="SUPPRESSED",
+                        last_error="handoff_active_or_closed_status"
+                    )
+                    OnboardingWorkflow.on_followups_stopped_or_completed(
+                        db, db_lead, reason="closed_or_handoff", channel="email", request_id=correlation_id
+                    )
+                    db.commit()
+                    return True
+
+                existing_sent_ev = (
                     db.query(models.CommunicationEvent)
                     .filter(
                         models.CommunicationEvent.lead_id == lead_id,
                         models.CommunicationEvent.channel == "email",
                         models.CommunicationEvent.message_type == "WELCOME_EMAIL",
                     )
+                    .order_by(models.CommunicationEvent.id.desc())
                     .first()
                 )
-                if existing_ev and existing_ev.delivery_status not in ("SENT", "DELIVERED", "READ"):
-                    existing_ev.delivery_status = skip_status
-                    existing_ev.failure_reason = consent_res.reason
-                log_workflow_event(
-                    "EMAIL_SKIPPED_CONSENT",
-                    lead_id=lead_id,
-                    workflow_stage=getattr(db_lead, "workflow_stage", WorkflowStage.CRM_RECEIVED.value),
-                    attempt_count=item.attempts or 0,
-                    channel="email",
-                    delivery_status=skip_status,
-                    failure_reason=consent_res.reason,
-                    request_id=correlation_id,
+                ev_already_sent = bool(
+                    existing_sent_ev
+                    and (
+                        existing_sent_ev.wamid is not None
+                        or str(existing_sent_ev.delivery_status or "").upper() in ("SENT", "DELIVERED", "READ", "COMPLETED")
+                    )
                 )
-                if not OnboardingWorkflow.is_closed_or_handoff(db_lead):
-                    OnboardingWorkflow.schedule_welcome_whatsapp_for_lead(
+                already_sent = db_lead.welcome_email_sent or crud.has_sent_email(db, lead_id, "welcome", "2.0") or ev_already_sent
+                if already_sent:
+                    crud.update_email_pacing_status(db, item.id, status="COMPLETED", sent_at=datetime.now(tz=timezone.utc))
+                    OnboardingWorkflow.on_welcome_email_accepted(
                         db,
-                        db_lead,
+                        lead_id,
+                        provider_message_id=existing_sent_ev.wamid if existing_sent_ev else None,
+                        attempt_count=item.attempts or 1,
                         request_id=correlation_id,
-                        trigger_source="email_suppressed_by_consent",
-                        advance_stage=True,
                     )
-                db.commit()
-                DBLockManager.release_job_lock(db, lock_key)
-                return True
+                    logger.info(f"EMAIL_SKIPPED_ALREADY_SENT | lead_id={lead_id} | worker_id={worker_id}")
+                    return True
 
-            if getattr(db_lead, "handoff_active", False) or OnboardingWorkflow.is_closed_or_handoff(db_lead):
-                crud.update_email_pacing_status(
-                    db, item.id, status="SUPPRESSED",
-                    last_error="handoff_active_or_closed_status"
-                )
-                OnboardingWorkflow.on_followups_stopped_or_completed(
-                    db, db_lead, reason="closed_or_handoff", channel="email", request_id=correlation_id
-                )
-                db.commit()
-                DBLockManager.release_job_lock(db, lock_key)
-                return True
-
-            existing_sent_ev = (
-                db.query(models.CommunicationEvent)
-                .filter(
-                    models.CommunicationEvent.lead_id == lead_id,
-                    models.CommunicationEvent.channel == "email",
-                    models.CommunicationEvent.message_type == "WELCOME_EMAIL",
-                )
-                .order_by(models.CommunicationEvent.id.desc())
-                .first()
-            )
-            ev_already_sent = bool(
-                existing_sent_ev
-                and (
-                    existing_sent_ev.wamid is not None
-                    or str(existing_sent_ev.delivery_status or "").upper() in ("SENT", "DELIVERED", "READ", "COMPLETED")
-                )
-            )
-            already_sent = db_lead.welcome_email_sent or crud.has_sent_email(db, lead_id, "welcome", "2.0") or ev_already_sent
-            if already_sent:
-                crud.update_email_pacing_status(db, item.id, status="COMPLETED", sent_at=datetime.now(tz=timezone.utc))
-                OnboardingWorkflow.on_welcome_email_accepted(
-                    db,
-                    lead_id,
-                    provider_message_id=existing_sent_ev.wamid if existing_sent_ev else None,
-                    attempt_count=item.attempts or 1,
-                    request_id=correlation_id,
-                )
-                logger.info(f"EMAIL_SKIPPED_ALREADY_SENT | lead_id={lead_id} | worker_id={worker_id}")
-                DBLockManager.release_job_lock(db, lock_key)
-                return True
-
-            if not db_lead.email or not validate_email(db_lead.email):
-                err_msg = "Invalid or missing email address"
-                crud.update_email_pacing_status(db, item.id, status="FAILED", last_error=err_msg)
-                db_lead.email_status = "FAILED"
-                db_lead.workflow_last_error = err_msg
-                db_lead.workflow_next_retry_at = None
-                if existing_sent_ev and existing_sent_ev.delivery_status not in ("SENT", "DELIVERED", "READ"):
-                    existing_sent_ev.delivery_status = "FAILED"
-                    existing_sent_ev.failure_reason = err_msg
-                db.commit()
-                log_workflow_event(
-                    "EMAIL_FAILED_INVALID_ADDRESS",
-                    lead_id=lead_id,
-                    workflow_stage=getattr(db_lead, "workflow_stage", WorkflowStage.CRM_RECEIVED.value),
-                    attempt_count=item.attempts or 0,
-                    channel="email",
-                    delivery_status="FAILED",
-                    failure_reason=err_msg,
-                    request_id=correlation_id,
-                )
-                DBLockManager.release_job_lock(db, lock_key)
-                return False
-
-            email_addr = db_lead.email
-            lead_name = db_lead.name or ""
-            lead_source = db_lead.source or ""
-        finally:
-            db.close()
-
-        # Step 3: Lifecycle State Transitions & SMTP Execution
-        comm_event_id = None
-        db = SessionLocal()
-        try:
-            # Ensure CommunicationEvent exists
-            comm_event = (
-                db.query(models.CommunicationEvent)
-                .filter(
-                    models.CommunicationEvent.lead_id == lead_id,
-                    models.CommunicationEvent.message_type == "WELCOME_EMAIL",
-                )
-                .order_by(models.CommunicationEvent.created_at.desc())
-                .first()
-            )
-            if not comm_event:
-                comm_event = crud.create_communication_event(
-                    db,
-                    schemas.CommunicationEventCreate(
-                        lead_id=lead_id,
-                        channel="email",
-                        message_type="WELCOME_EMAIL",
-                        recipient=email_addr,
-                        subject="Welcome to Analytics Avenue",
-                        message=f"Welcome email for {lead_name}",
-                        delivery_status="PROCESSING",
-                        template_name=EMAIL_TEMPLATE_NAME,
-                        message_version=EMAIL_MESSAGE_VERSION,
-                        priority=1,
-                    )
-                )
-            else:
-                comm_event.delivery_status = "PROCESSING"
-                db.commit()
-            comm_event_id = comm_event.id
-        finally:
-            db.close()
-
-        provider_msg_id: Optional[str] = None
-        curr_attempts = 1
-
-        # Final safety switch check immediately before SMTP provider call
-        if not getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
-            logger.warning(
-                f"EMAIL_SMTP_ABORTED_OUTBOUND_DISABLED | lead_id={lead_id} | "
-                f"correlation_id={correlation_id} | worker_id={worker_id}"
-            )
-            db_pause = SessionLocal()
-            try:
-                fresh_item = db_pause.query(models.EmailPacingQueue).filter(
-                    models.EmailPacingQueue.id == item.id
-                ).first()
-                if fresh_item:
-                    fresh_item.status = "SCHEDULED"
-                    fresh_item.attempts = max(0, (fresh_item.attempts or 1) - 1)
-                    fresh_item.worker_id = None
-                    if not fresh_item.scheduled_send_at:
-                        fresh_item.scheduled_send_at = datetime.now(tz=timezone.utc)
-                if comm_event_id:
-                    ev_pause = db_pause.query(models.CommunicationEvent).filter(
-                        models.CommunicationEvent.id == comm_event_id
-                    ).first()
-                    if ev_pause and ev_pause.delivery_status == "PROCESSING":
-                        ev_pause.delivery_status = "SCHEDULED"
-                db_pause.commit()
-            except Exception:
-                db_pause.rollback()
-                raise
-            finally:
-                DBLockManager.release_job_lock(db_pause, lock_key)
-                db_pause.close()
-            return False
-
-        try:
-            # Send Email via EmailService before recording SMTP acceptance (SENT, never DELIVERED)
-            if settings.SMTP_HOST and settings.SMTP_USERNAME:
-                send_success = await _email_service.send_welcome_email(
-                    name=lead_name,
-                    email=email_addr,
-                    source=lead_source,
-                    created_date="",
-                    lead_id=lead_id,
-                )
-                last_outcome = None
-                if hasattr(_email_service, "get_last_outcome"):
-                    cand = _email_service.get_last_outcome(lead_id=lead_id, email=email_addr)
-                    if isinstance(cand, dict):
-                        last_outcome = cand
-
-                if last_outcome and isinstance(last_outcome.get("message_id"), str):
-                    provider_msg_id = last_outcome["message_id"]
-
-                if not send_success:
-                    reason = (last_outcome or {}).get("reason") or "SMTP transmission returned False or was suppressed"
-                    if last_outcome and last_outcome.get("is_permanent"):
-                        raise _PermanentEmailDispatchError(reason)
-                    raise Exception(reason)
-            else:
-                logger.warning(f"EMAIL_SKIPPED_SMTP_UNCONFIGURED | lead_id={lead_id}")
-                db_unconf = SessionLocal()
-                try:
-                    crud.update_communication_event_status(
-                        db_unconf, comm_event_id, delivery_status="FAILED", failure_reason="smtp_unconfigured"
-                    )
-                    crud.update_email_pacing_status(
-                        db_unconf, item.id, status="FAILED", last_error="smtp_unconfigured"
-                    )
-                    lead_unconf = crud.get_lead(db_unconf, lead_id)
-                    if lead_unconf:
-                        lead_unconf.email_status = "FAILED"
-                        lead_unconf.workflow_last_error = "smtp_unconfigured"
-                        lead_unconf.workflow_next_retry_at = None
-                        db_unconf.commit()
-                    DBLockManager.release_job_lock(db_unconf, lock_key)
-                finally:
-                    db_unconf.close()
-                return False
-
-            # Transition: SENT (Provider SMTP accepted; delivery is not prematurely assumed)
-            now_accepted = datetime.now(tz=timezone.utc)
-            db = SessionLocal()
-            try:
-                crud.mark_welcome_email_sent(db, lead_id)
-                crud.record_sent_email(db, lead_id, campaign_type="welcome", template_version=EMAIL_MESSAGE_VERSION)
-
-                comm_ev = db.query(models.CommunicationEvent).filter(models.CommunicationEvent.id == comm_event_id).first()
-                if comm_ev:
-                    comm_ev.delivery_status = "SENT"
-                    comm_ev.email_status = "SENT"
-                    comm_ev.provider_status = "accepted"
-                    comm_ev.sent_at = now_accepted
-                    comm_ev.failure_reason = None
-                    if provider_msg_id:
-                        comm_ev.wamid = provider_msg_id
-
-                # Synchronize Lead & Queue item status
-                lead = crud.get_lead(db, lead_id)
-                if lead:
-                    lead.email_status = "SENT"
-                    lead.email_sent_at = now_accepted
-                    lead.workflow_last_error = None
-                    lead.workflow_next_retry_at = None
-                fresh_item = db.query(models.EmailPacingQueue).filter(models.EmailPacingQueue.id == item.id).first()
-                curr_attempts = fresh_item.attempts if fresh_item else 1
-                crud.update_email_pacing_status(db, item.id, status="COMPLETED", sent_at=now_accepted)
-
-                # Advance sequential workflow: WELCOME_EMAIL_SENT -> schedule Welcome WhatsApp template
-                from app.services.onboarding_workflow import OnboardingWorkflow, log_workflow_event
-                OnboardingWorkflow.on_welcome_email_accepted(
-                    db,
-                    lead_id,
-                    provider_message_id=provider_msg_id,
-                    attempt_count=curr_attempts,
-                    request_id=correlation_id,
-                )
-
-                DBLockManager.release_job_lock(db, lock_key)
-            finally:
-                db.close()
-
-            exec_time = time.time() - start_time
-            logger.info(
-                f"EMAIL_SENT_SMTP_ACCEPTED | lead_id={lead_id} | correlation_id={correlation_id} | "
-                f"comm_event_id={comm_event_id} | provider_message_id={provider_msg_id or 'none'} | "
-                f"recipient={email_addr} | worker_id={worker_id} | execution_time={exec_time:.2f}s | timestamp={now_accepted.isoformat()}"
-            )
-            return True
-
-        except Exception as exc:
-            err_str = str(exc)
-            err_trace = traceback.format_exc()
-            exec_time = time.time() - start_time
-            is_permanent = isinstance(exc, (PermanentSMTPError, _PermanentEmailDispatchError))
-
-            db = SessionLocal()
-            try:
-                fresh_item = db.query(models.EmailPacingQueue).filter(
-                    models.EmailPacingQueue.id == item.id
-                ).first()
-
-                curr_attempts = fresh_item.attempts if fresh_item else 1
-                lead_obj = crud.get_lead(db, lead_id)
-
-                if not is_permanent and curr_attempts < self.max_attempts:
-                    # Exponential Backoff: 60s, 120s, 240s
-                    backoff_secs = 60 * (2 ** (curr_attempts - 1))
-                    next_retry_at = datetime.now(tz=timezone.utc) + timedelta(seconds=backoff_secs)
-
-                    if fresh_item:
-                        fresh_item.status = "SCHEDULED"
-                        fresh_item.scheduled_send_at = next_retry_at
-                        fresh_item.last_error = err_str
-                    if lead_obj:
-                        lead_obj.email_status = "RETRY_QUEUED"
-                        lead_obj.workflow_last_error = err_str
-                        lead_obj.workflow_next_retry_at = next_retry_at
-                        lead_obj.workflow_attempts = max(lead_obj.workflow_attempts or 0, curr_attempts)
+                if not db_lead.email or not validate_email(db_lead.email):
+                    err_msg = "Invalid or missing email address"
+                    crud.update_email_pacing_status(db, item.id, status="FAILED", last_error=err_msg)
+                    db_lead.email_status = "FAILED"
+                    db_lead.workflow_last_error = err_msg
+                    db_lead.workflow_next_retry_at = None
+                    if existing_sent_ev and existing_sent_ev.delivery_status not in ("SENT", "DELIVERED", "READ"):
+                        existing_sent_ev.delivery_status = "FAILED"
+                        existing_sent_ev.failure_reason = err_msg
                     db.commit()
-
-                    if comm_event_id:
-                        ev = db.query(models.CommunicationEvent).filter(models.CommunicationEvent.id == comm_event_id).first()
-                        if ev:
-                            ev.delivery_status = "RETRY_QUEUED"
-                            ev.email_status = "RETRY_QUEUED"
-                            ev.retry_count = curr_attempts
-                            ev.failure_reason = err_str
-                            db.commit()
-
-                    from app.services.onboarding_workflow import WorkflowStage, log_workflow_event
                     log_workflow_event(
-                        "EMAIL_RETRY_SCHEDULED",
+                        "EMAIL_FAILED_INVALID_ADDRESS",
                         lead_id=lead_id,
-                        workflow_stage=getattr(lead_obj, "workflow_stage", WorkflowStage.WELCOME_EMAIL_SCHEDULED.value),
-                        scheduled_time=next_retry_at,
-                        attempt_count=curr_attempts,
-                        channel="email",
-                        delivery_status="RETRY_QUEUED",
-                        failure_reason=err_str,
-                        request_id=correlation_id,
-                    )
-                else:
-                    # Permanent error or max retries exceeded -> FAILED & DeadLetterQueue (WhatsApp stays blocked!)
-                    crud.update_email_pacing_status(db, item.id, status="FAILED", last_error=err_str)
-                    if lead_obj:
-                        lead_obj.email_status = "FAILED"
-                        lead_obj.workflow_last_error = err_str
-                        lead_obj.workflow_next_retry_at = None
-                        lead_obj.workflow_attempts = max(lead_obj.workflow_attempts or 0, curr_attempts)
-                        db.commit()
-                    if comm_event_id:
-                        ev = db.query(models.CommunicationEvent).filter(models.CommunicationEvent.id == comm_event_id).first()
-                        if ev:
-                            ev.delivery_status = "FAILED"
-                            ev.email_status = "FAILED"
-                            ev.retry_count = curr_attempts
-                            ev.failure_reason = err_str
-                            db.commit()
-
-                    # Dead Letter Queue insertion
-                    try:
-                        dlq_entry = models.DeadLetterQueue(
-                            task_type="WELCOME_EMAIL",
-                            payload={
-                                "lead_id": lead_id,
-                                "email": email_addr,
-                                "correlation_id": correlation_id,
-                                "is_permanent": is_permanent,
-                            },
-                            error_message=err_str,
-                            attempts=curr_attempts,
-                            lead_id=lead_id,
-                            request_id=correlation_id,
-                        )
-                        db.add(dlq_entry)
-                        db.commit()
-                        logger.error(
-                            f"EMAIL_DEAD_LETTER_QUEUED | lead_id={lead_id} | correlation_id={correlation_id} | "
-                            f"attempts={curr_attempts} | permanent={is_permanent} | error={err_str}"
-                        )
-                    except Exception as dlq_err:
-                        logger.error(f"DLQ_INSERTION_ERROR | lead_id={lead_id} | error={dlq_err}")
-
-                    from app.services.onboarding_workflow import WorkflowStage, log_workflow_event
-                    log_workflow_event(
-                        "EMAIL_FAILED_PERMANENT",
-                        lead_id=lead_id,
-                        workflow_stage=getattr(lead_obj, "workflow_stage", WorkflowStage.WELCOME_EMAIL_SCHEDULED.value),
-                        attempt_count=curr_attempts,
+                        workflow_stage=getattr(db_lead, "workflow_stage", WorkflowStage.CRM_RECEIVED.value),
+                        attempt_count=item.attempts or 0,
                         channel="email",
                         delivery_status="FAILED",
-                        failure_reason=err_str,
+                        failure_reason=err_msg,
                         request_id=correlation_id,
                     )
+                    return False
 
-                DBLockManager.release_job_lock(db, lock_key)
-                return False
+                email_addr = db_lead.email
+                lead_name = db_lead.name or ""
+                lead_source = db_lead.source or ""
             finally:
                 db.close()
+
+            # Step 3: Lifecycle State Transitions & SMTP Execution
+            db = SessionLocal()
+            try:
+                # Ensure CommunicationEvent exists
+                comm_event = (
+                    db.query(models.CommunicationEvent)
+                    .filter(
+                        models.CommunicationEvent.lead_id == lead_id,
+                        models.CommunicationEvent.message_type == "WELCOME_EMAIL",
+                    )
+                    .order_by(models.CommunicationEvent.created_at.desc())
+                    .first()
+                )
+                if not comm_event:
+                    comm_event = crud.create_communication_event(
+                        db,
+                        schemas.CommunicationEventCreate(
+                            lead_id=lead_id,
+                            channel="email",
+                            message_type="WELCOME_EMAIL",
+                            recipient=email_addr,
+                            subject="Welcome to Analytics Avenue",
+                            message=f"Welcome email for {lead_name}",
+                            delivery_status="PROCESSING",
+                            template_name=EMAIL_TEMPLATE_NAME,
+                            message_version=EMAIL_MESSAGE_VERSION,
+                            priority=1,
+                        )
+                    )
+                else:
+                    comm_event.delivery_status = "PROCESSING"
+                    db.commit()
+                comm_event_id = comm_event.id
+            finally:
+                db.close()
+
+            provider_msg_id: Optional[str] = None
+            curr_attempts = 1
+
+            # Final safety switch check immediately before SMTP provider call
+            if not getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
+                logger.warning(
+                    f"EMAIL_SMTP_ABORTED_OUTBOUND_DISABLED | lead_id={lead_id} | "
+                    f"correlation_id={correlation_id} | worker_id={worker_id}"
+                )
+                db_pause = SessionLocal()
+                try:
+                    fresh_item = db_pause.query(models.EmailPacingQueue).filter(
+                        models.EmailPacingQueue.id == item.id
+                    ).first()
+                    if fresh_item:
+                        fresh_item.status = "SCHEDULED"
+                        fresh_item.attempts = max(0, (fresh_item.attempts or 1) - 1)
+                        fresh_item.worker_id = None
+                        if not fresh_item.scheduled_send_at:
+                            fresh_item.scheduled_send_at = datetime.now(tz=timezone.utc)
+                    if comm_event_id:
+                        ev_pause = db_pause.query(models.CommunicationEvent).filter(
+                            models.CommunicationEvent.id == comm_event_id
+                        ).first()
+                        if ev_pause and ev_pause.delivery_status == "PROCESSING":
+                            ev_pause.delivery_status = "SCHEDULED"
+                    db_pause.commit()
+                except Exception:
+                    db_pause.rollback()
+                    raise
+                finally:
+                    db_pause.close()
+                return False
+
+            try:
+                # Send Email via EmailService before recording SMTP acceptance (SENT, never DELIVERED)
+                if settings.SMTP_HOST and settings.SMTP_USERNAME:
+                    send_success = await _email_service.send_welcome_email(
+                        name=lead_name,
+                        email=email_addr,
+                        source=lead_source,
+                        created_date="",
+                        lead_id=lead_id,
+                    )
+                    last_outcome = None
+                    if hasattr(_email_service, "get_last_outcome"):
+                        cand = _email_service.get_last_outcome(lead_id=lead_id, email=email_addr)
+                        if isinstance(cand, dict):
+                            last_outcome = cand
+
+                    if last_outcome and isinstance(last_outcome.get("message_id"), str):
+                        provider_msg_id = last_outcome["message_id"]
+
+                    if not send_success:
+                        reason = (last_outcome or {}).get("reason") or "SMTP transmission returned False or was suppressed"
+                        if last_outcome and last_outcome.get("is_permanent"):
+                            raise _PermanentEmailDispatchError(reason)
+                        raise Exception(reason)
+                else:
+                    logger.warning(f"EMAIL_SKIPPED_SMTP_UNCONFIGURED | lead_id={lead_id}")
+                    db_unconf = SessionLocal()
+                    try:
+                        crud.update_communication_event_status(
+                            db_unconf, comm_event_id, delivery_status="FAILED", failure_reason="smtp_unconfigured"
+                        )
+                        crud.update_email_pacing_status(
+                            db_unconf, item.id, status="FAILED", last_error="smtp_unconfigured"
+                        )
+                        lead_unconf = crud.get_lead(db_unconf, lead_id)
+                        if lead_unconf:
+                            lead_unconf.email_status = "FAILED"
+                            lead_unconf.workflow_last_error = "smtp_unconfigured"
+                            lead_unconf.workflow_next_retry_at = None
+                            db_unconf.commit()
+                    finally:
+                        db_unconf.close()
+                    return False
+
+                # Transition: SENT (Provider SMTP accepted; delivery is not prematurely assumed)
+                now_accepted = datetime.now(tz=timezone.utc)
+                db = SessionLocal()
+                try:
+                    crud.mark_welcome_email_sent(db, lead_id)
+                    crud.record_sent_email(db, lead_id, campaign_type="welcome", template_version=EMAIL_MESSAGE_VERSION)
+
+                    comm_ev = db.query(models.CommunicationEvent).filter(models.CommunicationEvent.id == comm_event_id).first()
+                    if comm_ev:
+                        comm_ev.delivery_status = "SENT"
+                        comm_ev.email_status = "SENT"
+                        comm_ev.provider_status = "accepted"
+                        comm_ev.sent_at = now_accepted
+                        comm_ev.failure_reason = None
+                        if provider_msg_id:
+                            comm_ev.wamid = provider_msg_id
+
+                    # Synchronize Lead & Queue item status
+                    lead = crud.get_lead(db, lead_id)
+                    if lead:
+                        lead.email_status = "SENT"
+                        lead.email_sent_at = now_accepted
+                        lead.workflow_last_error = None
+                        lead.workflow_next_retry_at = None
+                    fresh_item = db.query(models.EmailPacingQueue).filter(models.EmailPacingQueue.id == item.id).first()
+                    curr_attempts = fresh_item.attempts if fresh_item else 1
+                    crud.update_email_pacing_status(db, item.id, status="COMPLETED", sent_at=now_accepted)
+
+                    # Advance sequential workflow: WELCOME_EMAIL_SENT -> schedule Welcome WhatsApp template
+                    from app.services.onboarding_workflow import OnboardingWorkflow, log_workflow_event
+                    OnboardingWorkflow.on_welcome_email_accepted(
+                        db,
+                        lead_id,
+                        provider_message_id=provider_msg_id,
+                        attempt_count=curr_attempts,
+                        request_id=correlation_id,
+                    )
+                finally:
+                    db.close()
+
+                exec_time = time.time() - start_time
+                logger.info(
+                    f"EMAIL_SENT_SMTP_ACCEPTED | lead_id={lead_id} | correlation_id={correlation_id} | "
+                    f"comm_event_id={comm_event_id} | provider_message_id={provider_msg_id or 'none'} | "
+                    f"recipient={email_addr} | worker_id={worker_id} | execution_time={exec_time:.2f}s | timestamp={now_accepted.isoformat()}"
+                )
+                return True
+
+            except Exception as exc:
+                err_str = str(exc)
+                err_trace = traceback.format_exc()
+                exec_time = time.time() - start_time
+                is_permanent = isinstance(exc, (PermanentSMTPError, _PermanentEmailDispatchError))
+
+                db = SessionLocal()
+                try:
+                    fresh_item = db.query(models.EmailPacingQueue).filter(
+                        models.EmailPacingQueue.id == item.id
+                    ).first()
+
+                    curr_attempts = fresh_item.attempts if fresh_item else 1
+                    lead_obj = crud.get_lead(db, lead_id)
+
+                    if not is_permanent and curr_attempts < self.max_attempts:
+                        # Exponential Backoff: 60s, 120s, 240s
+                        backoff_secs = 60 * (2 ** (curr_attempts - 1))
+                        next_retry_at = datetime.now(tz=timezone.utc) + timedelta(seconds=backoff_secs)
+
+                        if fresh_item:
+                            fresh_item.status = "SCHEDULED"
+                            fresh_item.scheduled_send_at = next_retry_at
+                            fresh_item.last_error = err_str
+                            fresh_item.worker_id = None
+                        if lead_obj:
+                            lead_obj.email_status = "RETRY_QUEUED"
+                            lead_obj.workflow_last_error = err_str
+                            lead_obj.workflow_next_retry_at = next_retry_at
+                            lead_obj.workflow_attempts = max(lead_obj.workflow_attempts or 0, curr_attempts)
+                        db.commit()
+
+                        if comm_event_id:
+                            ev = db.query(models.CommunicationEvent).filter(models.CommunicationEvent.id == comm_event_id).first()
+                            if ev:
+                                ev.delivery_status = "RETRY_QUEUED"
+                                ev.email_status = "RETRY_QUEUED"
+                                ev.retry_count = curr_attempts
+                                ev.failure_reason = err_str
+                                db.commit()
+
+                        from app.services.onboarding_workflow import WorkflowStage, log_workflow_event
+                        log_workflow_event(
+                            "EMAIL_RETRY_SCHEDULED",
+                            lead_id=lead_id,
+                            workflow_stage=getattr(lead_obj, "workflow_stage", WorkflowStage.WELCOME_EMAIL_SCHEDULED.value),
+                            scheduled_time=next_retry_at,
+                            attempt_count=curr_attempts,
+                            channel="email",
+                            delivery_status="RETRY_QUEUED",
+                            failure_reason=err_str,
+                            request_id=correlation_id,
+                        )
+                    else:
+                        # Permanent error or max retries exceeded -> FAILED & DeadLetterQueue (WhatsApp stays blocked!)
+                        crud.update_email_pacing_status(db, item.id, status="FAILED", last_error=err_str)
+                        if lead_obj:
+                            lead_obj.email_status = "FAILED"
+                            lead_obj.workflow_last_error = err_str
+                            lead_obj.workflow_next_retry_at = None
+                            lead_obj.workflow_attempts = max(lead_obj.workflow_attempts or 0, curr_attempts)
+                            db.commit()
+                        if comm_event_id:
+                            ev = db.query(models.CommunicationEvent).filter(models.CommunicationEvent.id == comm_event_id).first()
+                            if ev:
+                                ev.delivery_status = "FAILED"
+                                ev.email_status = "FAILED"
+                                ev.retry_count = curr_attempts
+                                ev.failure_reason = err_str
+                                db.commit()
+
+                        # Dead Letter Queue insertion
+                        try:
+                            dlq_entry = models.DeadLetterQueue(
+                                task_type="WELCOME_EMAIL",
+                                payload={
+                                    "lead_id": lead_id,
+                                    "email": email_addr,
+                                    "correlation_id": correlation_id,
+                                    "is_permanent": is_permanent,
+                                },
+                                error_message=err_str,
+                                attempts=curr_attempts,
+                                lead_id=lead_id,
+                                request_id=correlation_id,
+                            )
+                            db.add(dlq_entry)
+                            db.commit()
+                            logger.error(
+                                f"EMAIL_DEAD_LETTER_QUEUED | lead_id={lead_id} | correlation_id={correlation_id} | "
+                                f"attempts={curr_attempts} | permanent={is_permanent} | error={err_str}"
+                            )
+                        except Exception as dlq_err:
+                            logger.error(f"DLQ_INSERTION_ERROR | lead_id={lead_id} | error={dlq_err}")
+
+                        from app.services.onboarding_workflow import WorkflowStage, log_workflow_event
+                        log_workflow_event(
+                            "EMAIL_FAILED_PERMANENT",
+                            lead_id=lead_id,
+                            workflow_stage=getattr(lead_obj, "workflow_stage", WorkflowStage.WELCOME_EMAIL_SCHEDULED.value),
+                            attempt_count=curr_attempts,
+                            channel="email",
+                            delivery_status="FAILED",
+                            failure_reason=err_str,
+                            request_id=correlation_id,
+                        )
+
+                    return False
+                finally:
+                    db.close()
+
+        except Exception as outer_exc:
+            logger.error(
+                f"EMAIL_TASK_UNEXPECTED_ERROR | lead_id={lead_id} | correlation_id={correlation_id} | "
+                f"worker_id={worker_id} | error={outer_exc}"
+            )
+            db_err = SessionLocal()
+            try:
+                fresh_item = db_err.query(models.EmailPacingQueue).filter(
+                    models.EmailPacingQueue.id == item.id
+                ).first()
+                target_ev_status = "SCHEDULED"
+                if fresh_item and fresh_item.status == "PROCESSING":
+                    fresh_item.worker_id = None
+                    fresh_item.last_error = str(outer_exc)
+                    if not getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
+                        fresh_item.status = "SCHEDULED"
+                        fresh_item.attempts = max(0, (fresh_item.attempts or 1) - 1)
+                        if not fresh_item.scheduled_send_at:
+                            fresh_item.scheduled_send_at = datetime.now(tz=timezone.utc)
+                    elif (fresh_item.attempts or 0) >= self.max_attempts:
+                        fresh_item.status = "FAILED"
+                        target_ev_status = "FAILED"
+                    else:
+                        fresh_item.status = "SCHEDULED"
+                        fresh_item.scheduled_send_at = datetime.now(tz=timezone.utc) + timedelta(seconds=60)
+                stuck_evs = (
+                    db_err.query(models.CommunicationEvent)
+                    .filter(
+                        models.CommunicationEvent.lead_id == lead_id,
+                        models.CommunicationEvent.channel == "email",
+                        models.CommunicationEvent.message_type == "WELCOME_EMAIL",
+                        models.CommunicationEvent.delivery_status == "PROCESSING",
+                    )
+                    .all()
+                )
+                for ev_stuck in stuck_evs:
+                    ev_stuck.delivery_status = target_ev_status
+                db_err.commit()
+            except Exception:
+                db_err.rollback()
+            finally:
+                db_err.close()
+            return False
+        finally:
+            if lock_acquired:
+                db_rel = SessionLocal()
+                try:
+                    DBLockManager.release_job_lock(db_rel, lock_key)
+                except Exception:
+                    pass
+                finally:
+                    db_rel.close()
 
 
 # Global singleton instance
