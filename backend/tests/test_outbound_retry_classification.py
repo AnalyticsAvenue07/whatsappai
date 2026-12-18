@@ -138,7 +138,7 @@ def test_meta_permanent_template_mismatch_fails_immediately(db):
     asyncio.run(_run())
 
 
-def test_retryable_network_timeout_executes_retries(db):
+def test_retryable_network_connect_error_executes_retries(db):
     async def _run():
         queue = OutboundQueue()
         event = models.CommunicationEvent(
@@ -156,8 +156,8 @@ def test_retryable_network_timeout_executes_retries(db):
         req_id = 'req_net_retry_04'
         task_key = f'key_{req_id}'
 
-        timeout_err = httpx.ReadTimeout('Read timed out')
-        with patch.object(queue, '_send_whatsapp', AsyncMock(side_effect=timeout_err)) as mock_send, \
+        transient_err = RuntimeError("Meta API 503 temporary service unavailable (#131056 rate limit)")
+        with patch.object(queue, '_send_whatsapp', AsyncMock(side_effect=transient_err)) as mock_send, \
              patch('asyncio.sleep', AsyncMock()) as mock_sleep, \
              patch('app.services.outbound_policy.OutboundPolicyManager.validate_and_log_outbound', return_value=(True, 'Passed')):
             
@@ -166,6 +166,38 @@ def test_retryable_network_timeout_executes_retries(db):
             assert mock_sleep.call_count == 2
             db.refresh(event)
             assert event.delivery_status == 'DEAD_LETTER'
+
+    asyncio.run(_run())
+
+
+def test_read_timeout_marked_uncertain_timeout_no_retry(db):
+    async def _run():
+        queue = OutboundQueue()
+        event = models.CommunicationEvent(
+            lead_id=106,
+            channel='whatsapp',
+            message_type='AI_REPLY',
+            delivery_status='QUEUED',
+            recipient='919876543210',
+        )
+        db.add(event)
+        db.commit()
+        db.refresh(event)
+
+        payload = {'phone': '919876543210', 'message': 'Timeout test', 'lead_id': 106, 'event_id': event.id, 'message_type': 'AI_REPLY'}
+        req_id = 'req_read_timeout_06'
+        task_key = f'key_{req_id}'
+
+        timeout_err = httpx.ReadTimeout('Read timed out')
+        with patch.object(queue, '_send_whatsapp', AsyncMock(side_effect=timeout_err)) as mock_send, \
+             patch('asyncio.sleep', AsyncMock()) as mock_sleep, \
+             patch('app.services.outbound_policy.OutboundPolicyManager.validate_and_log_outbound', return_value=(True, 'Passed')):
+
+            await queue.run_task_with_retry('whatsapp', payload, req_id, task_key)
+            assert mock_send.call_count == 1
+            mock_sleep.assert_not_called()
+            db.refresh(event)
+            assert event.delivery_status == 'UNCERTAIN_TIMEOUT'
 
     asyncio.run(_run())
 

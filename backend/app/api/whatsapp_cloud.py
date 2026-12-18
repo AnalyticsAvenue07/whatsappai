@@ -874,6 +874,7 @@ def _dispatch_status_update(
                 "PENDING": 0,
                 "SCHEDULED": 0,
                 "RETRY_QUEUED": 0,
+                "UNCERTAIN_TIMEOUT": 0,
                 "ACCEPTED": 1,
                 "SENT": 2,
                 "DELIVERED": 3,

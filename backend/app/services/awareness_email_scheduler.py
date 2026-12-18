@@ -278,7 +278,20 @@ async def _send_awareness_email(
 
             except Exception as exc:
                 err_cls = type(exc).__name__
+                err_text = str(exc)
+                smtp_timeout_cls = getattr(aiosmtplib, "SMTPTimeoutError", TimeoutError)
+                is_uncertain_timeout = (
+                    isinstance(exc, (asyncio.TimeoutError, TimeoutError, smtp_timeout_cls))
+                    or "timeout" in err_cls.lower()
+                    or "timed out" in err_text.lower()
+                )
                 cb.record_failure(f"{err_cls}: {exc}")
+                if is_uncertain_timeout:
+                    logger.error(
+                        f"AWARENESS_EMAIL_UNCERTAIN_TIMEOUT | stage={stage} | to={to_email} | "
+                        f"attempt={attempt} | error_type={err_cls} | action=halt_no_auto_resend"
+                    )
+                    return False, f"uncertain_timeout:{err_cls}:{err_text[:180]}", False
                 if attempt < 3:
                     delay = min(60.0, 5.0 * (2 ** (attempt - 1)) + random.uniform(0.5, 2.0))
                     logger.warning(
@@ -650,7 +663,7 @@ class AwarenessEmailScheduler:
                 )
                 return True
             else:
-                if not is_retryable:
+                if not is_retryable or str(failure_reason or "").startswith("uncertain_timeout"):
                     db = SessionLocal()
                     try:
                         crud.mark_awareness_failed(
@@ -661,10 +674,16 @@ class AwarenessEmailScheduler:
                         )
                     finally:
                         db.close()
-                    logger.warning(
-                        f"AWARENESS_MARKED_PERMANENT_FAILED | followup_id={row.id} | "
-                        f"lead_id={row.lead_id} | stage={row.stage} | reason={failure_reason}"
-                    )
+                    if str(failure_reason or "").startswith("uncertain_timeout"):
+                        logger.warning(
+                            f"AWARENESS_MARKED_UNCERTAIN_TIMEOUT | followup_id={row.id} | "
+                            f"lead_id={row.lead_id} | stage={row.stage} | reason={failure_reason}"
+                        )
+                    else:
+                        logger.warning(
+                            f"AWARENESS_MARKED_PERMANENT_FAILED | followup_id={row.id} | "
+                            f"lead_id={row.lead_id} | stage={row.stage} | reason={failure_reason}"
+                        )
                 else:
                     logger.error(
                         f"AWARENESS_SEND_FAILED | followup_id={row.id} | "

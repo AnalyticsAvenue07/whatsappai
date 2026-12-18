@@ -38,11 +38,15 @@ CLOSED_STATUSES = {
     "enrolled",
     "completed",
     "closed",
+    "closed - no response",
     "closed – no response",
     "not interested",
     "wrong number",
     "fee paid",
     "batch assigned",
+    "payment received",
+    "dropped",
+    "inactive",
 }
 
 

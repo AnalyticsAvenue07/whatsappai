@@ -1857,12 +1857,16 @@ def mark_awareness_failed(
 
     if is_permanent:
         reason_lower = str(reason).lower()
-        if "invalid" in reason_lower or "recipient" in reason_lower:
+        if "uncertain_timeout" in reason_lower:
+            row.status = "uncertain_timeout"
+        elif "invalid" in reason_lower or "recipient" in reason_lower:
             row.status = "failed_invalid_email"
         elif "auth" in reason_lower:
             row.status = "failed_auth"
         else:
             row.status = "failed_permanent"
+        if hasattr(row, "error_detail"):
+            row.error_detail = str(reason)[:500]
     else:
         # Transient failure — remains pending so it can be retried in a future cycle
         pass

@@ -978,6 +978,7 @@ class StatusAutomationEngine:
             )
 
             # Send via SMTP using EmailService
+            outcome_out: dict = {}
             success = await _email_service._send_with_retry(
                 to_email=lead.email,
                 to_name=lead_name,
@@ -988,6 +989,7 @@ class StatusAutomationEngine:
                 template_name=rule.email_template,
                 template_version="1.0",
                 lead_id=lead.id,
+                outcome_out=outcome_out,
             )
 
             now_utc = datetime.now(tz=timezone.utc)
@@ -1022,6 +1024,19 @@ class StatusAutomationEngine:
                 logger.info(
                     f"EMAIL_TRIGGERED | lead_id={lead.id} | status={rule.display_name} | "
                     f"template={rule.email_template} | recipient={lead.email}"
+                )
+            elif outcome_out.get("is_timeout"):
+                timeout_reason = str(outcome_out.get("reason") or "smtp_uncertain_timeout")[:500]
+                if comm_event_id:
+                    crud.update_communication_event_status(
+                        db,
+                        event_id=comm_event_id,
+                        delivery_status="UNCERTAIN_TIMEOUT",
+                        message=f"Status automation email ended in uncertain timeout ({timeout_reason})",
+                    )
+                logger.warning(
+                    f"STATUS_AUTOMATION_EMAIL_UNCERTAIN_TIMEOUT | lead_id={lead.id} | "
+                    f"status={rule.display_name} | reason={timeout_reason}"
                 )
             else:
                 if comm_event_id:

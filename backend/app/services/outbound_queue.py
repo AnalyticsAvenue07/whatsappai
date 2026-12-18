@@ -1897,6 +1897,7 @@ class OutboundQueue:
         # normally sets this) cannot cause a NameError at line
         # `self.fail_whatsapp_task(..., is_permanent=is_non_retryable)`.
         is_non_retryable = False
+        is_uncertain_timeout = False
 
         logger.info(
             f"[{request_id}] OUTBOUND_TASK_STARTED | task_type={task_type} | "
@@ -1984,11 +1985,52 @@ class OutboundQueue:
                     success = False
                     break
 
+                # Check for uncertain provider/SMTP timeout on customer outbound sends:
+                # never auto-resend an ambiguous timeout because provider may have accepted it.
+                import httpx
+                err_name_lower = type(e).__name__.lower()
+                err_text_lower = error_str.lower()
+                is_timeout_exc = (
+                    isinstance(e, (asyncio.TimeoutError, TimeoutError, httpx.TimeoutException))
+                    or "timeout" in err_name_lower
+                    or "timed out" in err_text_lower
+                )
+                if is_timeout_exc and not payload.get("crm_notification"):
+                    is_uncertain_timeout = True
+                    is_non_retryable = True
+                    logger.error(
+                        f"[{request_id}] OUTBOUND_UNCERTAIN_TIMEOUT_NO_RETRY | task_type={task_type} | "
+                        f"lead_id={payload.get('lead_id')} | error_cls={type(e).__name__} | "
+                        f"error={error_str} | action=halt_no_auto_resend"
+                    )
+                    if event_id:
+                        self._update_event_status(
+                            event_id,
+                            "UNCERTAIN_TIMEOUT",
+                            error_msg=error_str,
+                        )
+                    schedule_id = payload.get("schedule_id")
+                    if schedule_id:
+                        db_to = SessionLocal()
+                        try:
+                            from app.models import LeadFollowupSchedule
+                            sched = db_to.query(LeadFollowupSchedule).filter(LeadFollowupSchedule.id == schedule_id).first()
+                            if sched and sched.status not in ("SENT", "DELIVERED", "COMPLETED"):
+                                sched.status = "UNCERTAIN_TIMEOUT"
+                                sched.last_error = error_str[:500]
+                                db_to.commit()
+                        except Exception as to_err:
+                            logger.error(f"[{request_id}] Failed updating schedule UNCERTAIN_TIMEOUT: {to_err}")
+                        finally:
+                            db_to.close()
+                    success = False
+                    break
+
                 # Check for Non-Retryable Programming, Schema, or Permanent Errors
                 from app.services.provider_error_classifier import MetaErrorClassifier
                 is_meta_retryable = True
                 if task_type in ('whatsapp', 'whatsapp_template'):
-                    is_meta_retryable = MetaErrorClassifier.is_retryable(error_str)
+                    is_meta_retryable = MetaErrorClassifier.is_retryable(message=error_str)
 
                 is_non_retryable = (
                     isinstance(e, (
@@ -2116,7 +2158,7 @@ class OutboundQueue:
             if lane == QueueLane.CUSTOMER_META:
                 self._customer_failed += 1
 
-            if task_type in ("whatsapp", "whatsapp_template"):
+            if task_type in ("whatsapp", "whatsapp_template") and not is_uncertain_timeout:
                 self.fail_whatsapp_task(
                     payload,
                     request_id,
@@ -2341,8 +2383,8 @@ class OutboundQueue:
             from app.models import CommunicationEvent, Lead
             event = db.query(CommunicationEvent).filter(CommunicationEvent.id == event_id).first()
             if event:
-                # Terminal status regression guard: never overwrite SENT/DELIVERED/READ with FAILED/DEAD_LETTER
-                if event.delivery_status in ("SENT", "DELIVERED", "READ") and status in ("FAILED", "DEAD_LETTER", "QUEUED", "PROCESSING"):
+                # Terminal status regression guard: never overwrite SENT/DELIVERED/READ with FAILED/DEAD_LETTER/UNCERTAIN_TIMEOUT
+                if event.delivery_status in ("SENT", "DELIVERED", "READ") and status in ("FAILED", "DEAD_LETTER", "QUEUED", "PROCESSING", "UNCERTAIN_TIMEOUT"):
                     logger.warning(
                         f"STATUS_REGRESSION_PREVENTED | event_id={event_id} | "
                         f"current_status={event.delivery_status} | rejected_status={status} | "

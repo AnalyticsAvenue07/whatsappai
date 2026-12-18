@@ -1224,10 +1224,11 @@ class LeadCommunicationQueueService:
                             cooldown_hours=24 if err_code == 131049 else 0,
                         )
                     except Exception as send_err:
+                        import httpx
                         err_name = type(send_err).__name__.lower()
                         err_text = str(send_err).lower()
                         is_ambiguous_timeout = (
-                            isinstance(send_err, (asyncio.TimeoutError, TimeoutError))
+                            isinstance(send_err, (asyncio.TimeoutError, TimeoutError, httpx.TimeoutException))
                             or "timeout" in err_name
                             or "timed out" in err_text
                         )

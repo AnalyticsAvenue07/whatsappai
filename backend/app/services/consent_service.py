@@ -448,60 +448,77 @@ class ConsentService:
             has_false = False in observed_values
             is_conflicting = has_true and has_false
 
+            ch_aliases = [channel] + (["wa"] if channel == "whatsapp" else [])
+
             if src_raw is None:
-                src_raw = (
-                    fields.get(f"{channel}_consent_source")
-                    or raw.get(f"{channel}_consent_source")
-                    or fields.get("consent_source")
-                    or raw.get("consent_source")
-                    or fields.get("opt_in_source")
-                    or raw.get("opt_in_source")
-                )
+                for pfx in ch_aliases:
+                    src_raw = fields.get(f"{pfx}_consent_source") or raw.get(f"{pfx}_consent_source")
+                    if src_raw is not None and str(src_raw).strip():
+                        break
+                if src_raw is None or not str(src_raw).strip():
+                    src_raw = (
+                        fields.get("consent_source")
+                        or raw.get("consent_source")
+                        or fields.get("opt_in_source")
+                        or raw.get("opt_in_source")
+                    )
             src_val = str(src_raw).strip() if src_raw is not None and str(src_raw).strip() else None
 
             if ts_raw is None:
-                ts_raw = (
-                    fields.get(f"{channel}_consent_timestamp")
-                    or fields.get(f"{channel}_consent_at")
-                    or raw.get(f"{channel}_consent_timestamp")
-                    or raw.get(f"{channel}_consent_at")
-                    or fields.get("consent_timestamp")
-                    or fields.get("consent_at")
-                    or fields.get("opt_in_timestamp")
-                    or raw.get("consent_timestamp")
-                    or raw.get("consent_at")
-                    or raw.get("opt_in_timestamp")
-                )
+                for pfx in ch_aliases:
+                    ts_raw = (
+                        fields.get(f"{pfx}_consent_timestamp")
+                        or fields.get(f"{pfx}_consent_at")
+                        or raw.get(f"{pfx}_consent_timestamp")
+                        or raw.get(f"{pfx}_consent_at")
+                    )
+                    if ts_raw is not None and str(ts_raw).strip() != "":
+                        break
+                if ts_raw is None or str(ts_raw).strip() == "":
+                    ts_raw = (
+                        fields.get("consent_timestamp")
+                        or fields.get("consent_at")
+                        or fields.get("opt_in_timestamp")
+                        or raw.get("consent_timestamp")
+                        or raw.get("consent_at")
+                        or raw.get("opt_in_timestamp")
+                    )
             ts_iso = _parse_optional_timestamp(ts_raw)
 
             if rev_raw is None:
-                rev_raw = (
-                    fields.get(f"{channel}_revoked_at")
-                    or raw.get(f"{channel}_revoked_at")
-                    or fields.get("revoked_at")
-                    or raw.get("revoked_at")
-                )
+                for pfx in ch_aliases:
+                    rev_raw = fields.get(f"{pfx}_revoked_at") or raw.get(f"{pfx}_revoked_at")
+                    if rev_raw is not None and str(rev_raw).strip() != "":
+                        break
+                if rev_raw is None or str(rev_raw).strip() == "":
+                    rev_raw = fields.get("revoked_at") or raw.get("revoked_at")
             rev_iso = _parse_optional_timestamp(rev_raw)
 
             if ev_raw is None:
-                ev_raw = (
-                    fields.get(f"{channel}_consent_evidence_reference")
-                    or fields.get(f"{channel}_consent_evidence_ref")
-                    or fields.get(f"{channel}_evidence_reference")
-                    or fields.get(f"{channel}_evidence_ref")
-                    or raw.get(f"{channel}_consent_evidence_reference")
-                    or raw.get(f"{channel}_consent_evidence_ref")
-                    or raw.get(f"{channel}_evidence_reference")
-                    or raw.get(f"{channel}_evidence_ref")
-                    or fields.get("consent_evidence_reference")
-                    or fields.get("consent_evidence_ref")
-                    or fields.get("evidence_reference")
-                    or fields.get("evidence_ref")
-                    or raw.get("consent_evidence_reference")
-                    or raw.get("consent_evidence_ref")
-                    or raw.get("evidence_reference")
-                    or raw.get("evidence_ref")
-                )
+                for pfx in ch_aliases:
+                    ev_raw = (
+                        fields.get(f"{pfx}_consent_evidence_reference")
+                        or fields.get(f"{pfx}_consent_evidence_ref")
+                        or fields.get(f"{pfx}_evidence_reference")
+                        or fields.get(f"{pfx}_evidence_ref")
+                        or raw.get(f"{pfx}_consent_evidence_reference")
+                        or raw.get(f"{pfx}_consent_evidence_ref")
+                        or raw.get(f"{pfx}_evidence_reference")
+                        or raw.get(f"{pfx}_evidence_ref")
+                    )
+                    if ev_raw is not None and str(ev_raw).strip():
+                        break
+                if ev_raw is None or not str(ev_raw).strip():
+                    ev_raw = (
+                        fields.get("consent_evidence_reference")
+                        or fields.get("consent_evidence_ref")
+                        or fields.get("evidence_reference")
+                        or fields.get("evidence_ref")
+                        or raw.get("consent_evidence_reference")
+                        or raw.get("consent_evidence_ref")
+                        or raw.get("evidence_reference")
+                        or raw.get("evidence_ref")
+                    )
             ev_val = str(ev_raw).strip() if ev_raw is not None and str(ev_raw).strip() else None
 
             # Reject ambiguous/conflicting values (revoke active grant if conflict includes False)
@@ -1020,12 +1037,36 @@ class ConsentService:
     def evaluate_existing_leads_dry_run(cls, db: Session) -> Dict[str, Any]:
         """
         Read-only dry-run eligibility audit across all existing leads in PostgreSQL.
-        Evaluates email and WhatsApp independently without modifying leads or fabricating consent.
+        Evaluates email, WhatsApp, follow-ups, and workflow reconciliation independently
+        without modifying rows, fabricating consent, or queueing live outbound messages.
         Returns strictly PII-free counts and integer lead ID lists.
         """
+        from app.services.onboarding_workflow import OnboardingWorkflow
         from app.utils.comm_utils import validate_email, validate_phone_number
 
         leads = db.query(models.Lead).order_by(models.Lead.id.asc()).all()
+        sent_welcome_email_ids = {
+            r[0]
+            for r in db.query(models.SentEmail.lead_id)
+            .filter(
+                models.SentEmail.campaign_type == "welcome",
+                models.SentEmail.template_version == "2.0",
+            )
+            .all()
+        }
+        incoming_conv_ids = {
+            r[0]
+            for r in db.query(models.Conversation.lead_id)
+            .filter(models.Conversation.direction.in_(["incoming", "inbound"]))
+            .distinct()
+            .all()
+        }
+
+        comm_events = db.query(models.CommunicationEvent).all()
+        ev_by_lead: Dict[int, list[models.CommunicationEvent]] = {}
+        for ev in comm_events:
+            ev_by_lead.setdefault(ev.lead_id, []).append(ev)
+
         report: Dict[str, Any] = {
             "total_leads": len(leads),
             "historical_total": 0,
@@ -1047,15 +1088,36 @@ class ConsentService:
                 "eligible_lead_ids": [],
                 "reasons": {},
             },
+            "workflow_and_followups": {
+                "workflow_stages_current": {},
+                "pending_followups": {
+                    "whatsapp_initial": {"eligible": 0, "blocked": {}},
+                    "awareness_email": {"eligible": 0, "blocked": {}},
+                    "status_email": {"eligible": 0, "blocked": {}},
+                    "crm_notifications_pending": 0,
+                },
+            },
         }
 
         def _bump(ch_bucket: Dict[str, Any], reason: str) -> None:
             ch_bucket["reasons"][reason] = ch_bucket["reasons"].get(reason, 0) + 1
 
+        def _bump_map(target: Dict[str, int], key: str) -> None:
+            target[key] = target.get(key, 0) + 1
+
+        accepted_statuses = {"SENT", "DELIVERED", "READ", "COMPLETED"}
+        lead_by_id: Dict[int, models.Lead] = {}
+
         for lead in leads:
+            lead_by_id[lead.id] = lead
+            curr_stage = getattr(lead, "workflow_stage", None) or "CRM_RECEIVED"
+            _bump_map(report["workflow_and_followups"]["workflow_stages_current"], curr_stage)
+
             is_hist = bool(getattr(lead, "historical_import", False))
             is_deleted = bool(getattr(lead, "deleted", False))
             is_dup = bool(getattr(lead, "is_duplicate", False))
+            is_opted_out = bool(getattr(lead, "opted_out", False) or getattr(lead, "marketing_opted_out", False))
+            is_closed_handoff = OnboardingWorkflow.is_closed_or_handoff(lead)
             if is_hist:
                 report["historical_total"] += 1
 
@@ -1069,9 +1131,50 @@ class ConsentService:
             if is_hist and wa_eval.allowed:
                 report["historical_with_valid_consent"]["whatsapp"] += 1
 
+            lead_evs = ev_by_lead.get(lead.id, [])
+            em_evs = [e for e in lead_evs if e.channel == "email" and e.message_type == "WELCOME_EMAIL"]
+            wa_evs = [e for e in lead_evs if e.channel == "whatsapp" and e.message_type in ("WELCOME_WHATSAPP", "template")]
+
+            email_uncertain = any(str(e.delivery_status or "").upper() == "UNCERTAIN_TIMEOUT" for e in em_evs)
+            email_accepted = (
+                bool(getattr(lead, "welcome_email_sent", False))
+                or lead.id in sent_welcome_email_ids
+                or any(
+                    str(e.delivery_status or "").upper() in accepted_statuses
+                    or (e.wamid is not None and str(e.delivery_status or "").upper() not in ("FAILED", "DEAD_LETTER", "UNCERTAIN_TIMEOUT", "SUPPRESSED", "OPTED_OUT", "BLOCKED", "SKIPPED"))
+                    for e in em_evs
+                )
+            )
+
+            wa_uncertain = any(str(e.delivery_status or "").upper() == "UNCERTAIN_TIMEOUT" for e in wa_evs)
+            wa_accepted = (
+                getattr(lead, "greeting_delivered_at", None) is not None
+                or bool(getattr(lead, "welcome_whatsapp_sent", False))
+                or any(
+                    str(e.delivery_status or "").upper() in accepted_statuses
+                    or (e.wamid is not None and str(e.delivery_status or "").upper() not in ("FAILED", "DEAD_LETTER", "UNCERTAIN_TIMEOUT", "SUPPRESSED", "OPTED_OUT", "BLOCKED", "SKIPPED"))
+                    for e in wa_evs
+                )
+            )
+            has_reply = (
+                lead.id in incoming_conv_ids
+                or getattr(lead, "last_customer_message_at", None) is not None
+                or str(getattr(lead, "status", "") or "").strip().lower() == "replied"
+                or str(getattr(lead, "conversation_state", "") or "").strip().upper() in {
+                    "ACTIVE_CONVERSATION", "REPLIED", "QUALIFICATION", "INTEREST",
+                    "COURSE_SELECTION", "FEE_DISCUSSION", "OBJECTION_HANDLING",
+                    "CONSULTATION", "PAYMENT", "ENROLLED", "HANDOFF_ACTIVE", "HANDOFF_REQUESTED",
+                }
+                or (
+                    bool(getattr(lead, "initial_followup_sequence_stopped", False))
+                    and str(getattr(lead, "sequence_stop_reason", "") or "").strip().lower()
+                    in ("candidate_replied", "candidate_active", "replied")
+                )
+            )
+
             # Evaluate Email channel
             em_bucket = report["email"]
-            if is_deleted or is_dup or is_hist or getattr(lead, "opted_out", False) or getattr(lead, "marketing_opted_out", False):
+            if is_deleted or is_dup or is_hist or is_opted_out:
                 em_bucket["excluded"] += 1
                 reason = (
                     "lead_deleted" if is_deleted else
@@ -1080,13 +1183,19 @@ class ConsentService:
                     em_eval.reason
                 )
                 _bump(em_bucket, reason)
-            elif not getattr(lead, "email", None) or not validate_email(lead.email):
-                em_bucket["ineligible"] += 1
-                _bump(em_bucket, "missing_or_invalid_email")
-            elif getattr(lead, "welcome_email_sent", False):
+            elif is_closed_handoff:
+                em_bucket["excluded"] += 1
+                _bump(em_bucket, "closed_or_handoff")
+            elif email_accepted:
                 em_bucket["already_sent"] += 1
                 em_bucket["ineligible"] += 1
                 _bump(em_bucket, "welcome_email_already_sent")
+            elif email_uncertain:
+                em_bucket["excluded"] += 1
+                _bump(em_bucket, "uncertain_timeout_requires_reconciliation")
+            elif not getattr(lead, "email", None) or not validate_email(lead.email):
+                em_bucket["ineligible"] += 1
+                _bump(em_bucket, "missing_or_invalid_email")
             elif em_eval.allowed:
                 em_bucket["eligible"] += 1
                 em_bucket["eligible_lead_ids"].append(lead.id)
@@ -1098,7 +1207,7 @@ class ConsentService:
             # Evaluate WhatsApp channel
             wa_bucket = report["whatsapp"]
             valid_phone, _, _ = validate_phone_number(getattr(lead, "phone", None))
-            if is_deleted or is_dup or is_hist or getattr(lead, "opted_out", False) or getattr(lead, "marketing_opted_out", False):
+            if is_deleted or is_dup or is_hist or is_opted_out:
                 wa_bucket["excluded"] += 1
                 reason = (
                     "lead_deleted" if is_deleted else
@@ -1107,16 +1216,25 @@ class ConsentService:
                     wa_eval.reason
                 )
                 _bump(wa_bucket, reason)
-            elif not valid_phone:
-                wa_bucket["ineligible"] += 1
-                _bump(wa_bucket, "missing_or_invalid_phone")
-            elif getattr(lead, "provider_retry_blocked", False):
+            elif is_closed_handoff:
                 wa_bucket["excluded"] += 1
-                _bump(wa_bucket, "provider_retry_blocked")
-            elif getattr(lead, "welcome_whatsapp_sent", False):
+                _bump(wa_bucket, "closed_or_handoff")
+            elif wa_accepted:
                 wa_bucket["already_sent"] += 1
                 wa_bucket["ineligible"] += 1
                 _bump(wa_bucket, "welcome_whatsapp_already_sent")
+            elif wa_uncertain:
+                wa_bucket["excluded"] += 1
+                _bump(wa_bucket, "uncertain_timeout_requires_reconciliation")
+            elif has_reply:
+                wa_bucket["excluded"] += 1
+                _bump(wa_bucket, "incoming_reply_exists")
+            elif getattr(lead, "provider_retry_blocked", False):
+                wa_bucket["excluded"] += 1
+                _bump(wa_bucket, "provider_retry_blocked")
+            elif not valid_phone:
+                wa_bucket["ineligible"] += 1
+                _bump(wa_bucket, "missing_or_invalid_phone")
             elif wa_eval.allowed:
                 wa_bucket["eligible"] += 1
                 wa_bucket["eligible_lead_ids"].append(lead.id)
@@ -1124,6 +1242,66 @@ class ConsentService:
             else:
                 wa_bucket["ineligible"] += 1
                 _bump(wa_bucket, wa_eval.reason)
+
+        # Follow-up & internal CRM notification pending audit (strictly read-only, PII-free)
+        fu_summary = report["workflow_and_followups"]["pending_followups"]
+        active_fu_statuses = ["PENDING", "PROCESSING", "DEFERRED", "DEFERRED_WINDOW_CLOSED"]
+        for row in db.query(models.LeadFollowupSchedule).filter(
+            models.LeadFollowupSchedule.status.in_(active_fu_statuses)
+        ).all():
+            lead = lead_by_id.get(row.lead_id)
+            bucket_key = "status_email" if str(row.followup_type or "").startswith("STATUS_EMAIL") else "whatsapp_initial"
+            target_b = fu_summary[bucket_key]
+            ch = "email" if bucket_key == "status_email" else "whatsapp"
+            if not lead:
+                _bump_map(target_b["blocked"], "lead_not_found")
+            elif getattr(lead, "historical_import", False):
+                _bump_map(target_b["blocked"], "historical_import")
+            elif getattr(lead, "is_duplicate", False):
+                _bump_map(target_b["blocked"], "duplicate_lead")
+            elif getattr(lead, "opted_out", False) or getattr(lead, "marketing_opted_out", False):
+                _bump_map(target_b["blocked"], "opted_out")
+            elif OnboardingWorkflow.is_closed_or_handoff(lead):
+                _bump_map(target_b["blocked"], "closed_or_handoff")
+            elif OnboardingWorkflow.has_incoming_conversation_or_reply(db, lead)[0]:
+                _bump_map(target_b["blocked"], "incoming_reply_exists")
+            else:
+                c_res = evaluate_lead_consent(db, lead, ch, lead_id=lead.id)
+                if c_res.allowed:
+                    target_b["eligible"] += 1
+                else:
+                    _bump_map(target_b["blocked"], c_res.reason)
+
+        for row in db.query(models.LeadEmailFollowup).filter(
+            models.LeadEmailFollowup.status == "pending",
+            models.LeadEmailFollowup.sent_at.is_(None),
+        ).all():
+            lead = lead_by_id.get(row.lead_id)
+            target_b = fu_summary["awareness_email"]
+            if not lead:
+                _bump_map(target_b["blocked"], "lead_not_found")
+            elif getattr(lead, "historical_import", False):
+                _bump_map(target_b["blocked"], "historical_import")
+            elif getattr(lead, "is_duplicate", False):
+                _bump_map(target_b["blocked"], "duplicate_lead")
+            elif getattr(lead, "opted_out", False) or getattr(lead, "marketing_opted_out", False):
+                _bump_map(target_b["blocked"], "opted_out")
+            elif OnboardingWorkflow.is_closed_or_handoff(lead):
+                _bump_map(target_b["blocked"], "closed_or_handoff")
+            elif OnboardingWorkflow.has_incoming_conversation_or_reply(db, lead)[0]:
+                _bump_map(target_b["blocked"], "incoming_reply_exists")
+            else:
+                c_res = evaluate_lead_consent(db, lead, "email", lead_id=lead.id)
+                if c_res.allowed:
+                    target_b["eligible"] += 1
+                else:
+                    _bump_map(target_b["blocked"], c_res.reason)
+
+        fu_summary["crm_notifications_pending"] = (
+            db.query(models.LeadGroupNotificationQueue)
+            .filter(models.LeadGroupNotificationQueue.status == "PENDING")
+            .count()
+        )
 
         return report
 

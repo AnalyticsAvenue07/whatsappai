@@ -1065,7 +1065,19 @@ async def telecrm_webhook(
                     db_action = "created"
                     if not getattr(db_lead, "historical_import", False):
                         from app.services.consent_service import ConsentService
-                        ConsentService.sync_explicit_consent_from_payload(db, db_lead, lead.raw_payload)
+                        consent_payload = dict(lead.raw_payload) if isinstance(lead.raw_payload, dict) else {}
+                        if isinstance(payload, dict):
+                            for ck in (
+                                "email_consent", "whatsapp_consent", "marketing_consent", "consent",
+                                "email_consent_source", "email_consent_timestamp", "email_consent_at",
+                                "whatsapp_consent_source", "whatsapp_consent_timestamp", "whatsapp_consent_at",
+                                "wa_consent_source", "wa_consent_timestamp", "wa_consent_at",
+                                "consent_source", "consent_timestamp", "consent_given_at",
+                                "email_consent_evidence", "whatsapp_consent_evidence", "consent_evidence",
+                            ):
+                                if ck in payload and ck not in consent_payload:
+                                    consent_payload[ck] = payload[ck]
+                        ConsentService.sync_explicit_consent_from_payload(db, db_lead, consent_payload)
                         try:
                             ConsentService.create_consent_capture_link(db, db_lead.id)
                         except Exception as link_err:
@@ -1119,7 +1131,19 @@ async def telecrm_webhook(
             db_action = "updated"
             if not getattr(db_lead, "historical_import", False):
                 from app.services.consent_service import ConsentService
-                ConsentService.sync_explicit_consent_from_payload(db, db_lead, lead.raw_payload)
+                consent_payload = dict(lead.raw_payload) if isinstance(lead.raw_payload, dict) else {}
+                if isinstance(payload, dict):
+                    for ck in (
+                        "email_consent", "whatsapp_consent", "marketing_consent", "consent",
+                        "email_consent_source", "email_consent_timestamp", "email_consent_at",
+                        "whatsapp_consent_source", "whatsapp_consent_timestamp", "whatsapp_consent_at",
+                        "wa_consent_source", "wa_consent_timestamp", "wa_consent_at",
+                        "consent_source", "consent_timestamp", "consent_given_at",
+                        "email_consent_evidence", "whatsapp_consent_evidence", "consent_evidence",
+                    ):
+                        if ck in payload and ck not in consent_payload:
+                            consent_payload[ck] = payload[ck]
+                ConsentService.sync_explicit_consent_from_payload(db, db_lead, consent_payload)
             logger.info(
                 "LEAD_UPDATED_DB | "
                 f"db_id={existing_lead.id} | "

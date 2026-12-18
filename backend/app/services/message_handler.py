@@ -772,13 +772,16 @@ class MessageHandler:
 
                 db.commit()
 
-                # Cancel pending initial, post-conversation, and memory follow-ups upon candidate response
+            if not is_opt_out:
+                # Unconditionally cancel pending initial, post-conversation, memory, status,
+                # and awareness follow-ups on any inbound candidate reply regardless of current conversation_state.
                 try:
                     from app.services.followup_scheduler import FollowupScheduler
                     from app.services.onboarding_workflow import OnboardingWorkflow
                     FollowupScheduler.cancel_initial_followups(db, lead.id, reason="candidate_replied")
                     FollowupScheduler.cancel_post_conversation_followups(db, lead.id, reason="candidate_replied")
                     FollowupScheduler.cancel_memory_followup(db, lead.id, reason="candidate_active")
+                    crud.cancel_all_lead_followup_sequences(db, lead.id, reason="candidate_replied")
                     OnboardingWorkflow.on_followups_stopped_or_completed(
                         db, lead, reason="candidate_replied", channel="whatsapp", request_id=request_id
                     )
@@ -786,7 +789,6 @@ class MessageHandler:
                 except Exception as _fu_cancel_err:
                     logger.warning(f"[{request_id}] FOLLOWUP_CANCEL_ERROR | lead_id={lead.id} | error={_fu_cancel_err}")
 
-                # Mark awareness sequence as replied (omnichannel reply sync)
                 try:
                     crud.mark_awareness_replied(db, lead.id)
                 except Exception as _aw_rep_err:

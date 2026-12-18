@@ -518,26 +518,41 @@ class HistoricalTeleCRMCampaignService:
         nested_consent = raw_data.get("consent", {}) if isinstance(raw_data.get("consent"), dict) else {}
 
         def _extract_meta(prefix: str) -> Tuple[Optional[str], Optional[str], Any]:
-            src = (
-                fields.get(f"{prefix}_consent_source")
-                or raw_data.get(f"{prefix}_consent_source")
-                or fields.get("consent_source")
-                or raw_data.get("consent_source")
-                or fields.get("opt_in_source")
-                or raw_data.get("opt_in_source")
-            )
-            ts_raw = (
-                fields.get(f"{prefix}_consent_timestamp")
-                or fields.get(f"{prefix}_consent_at")
-                or raw_data.get(f"{prefix}_consent_timestamp")
-                or raw_data.get(f"{prefix}_consent_at")
-                or fields.get("consent_timestamp")
-                or fields.get("consent_at")
-                or fields.get("opt_in_timestamp")
-                or raw_data.get("consent_timestamp")
-                or raw_data.get("consent_at")
-                or raw_data.get("opt_in_timestamp")
-            )
+            aliases = [prefix] + (["wa"] if prefix == "whatsapp" else [])
+            src = None
+            for pfx in aliases:
+                src = (
+                    fields.get(f"{pfx}_consent_source")
+                    or raw_data.get(f"{pfx}_consent_source")
+                )
+                if src is not None and str(src).strip():
+                    break
+            if src is None or not str(src).strip():
+                src = (
+                    fields.get("consent_source")
+                    or raw_data.get("consent_source")
+                    or fields.get("opt_in_source")
+                    or raw_data.get("opt_in_source")
+                )
+            ts_raw = None
+            for pfx in aliases:
+                ts_raw = (
+                    fields.get(f"{pfx}_consent_timestamp")
+                    or fields.get(f"{pfx}_consent_at")
+                    or raw_data.get(f"{pfx}_consent_timestamp")
+                    or raw_data.get(f"{pfx}_consent_at")
+                )
+                if ts_raw is not None and str(ts_raw).strip() != "":
+                    break
+            if ts_raw is None or str(ts_raw).strip() == "":
+                ts_raw = (
+                    fields.get("consent_timestamp")
+                    or fields.get("consent_at")
+                    or fields.get("opt_in_timestamp")
+                    or raw_data.get("consent_timestamp")
+                    or raw_data.get("consent_at")
+                    or raw_data.get("opt_in_timestamp")
+                )
             src_str = str(src).strip() if src is not None and str(src).strip() else None
             return src_str, _parse_optional_timestamp(ts_raw), ts_raw
 
@@ -629,10 +644,39 @@ class HistoricalTeleCRMCampaignService:
             parsed = _parse_bool_consent(
                 channel_nested.get("granted", channel_nested.get("opt_in", channel_nested.get("status")))
             )
-            src_raw = channel_nested.get("source")
+            src_raw = channel_nested.get("source") or channel_nested.get("consent_source")
             src = str(src_raw).strip() if src_raw is not None and str(src_raw).strip() else None
-            ts_raw = channel_nested.get("timestamp") or channel_nested.get("at")
+            ts_raw = (
+                channel_nested.get("timestamp")
+                or channel_nested.get("at")
+                or channel_nested.get("consent_timestamp")
+            )
             ts_iso = _parse_optional_timestamp(ts_raw)
+            if not src or not ts_iso:
+                fallback_src, fallback_ts_iso, fallback_ts_raw = _extract_meta(channel)
+                src = src or fallback_src
+                if ts_raw is None or str(ts_raw).strip() == "":
+                    ts_iso = fallback_ts_iso
+                    ts_raw = fallback_ts_raw
+            ev_nested = (
+                channel_nested.get("evidence_reference")
+                or channel_nested.get("evidence_ref")
+                or channel_nested.get("proof_id")
+                or channel_nested.get("consent_id")
+                or channel_nested.get("form_submission_id")
+                or channel_nested.get("proof_url")
+            )
+            ev_ref_str = str(ev_nested).strip() if ev_nested is not None and str(ev_nested).strip() else f"lead.data.consent.{channel}"
+            if channel_nested.get("revoked_at") is not None:
+                return ConsentEvaluation(
+                    channel=channel,
+                    status="DENIED",
+                    granted=False,
+                    consent_source=src,
+                    consent_timestamp=_parse_optional_timestamp(channel_nested.get("revoked_at")) or ts_iso,
+                    evidence_ref=ev_ref_str,
+                    exclusion_reason="CONSENT_REVOKED_OR_DENIED",
+                )
             if parsed is False:
                 return ConsentEvaluation(
                     channel=channel,
@@ -640,11 +684,11 @@ class HistoricalTeleCRMCampaignService:
                     granted=False,
                     consent_source=src,
                     consent_timestamp=ts_iso,
-                    evidence_ref=f"lead.data.consent.{channel}",
+                    evidence_ref=ev_ref_str,
                     exclusion_reason="CHANNEL_CONSENT_DENIED",
                 )
             if parsed is True:
-                return _validate_data_grant(src, ts_iso, ts_raw, f"lead.data.consent.{channel}")
+                return _validate_data_grant(src, ts_iso, ts_raw, ev_ref_str)
         elif channel_nested is not None:
             parsed = _parse_bool_consent(channel_nested)
             src, ts_iso, ts_raw = _extract_meta(channel)

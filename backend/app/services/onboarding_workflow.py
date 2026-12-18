@@ -312,18 +312,31 @@ class OnboardingWorkflow:
         ep = db.query(models.EmailPacingQueue).filter(models.EmailPacingQueue.lead_id == lead.id).first()
         cq = db.query(models.LeadCommunicationQueue).filter(models.LeadCommunicationQueue.lead_id == lead.id).first()
 
-        followups = (
+        all_followups = (
             db.query(models.LeadFollowupSchedule)
-            .filter(
-                models.LeadFollowupSchedule.lead_id == lead.id,
-                models.LeadFollowupSchedule.followup_type.in_(["INITIAL_5M", "INITIAL_30M", "INITIAL_1H", "INITIAL_6H"]),
-            )
+            .filter(models.LeadFollowupSchedule.lead_id == lead.id)
             .all()
         )
+        initial_types = {"INITIAL_5M", "INITIAL_30M", "INITIAL_1H", "INITIAL_6H"}
+        followups = [f for f in all_followups if f.followup_type in initial_types]
         active_fu = [
             f for f in followups if f.status in ("PENDING", "PROCESSING", "DEFERRED", "DEFERRED_WINDOW_CLOSED")
         ]
+        other_active_fu = [
+            f for f in all_followups
+            if f.followup_type not in initial_types
+            and f.status in ("PENDING", "PROCESSING", "DEFERRED", "DEFERRED_WINDOW_CLOSED")
+        ]
         sent_fu = [f for f in followups if f.status in ("SENT", "DELIVERED", "COMPLETED")]
+        pending_email_followups = (
+            db.query(models.LeadEmailFollowup)
+            .filter(
+                models.LeadEmailFollowup.lead_id == lead.id,
+                models.LeadEmailFollowup.status == "pending",
+                models.LeadEmailFollowup.sent_at.is_(None),
+            )
+            .all()
+        )
 
         has_crm_notif = bool(getattr(lead, "notification_sent", False)) or any(
             str(e.delivery_status or "").upper() in ("SENT", "DELIVERED", "READ", "COMPLETED") or e.wamid is not None
@@ -428,12 +441,33 @@ class OnboardingWorkflow:
                 ep.status = "OPTED_OUT" if opted_out else "SUPPRESSED"
                 ep.last_error = block_tag
                 ep.worker_id = None
-            if active_fu:
-                for fu in active_fu:
+            if active_fu or other_active_fu:
+                for fu in active_fu + other_active_fu:
                     fu.status = "CANCELLED"
                     fu.cancel_reason = block_tag
                 crud.set_initial_followup_stopped(db, lead.id, reason=block_tag)
                 active_fu = []
+                other_active_fu = []
+            if pending_email_followups:
+                target_ef_status = "opted_out" if opted_out else ("replied" if has_reply else "cancelled")
+                for ef in pending_email_followups:
+                    ef.status = target_ef_status
+                    ef.error_detail = f"suppressed:{block_tag}"
+        elif cancel_blocked_queues and (
+            getattr(lead, "historical_import", False) or getattr(lead, "is_duplicate", False)
+        ):
+            supp_tag = "historical_import" if getattr(lead, "historical_import", False) else "duplicate_lead"
+            if active_fu or other_active_fu:
+                for fu in active_fu + other_active_fu:
+                    fu.status = "CANCELLED"
+                    fu.cancel_reason = supp_tag
+                crud.set_initial_followup_stopped(db, lead.id, reason=supp_tag)
+                active_fu = []
+                other_active_fu = []
+            if pending_email_followups:
+                for ef in pending_email_followups:
+                    ef.status = "cancelled"
+                    ef.error_detail = f"suppressed:{supp_tag}"
 
         # Derive target stage strictly from actual communication history
         if closed_or_handoff or opted_out or has_reply:
@@ -1329,3 +1363,206 @@ class OnboardingWorkflow:
                 for f in followups
             ],
         }
+
+    @classmethod
+    def reconcile_all_existing_leads(
+        cls,
+        db: Session,
+        *,
+        dry_run: bool = True,
+        recover_pending: bool = True,
+        limit: Optional[int] = None,
+        request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Reconcile communication events, workflow stages, and follow-up schedules across
+        existing leads without duplicating already accepted/delivered/uncertain messages.
+
+        When dry_run=True (default), performs a full in-memory pass and rolls back any
+        mutations so the database remains completely unchanged, returning PII-free counts.
+        """
+        from collections import Counter
+        import uuid
+        from app.services.consent_service import evaluate_lead_consent
+        from app.services.lead_notification_scheduler import get_lead_notification_scheduler
+
+        req_id = request_id or f"reconcile_all_{uuid.uuid4().hex[:8]}"
+        query = db.query(models.Lead).order_by(models.Lead.id.asc())
+        if limit and limit > 0:
+            query = query.limit(int(limit))
+        leads = query.all()
+
+        stage_before: Counter = Counter()
+        stage_after: Counter = Counter()
+        summary = {
+            "dry_run": bool(dry_run),
+            "recover_pending": bool(recover_pending),
+            "total_leads_inspected": len(leads),
+            "stages_changed": 0,
+            "recovered": {
+                "crm_notifications": 0,
+                "welcome_email": 0,
+                "welcome_whatsapp": 0,
+                "initial_followups": 0,
+            },
+            "already_protected_or_complete": {
+                "historical_import": 0,
+                "duplicate": 0,
+                "closed_or_handoff": 0,
+                "opted_out": 0,
+                "replied_or_conversation": 0,
+                "email_already_accepted_or_uncertain": 0,
+                "whatsapp_already_accepted_or_uncertain": 0,
+                "email_missing_consent": 0,
+                "whatsapp_missing_consent": 0,
+                "email_waiting_or_scheduled": 0,
+                "whatsapp_waiting_for_email_acceptance": 0,
+            },
+            "stage_distribution_before": {},
+            "stage_distribution_after": {},
+        }
+
+        for lead in leads:
+            stage_before[getattr(lead, "workflow_stage", None) or WorkflowStage.CRM_RECEIVED.value] += 1
+            rec = cls.reconcile_lead_workflow_state(
+                db,
+                lead,
+                commit=False,
+                cancel_blocked_queues=True,
+                request_id=f"{req_id}_L{lead.id}",
+            )
+            if rec.get("changed"):
+                summary["stages_changed"] += 1
+
+            ev = rec.get("evidence") or {}
+            is_hist = bool(getattr(lead, "historical_import", False))
+            is_dup = bool(getattr(lead, "is_duplicate", False))
+            if is_hist:
+                summary["already_protected_or_complete"]["historical_import"] += 1
+            if is_dup:
+                summary["already_protected_or_complete"]["duplicate"] += 1
+            if ev.get("closed_or_handoff"):
+                summary["already_protected_or_complete"]["closed_or_handoff"] += 1
+            if ev.get("opted_out"):
+                summary["already_protected_or_complete"]["opted_out"] += 1
+            if ev.get("has_incoming_conversation"):
+                summary["already_protected_or_complete"]["replied_or_conversation"] += 1
+
+            blocked = (
+                is_hist
+                or is_dup
+                or bool(ev.get("closed_or_handoff"))
+                or bool(ev.get("opted_out"))
+                or bool(ev.get("has_incoming_conversation"))
+            )
+
+            if recover_pending and not blocked:
+                # 1. Internal CRM group notification recovery
+                notif_row = (
+                    db.query(models.LeadGroupNotificationQueue)
+                    .filter(models.LeadGroupNotificationQueue.lead_id == lead.id)
+                    .first()
+                )
+                if (
+                    not ev.get("has_crm_notif")
+                    and (notif_row is None or notif_row.status not in ("PENDING", "PROCESSING", "SENT"))
+                ):
+                    summary["recovered"]["crm_notifications"] += 1
+                    if not dry_run:
+                        get_lead_notification_scheduler().enqueue_notification_in_tx(
+                            db,
+                            lead,
+                            getattr(lead, "data", None),
+                        )
+
+                # 2. Channel consent & welcome recovery (strictly without duplicates)
+                email_consent = evaluate_lead_consent(db, lead, "email")
+                wa_consent = evaluate_lead_consent(db, lead, "whatsapp")
+
+                if ev.get("email_accepted") or ev.get("email_uncertain"):
+                    summary["already_protected_or_complete"]["email_already_accepted_or_uncertain"] += 1
+                elif not email_consent.allowed:
+                    summary["already_protected_or_complete"]["email_missing_consent"] += 1
+                elif cls._has_existing_email_send_or_queue(db, lead):
+                    summary["already_protected_or_complete"]["email_waiting_or_scheduled"] += 1
+                else:
+                    summary["recovered"]["welcome_email"] += 1
+                    if not dry_run:
+                        ing_at = cls.get_ingestion_anchor_time(lead)
+                        ep_entry = crud.enqueue_email_pacing_task(
+                            db,
+                            lead.id,
+                            correlation_id=f"{req_id}_L{lead.id}",
+                            anchor_time=ing_at,
+                        )
+                        cls.transition_stage(
+                            db,
+                            lead,
+                            WorkflowStage.WELCOME_EMAIL_SCHEDULED,
+                            commit=False,
+                            channel="email",
+                            scheduled_time=getattr(ep_entry, "scheduled_send_at", None),
+                            delivery_status="SCHEDULED",
+                            request_id=f"{req_id}_L{lead.id}",
+                        )
+
+                if ev.get("wa_accepted") or ev.get("wa_uncertain"):
+                    summary["already_protected_or_complete"]["whatsapp_already_accepted_or_uncertain"] += 1
+                elif not ev.get("email_accepted"):
+                    if getattr(lead, "phone", None):
+                        summary["already_protected_or_complete"]["whatsapp_waiting_for_email_acceptance"] += 1
+                elif not wa_consent.allowed:
+                    summary["already_protected_or_complete"]["whatsapp_missing_consent"] += 1
+                elif not cls._has_existing_whatsapp_send_or_queue(db, lead):
+                    summary["recovered"]["welcome_whatsapp"] += 1
+                    if not dry_run:
+                        cls.schedule_welcome_whatsapp_for_lead(
+                            db,
+                            lead,
+                            trigger_source="workflow_reconcile_recovery",
+                            request_id=f"{req_id}_L{lead.id}",
+                        )
+
+                # 3. Recover initial WA followups only if greeting already DELIVERED and none exist
+                if ev.get("wa_delivered") and wa_consent.allowed and not getattr(lead, "initial_followup_sequence_stopped", False):
+                    existing_initial = (
+                        db.query(models.LeadFollowupSchedule)
+                        .filter(
+                            models.LeadFollowupSchedule.lead_id == lead.id,
+                            models.LeadFollowupSchedule.followup_type.in_(["INITIAL_5M", "INITIAL_30M", "INITIAL_1H", "INITIAL_6H"]),
+                        )
+                        .count()
+                    )
+                    if existing_initial == 0:
+                        summary["recovered"]["initial_followups"] += 1
+                        if not dry_run:
+                            from app.services.followup_scheduler import FollowupScheduler
+                            anchor_dt = getattr(lead, "greeting_delivered_at", None) or _utc_now()
+                            scheduled_cnt = FollowupScheduler.schedule_initial_followups(
+                                db,
+                                lead.id,
+                                greeting_sent_at=anchor_dt,
+                                request_id=f"{req_id}_L{lead.id}",
+                            )
+                            if scheduled_cnt > 0:
+                                cls.transition_stage(
+                                    db,
+                                    lead,
+                                    WorkflowStage.FOLLOWUP_ACTIVE,
+                                    commit=False,
+                                    channel="workflow",
+                                    delivery_status="RECOVERED",
+                                    request_id=f"{req_id}_L{lead.id}",
+                                )
+
+            stage_after[getattr(lead, "workflow_stage", None) or WorkflowStage.CRM_RECEIVED.value] += 1
+
+        summary["stage_distribution_before"] = dict(stage_before)
+        summary["stage_distribution_after"] = dict(stage_after)
+
+        if dry_run:
+            db.rollback()
+        else:
+            db.commit()
+
+        return summary

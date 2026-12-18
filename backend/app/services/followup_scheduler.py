@@ -1476,6 +1476,7 @@ class FollowupScheduler:
             return
 
         email_svc = EmailService()
+        outcome_out: dict = {}
         success = await email_svc._send_with_retry(
             to_email=lead.email,
             to_name=lead_name,
@@ -1486,6 +1487,7 @@ class FollowupScheduler:
             template_name=template_filename,
             template_version="1.0",
             lead_id=lead.id,
+            outcome_out=outcome_out,
         )
 
         if success:
@@ -1512,8 +1514,32 @@ class FollowupScheduler:
                 f"status={rule.display_name} | day={day_num} | recipient={lead.email}"
             )
             get_metrics_registry().increment("followups_sent_count")
+        elif outcome_out.get("is_timeout"):
+            reason = str(outcome_out.get("reason") or "smtp_uncertain_timeout")[:500]
+            sched = db.query(models.LeadFollowupSchedule).filter(models.LeadFollowupSchedule.id == item.id).first()
+            if sched and sched.status not in ("SENT", "DELIVERED", "COMPLETED"):
+                sched.status = "UNCERTAIN_TIMEOUT"
+                sched.last_error = reason
+                db.commit()
+            crud.create_initial_communication_event(
+                db,
+                lead_id=lead.id,
+                channel="email",
+                message_type="STATUS_EMAIL",
+                recipient=lead.email,
+                subject=rendered_subject,
+                message=f"Status follow-up Day {day_num} ended in uncertain SMTP timeout",
+                delivery_status="UNCERTAIN_TIMEOUT",
+                template_name=template_filename,
+                message_version="1.0",
+                priority=2,
+            )
+            logger.warning(
+                f"[{request_id}] STATUS_EMAIL_UNCERTAIN_TIMEOUT | lead_id={lead.id} | "
+                f"schedule_id={item.id} | reason={reason} | action=halt_no_auto_resend"
+            )
         else:
-            crud.mark_followup_failed(db, item.id, error="email_send_failed")
+            crud.mark_followup_failed(db, item.id, error=str(outcome_out.get("reason") or "email_send_failed")[:500])
 
     async def _dispatch_status_followup(
         self,

@@ -739,7 +739,21 @@ class LeadSyncScheduler:
                                     correlation_id,
                                     priority=QueuePriority.WELCOME_WHATSAPP,
                                 )
-                                if not enqueue_ok and wa_event:
+                                if enqueue_ok:
+                                    try:
+                                        from app.services.onboarding_workflow import OnboardingWorkflow, WorkflowStage
+                                        OnboardingWorkflow.transition_stage(
+                                            db,
+                                            new_lead,
+                                            WorkflowStage.WELCOME_WHATSAPP_SCHEDULED,
+                                            commit=True,
+                                            channel="whatsapp",
+                                            delivery_status="QUEUED",
+                                            request_id=request_id,
+                                        )
+                                    except Exception as wf_err:
+                                        logger.warning(f"[{request_id}] WORKFLOW_WA_STAGE_WARN | lead_id={new_lead.id} | err={wf_err}")
+                                elif wa_event:
                                     wa_event.delivery_status = "QUEUE_ENQUEUE_FAILED"
                                     wa_event.failure_reason = "OutboundQueue.push rejected greeting enqueue"
                                     db.commit()
