@@ -674,37 +674,41 @@ class LeadCommunicationQueueService:
                         f"comm_event_id={comm_event_id} | retry_count={item.attempts} | queue_position={queue_position} | "
                         f"worker_id={worker_id} | execution_time={exec_time:.2f}s | reason=created_before_recovery_watermark | timestamp={now_iso}"
                     )
-                    # Channel isolation: Email can still proceed if email not sent
-                    email_fallback_allowed = (
+                    # Channel isolation: route eligible recovery email strictly through EmailPacingScheduler
+                    # after validating explicit consent, provenance/timestamp, opt-outs, historical,
+                    # closed/handoff, and duplicate-send guards. Never send email directly from recovery worker.
+                    should_enqueue_recovery_email = False
+                    if (
                         db_lead is not None
+                        and getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False)
                         and not getattr(db_lead, "historical_import", False)
+                        and not getattr(db_lead, "deleted", False)
+                        and not getattr(db_lead, "is_duplicate", False)
                         and not getattr(db_lead, "opted_out", False)
                         and not getattr(db_lead, "marketing_opted_out", False)
                         and norm_lead.email
                         and validate_email(norm_lead.email)
-                        and not db_lead.welcome_email_sent
-                    )
-                    if email_fallback_allowed:
-                        try:
-                            from app.services.email_service import EmailService
-                            email_svc = EmailService()
-                            email_sent = await email_svc.send_welcome_email(
-                                name=norm_lead.name,
-                                email=norm_lead.email,
-                                source=norm_lead.source,
-                                created_date="",
-                                lead_id=lead_id,
-                            )
-                            if email_sent:
-                                crud.mark_welcome_email_sent(db, lead_id)
-                            else:
-                                logger.warning(
-                                    f"Email fallback not marked sent because service returned False: "
-                                    f"lead_id={lead_id}"
-                                )
-                        except Exception as em_err:
-                            logger.warning(f"Email fallback send error on recovery skip: {em_err}")
+                    ):
+                        from app.services.consent_service import evaluate_lead_consent
+                        from app.services.onboarding_workflow import OnboardingWorkflow
+
+                        em_consent = evaluate_lead_consent(db, db_lead, "email", lead_id=lead_id)
+                        if (
+                            em_consent.allowed
+                            and em_consent.consent_source
+                            and em_consent.consent_timestamp
+                            and not OnboardingWorkflow.is_closed_or_handoff(db_lead)
+                            and not OnboardingWorkflow._has_existing_email_send_or_queue(db, db_lead)
+                        ):
+                            should_enqueue_recovery_email = True
+
                     DBLockManager.release_job_lock(db, lock_key)
+                    if should_enqueue_recovery_email:
+                        try:
+                            from app.services.email_pacing_scheduler import get_email_pacing_scheduler
+                            get_email_pacing_scheduler().enqueue_lead(lead_id, correlation_id)
+                        except Exception as em_err:
+                            logger.warning(f"Email recovery pacing enqueue error on recovery skip: {em_err}")
                     return True
                 else:
                     logger.info(

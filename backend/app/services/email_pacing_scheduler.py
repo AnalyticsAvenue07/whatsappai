@@ -145,6 +145,14 @@ class EmailPacingScheduler:
                 )
                 return None
 
+            from app.services.onboarding_workflow import OnboardingWorkflow
+            if getattr(lead, "handoff_active", False) or OnboardingWorkflow.is_closed_or_handoff(lead):
+                logger.info(
+                    f"EMAIL_QUEUE_ENQUEUE_SKIPPED | db_id={db_lead_id} | "
+                    f"correlation_id={correlation_id} | reason=closed_or_handoff"
+                )
+                return None
+
             entry = crud.enqueue_email_pacing_task(
                 db,
                 lead_id=db_lead_id,
@@ -255,6 +263,30 @@ class EmailPacingScheduler:
         correlation_id = item.correlation_id
         lock_key = f"email_lead_lock_{lead_id}"
         now_iso = datetime.now(tz=timezone.utc).isoformat()
+
+        # Safety switch check before acquiring lock / incrementing attempts
+        if not getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
+            logger.info(
+                f"EMAIL_TASK_PAUSED_OUTBOUND_DISABLED | lead_id={lead_id} | "
+                f"correlation_id={correlation_id} | worker_id={worker_id}"
+            )
+            db_pause_entry = SessionLocal()
+            try:
+                fresh_item = db_pause_entry.query(models.EmailPacingQueue).filter(
+                    models.EmailPacingQueue.id == item.id
+                ).first()
+                if fresh_item and fresh_item.status == "PROCESSING":
+                    fresh_item.status = "SCHEDULED"
+                    fresh_item.worker_id = None
+                    if not fresh_item.scheduled_send_at:
+                        fresh_item.scheduled_send_at = datetime.now(tz=timezone.utc)
+                    db_pause_entry.commit()
+            except Exception:
+                db_pause_entry.rollback()
+                raise
+            finally:
+                db_pause_entry.close()
+            return False
 
         # Step 1: Acquire per-lead lock
         db = SessionLocal()
@@ -440,6 +472,39 @@ class EmailPacingScheduler:
 
         provider_msg_id: Optional[str] = None
         curr_attempts = 1
+
+        # Final safety switch check immediately before SMTP provider call
+        if not getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
+            logger.warning(
+                f"EMAIL_SMTP_ABORTED_OUTBOUND_DISABLED | lead_id={lead_id} | "
+                f"correlation_id={correlation_id} | worker_id={worker_id}"
+            )
+            db_pause = SessionLocal()
+            try:
+                fresh_item = db_pause.query(models.EmailPacingQueue).filter(
+                    models.EmailPacingQueue.id == item.id
+                ).first()
+                if fresh_item:
+                    fresh_item.status = "SCHEDULED"
+                    fresh_item.attempts = max(0, (fresh_item.attempts or 1) - 1)
+                    fresh_item.worker_id = None
+                    if not fresh_item.scheduled_send_at:
+                        fresh_item.scheduled_send_at = datetime.now(tz=timezone.utc)
+                if comm_event_id:
+                    ev_pause = db_pause.query(models.CommunicationEvent).filter(
+                        models.CommunicationEvent.id == comm_event_id
+                    ).first()
+                    if ev_pause and ev_pause.delivery_status == "PROCESSING":
+                        ev_pause.delivery_status = "SCHEDULED"
+                db_pause.commit()
+            except Exception:
+                db_pause.rollback()
+                raise
+            finally:
+                DBLockManager.release_job_lock(db_pause, lock_key)
+                db_pause.close()
+            return False
+
         try:
             # Send Email via EmailService before recording SMTP acceptance (SENT, never DELIVERED)
             if settings.SMTP_HOST and settings.SMTP_USERNAME:
