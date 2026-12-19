@@ -101,12 +101,41 @@ def _trigger_post_consent_queues(db: Session, lead: Any, res: Dict[str, Any]) ->
                 )
                 if ok:
                     corr_id = f"consent_welcome_{lead.id}"
+                    wa_ev = (
+                        db.query(models.CommunicationEvent)
+                        .filter(
+                            models.CommunicationEvent.lead_id == lead.id,
+                            models.CommunicationEvent.channel == "whatsapp",
+                            models.CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "WELCOME_MESSAGE"]),
+                            models.CommunicationEvent.delivery_status.in_(["QUEUED", "PROCESSING", "SENT", "DELIVERED", "READ"]),
+                        )
+                        .first()
+                    )
+                    if wa_ev is None:
+                        wa_ev = crud.create_initial_communication_event(
+                            db,
+                            lead_id=lead.id,
+                            channel="whatsapp",
+                            message_type="WELCOME_WHATSAPP",
+                            recipient=lead.phone,
+                            message=f"Template [{tmpl_name}]: {', '.join(str(p) for p in tmpl_params)}",
+                            delivery_status="QUEUED",
+                            template_name=tmpl_name,
+                            template_params=tmpl_params,
+                            message_version="1.0",
+                            priority=1,
+                            queue_lane="CUSTOMER_WHATSAPP_META",
+                        )
+                        lead.whatsapp_status = "QUEUED"
+                        db.commit()
                     payload = {
                         "lead_id": lead.id,
+                        "event_id": wa_ev.id if wa_ev else None,
                         "phone": lead.phone,
                         "recipient": lead.phone,
                         "name": lead.name,
                         "message_type": "template",
+                        "original_message_type": "WELCOME_WHATSAPP",
                         "welcome_whatsapp": True,
                         "template_name": tmpl_name,
                         "template_params": tmpl_params,
@@ -157,6 +186,18 @@ def _render_portal_html(
   </div>
 </body>
 </html>"""
+
+
+@router.get("/leads/{lead_id}/status")
+async def get_lead_consent_status(
+    lead_id: int,
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Read-only per-channel consent summary for a lead (never exposes secrets or tokens)."""
+    lead = crud.get_lead(db, lead_id)
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    return ConsentService.get_lead_consent_summary(db, lead)
 
 
 @router.post("/leads/{lead_id}/link")

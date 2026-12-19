@@ -157,6 +157,11 @@ META_ERROR_CODE_MAP: Dict[int, Tuple[ProviderErrorCategory, bool, str]] = {
     ),
 
     # ── Account / Authorization Failures ──
+    190: (
+        ProviderErrorCategory.AUTH_CONFIGURATION,
+        False,
+        "OAuth Access Token Expired or Invalid: Regenerate Meta System User token (do not automatically retry)",
+    ),
     131031: (
         ProviderErrorCategory.AUTH_CONFIGURATION,
         False,

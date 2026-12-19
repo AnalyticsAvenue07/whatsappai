@@ -59,13 +59,13 @@ router = APIRouter(prefix="/whatsapp/failures", tags=["whatsapp-failures"])
 # (from provider_error_classifier.py META_ERROR_CODE_MAP — non-retryable only)
 META_REJECTION_CODES = {
     # RECIPIENT_SPECIFIC (permanent)
-    131026, 131030, 131049, 133010,
+    130472, 131026, 131030, 131049, 133010,
     # PERMANENT policy failures
     131047, 131051,
     # TEMPLATE_CONFIGURATION (permanent)
     132000, 132001, 132005, 132007, 132012,
     # AUTH_CONFIGURATION (permanent)
-    131031, 131057, 401, 403,
+    190, 131031, 131057, 401, 403,
     # RATE_LIMIT (these ARE retryable but still Meta-caused)
     131056, 132015, 429,
 }
@@ -75,13 +75,13 @@ def _categorize_error_code(code: Optional[int]) -> str:
     """Map a provider error code to a human-readable failure category."""
     if code is None:
         return "UNKNOWN_FAILURE"
-    if code in (131026, 131030, 131049, 133010):
+    if code in (130472, 131026, 131030, 131049, 133010):
         return "RECIPIENT_ERROR"
     if code in (131047, 131051):
         return "POLICY_RESTRICTION"
     if code in (132000, 132001, 132005, 132007, 132012):
         return "TEMPLATE_ERROR"
-    if code in (131031, 131057, 401, 403):
+    if code in (190, 131031, 131057, 401, 403):
         return "AUTH_ERROR"
     if code in (131056, 132015, 429):
         return "RATE_LIMIT"

@@ -2588,6 +2588,12 @@ class OutboundQueue:
                     or "131030" in error_str
                     or "132001" in error_str
                     or "132000" in error_str
+                    or "131049" in error_str
+                    or "130472" in error_str
+                    or "131026" in error_str
+                    or "code=190" in error_str.lower()
+                    or "code': 190" in error_str.lower()
+                    or '"code": 190' in error_str.lower()
                 )
 
                 if is_non_retryable:
@@ -2819,6 +2825,7 @@ class OutboundQueue:
                 sent_at=now_sent,
                 provider_status=prov_status,
                 template_params=payload.get("template_params"),
+                provider_raw_response=payload.get("_provider_raw"),
             )
 
         is_fu = (
@@ -2916,6 +2923,7 @@ class OutboundQueue:
         provider_error_message: Optional[str] = None,
         provider_error_details: Optional[str] = None,
         suppression_reason: Optional[str] = None,
+        provider_raw_response: Optional[Any] = None,
     ):
         """Update CommunicationEvent and Lead channel status in the DB."""
         db = SessionLocal()
@@ -2982,6 +2990,9 @@ class OutboundQueue:
                     event.provider_error_message = provider_error_message
                 if provider_error_details is not None:
                     event.provider_error_details = provider_error_details
+                if provider_raw_response is not None:
+                    from app.services.provider_error_classifier import MetaErrorClassifier
+                    event.provider_error_raw_sanitized = MetaErrorClassifier.sanitize_payload(provider_raw_response)
 
                 if status in ("FAILED", "DEAD_LETTER"):
                     event.failure_timestamp = datetime.now(tz=timezone.utc)
@@ -3347,6 +3358,8 @@ class OutboundQueue:
             payload["message"] = res["rendered_body"]
         if isinstance(res, dict) and res.get("status"):
             payload["_provider_status"] = res["status"]
+        if isinstance(res, dict) and res.get("raw") is not None:
+            payload["_provider_raw"] = res["raw"]
         if wamid and lead_id:
             db_wamid = SessionLocal()
             try:

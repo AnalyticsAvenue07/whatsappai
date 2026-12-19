@@ -882,9 +882,9 @@ class LeadCommunicationQueueService:
                         DBLockManager.release_job_lock(db, lock_key)
                         return False
 
-                    # Check sequential email gate before any Meta WhatsApp send
+                    # Check sequential email gate ONLY when legacy coupled mode is explicitly enabled
                     email_blocked, email_block_reason = OnboardingWorkflow._is_email_stage_blocking_whatsapp(db, db_lead)
-                    if email_blocked:
+                    if email_blocked and not getattr(settings, "INDEPENDENT_CHANNEL_ONBOARDING", True):
                         if "failed" in email_block_reason or "dead_letter" in email_block_reason:
                             crud.update_communication_queue_status(db, item.id, status="BLOCKED", error=email_block_reason)
                             db_lead.whatsapp_status = "BLOCKED"
@@ -1139,6 +1139,9 @@ class LeadCommunicationQueueService:
                             comm_ev.failure_reason = None
                             comm_ev.template_name = tmpl_name
                             comm_ev.template_params = dispatch_payload.template_params
+                            if isinstance(meta_res, dict) and meta_res.get("raw") is not None:
+                                from app.services.provider_error_classifier import MetaErrorClassifier
+                                comm_ev.provider_error_raw_sanitized = MetaErrorClassifier.sanitize_payload(meta_res["raw"])
                             if wamid:
                                 logger.info(f"WAMID_STORED | event_id={comm_ev.id} | lead_id={lead_id} | wamid={wamid}")
                             try:
@@ -1216,18 +1219,39 @@ class LeadCommunicationQueueService:
                             is_permanent=True,
                         )
                     except MetaCloudAPIError as meta_err:
-                        err_code = meta_err.error_data.get("error", {}).get("code")
+                        err_info = (meta_err.error_data or {}).get("error", {}) if isinstance(meta_err.error_data, dict) else {}
+                        err_code = err_info.get("code")
                         from app.services.provider_error_classifier import MetaErrorClassifier
-                        classified = MetaErrorClassifier.classify(err_code or meta_err.status_code, message=str(meta_err))
-                        explicit_perm = err_code in (131030, 132001, 132000, 131026, 131051)
+                        classified = MetaErrorClassifier.classify(
+                            err_code or meta_err.status_code,
+                            title=err_info.get("type") or "",
+                            message=err_info.get("message") or str(meta_err),
+                        )
+                        if comm_ev:
+                            comm_ev.provider_error_code = classified.code
+                            comm_ev.provider_error_title = classified.title
+                            comm_ev.provider_error_message = classified.message
+                            comm_ev.provider_error_details = classified.details
+                            comm_ev.provider_error_raw_sanitized = MetaErrorClassifier.sanitize_payload(meta_err.error_data)
+                        explicit_perm = err_code in (190, 130472, 131026, 131030, 131049, 131051, 132000, 132001)
                         http_transient = getattr(meta_err, "status_code", 0) in (429, 500, 502, 503, 504)
                         is_perm = explicit_perm or (not classified.is_retryable and not http_transient)
+                        # Never blindly auto-retry 131049 or 130472; mark provider_retry_blocked with cooldown metadata
+                        if err_code == 131049:
+                            cooldown_h = int(getattr(settings, "WHATSAPP_131049_RETRY_COOLDOWN_HOURS", 24))
+                            db_lead.provider_retry_blocked = True
+                            db_lead.last_provider_failure_at = datetime.now(tz=timezone.utc)
+                            db_lead.next_retry_at = datetime.now(tz=timezone.utc) + timedelta(hours=cooldown_h)
+                        elif err_code == 130472 or "part of an experiment" in str(meta_err).lower():
+                            db_lead.provider_retry_blocked = True
+                            db_lead.last_provider_failure_at = datetime.now(tz=timezone.utc)
+                            db_lead.next_retry_at = None
                         return self._handle_greeting_failure(
                             db, db_lead, item, lock_key,
-                            error_msg=str(meta_err),
+                            error_msg=classified.user_friendly_summary or str(meta_err),
                             correlation_id=correlation_id,
-                            is_permanent=is_perm and err_code != 131049,
-                            cooldown_hours=24 if err_code == 131049 else 0,
+                            is_permanent=is_perm,
+                            cooldown_hours=0,
                         )
                     except Exception as send_err:
                         import httpx

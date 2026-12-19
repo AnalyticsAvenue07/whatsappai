@@ -69,6 +69,11 @@ export const resendGreeting = async (leadId) => {
   return response.data;
 };
 
+export const getLeadConsentStatus = async (leadId) => {
+  const response = await api.get(`/consent/leads/${leadId}/status`);
+  return response.data;
+};
+
 // WhatsApp API
 export const sendWhatsAppMessage = async (to, message) => {
   const response = await api.post('/whatsapp/send', { to, message });

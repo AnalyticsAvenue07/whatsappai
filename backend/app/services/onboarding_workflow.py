@@ -598,14 +598,14 @@ class OnboardingWorkflow:
     def _is_email_stage_blocking_whatsapp(cls, db: Session, lead: models.Lead) -> tuple[bool, str]:
         """
         Determine whether welcome WhatsApp must wait for welcome email.
+        In independent mode (default, INDEPENDENT_CHANNEL_ONBOARDING=True), email and
+        WhatsApp workflows operate completely independently so an email failure or pending
+        SMTP send never blocks or dead-letters an otherwise eligible WhatsApp greeting.
         Returns (blocked: bool, reason: str).
-        - If welcome_email_sent or WELCOME_EMAIL SENT/DELIVERED/READ/COMPLETED event exists -> not blocked.
-        - If EmailPacingQueue has an entry:
-            - COMPLETED -> not blocked.
-            - QUEUED / SCHEDULED / PROCESSING -> blocked (waiting for 3-minute email).
-            - FAILED / DEAD_LETTER / UNCERTAIN_TIMEOUT -> blocked (do not send WhatsApp).
-            - SKIPPED_OPT_OUT / SUPPRESSED / CANCELLED / SKIPPED_HISTORICAL -> not blocked if WA consent exists (unless opted out globally).
         """
+        if getattr(settings, "INDEPENDENT_CHANNEL_ONBOARDING", True):
+            return False, "independent_channel_onboarding_enabled"
+
         if getattr(lead, "welcome_email_sent", False) or crud.has_sent_email(db, lead.id, "welcome", "2.0"):
             return False, "welcome_email_sent"
 
@@ -799,8 +799,17 @@ class OnboardingWorkflow:
         elif not outbound_enabled:
             email_skip_reason = "outbound_automation_disabled"
 
-        # 3. Only if email is NOT applicable/consented (not failed!) and no inbound reply exists, allow WA
-        if enqueue_whatsapp_if_email_inapplicable and outbound_enabled and not email_scheduled:
+        # 3. Schedule WhatsApp welcome independently (when INDEPENDENT_CHANNEL_ONBOARDING=True)
+        #    or only when email is inapplicable/suppressed in legacy sequential mode.
+        #    When enqueue_whatsapp_if_email_inapplicable=False, caller (e.g. lead_sync_scheduler)
+        #    owns direct OutboundQueue dispatch for WhatsApp.
+        independent_mode = bool(getattr(settings, "INDEPENDENT_CHANNEL_ONBOARDING", True))
+        should_try_whatsapp = (
+            outbound_enabled
+            and enqueue_whatsapp_if_email_inapplicable
+            and (independent_mode or not email_scheduled)
+        )
+        if should_try_whatsapp:
             blocked, _ = cls._is_email_stage_blocking_whatsapp(db, lead)
             has_reply, _ = cls.has_incoming_conversation_or_reply(db, lead)
             if not blocked and not has_reply and not cls.is_closed_or_handoff(lead):
@@ -808,7 +817,11 @@ class OnboardingWorkflow:
                     db,
                     lead,
                     request_id=req_id,
-                    trigger_source=f"{trigger_source}_email_inapplicable",
+                    trigger_source=(
+                        f"{trigger_source}_independent"
+                        if independent_mode
+                        else f"{trigger_source}_email_inapplicable"
+                    ),
                     advance_stage=False,
                 )
                 whatsapp_scheduled = bool(wa_res.get("scheduled"))
@@ -1508,7 +1521,7 @@ class OnboardingWorkflow:
 
                 if ev.get("wa_accepted") or ev.get("wa_uncertain"):
                     summary["already_protected_or_complete"]["whatsapp_already_accepted_or_uncertain"] += 1
-                elif not ev.get("email_accepted"):
+                elif not getattr(settings, "INDEPENDENT_CHANNEL_ONBOARDING", True) and not ev.get("email_accepted"):
                     if getattr(lead, "phone", None):
                         summary["already_protected_or_complete"]["whatsapp_waiting_for_email_acceptance"] += 1
                 elif not wa_consent.allowed:

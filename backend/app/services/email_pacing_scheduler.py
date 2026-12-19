@@ -716,7 +716,7 @@ class EmailPacingScheduler:
                             request_id=correlation_id,
                         )
                     else:
-                        # Permanent error or max retries exceeded -> FAILED & DeadLetterQueue (WhatsApp stays blocked!)
+                        # Permanent error or max retries exceeded -> FAILED & DeadLetterQueue (WhatsApp remains independent)
                         crud.update_email_pacing_status(db, item.id, status="FAILED", last_error=err_str)
                         if lead_obj:
                             lead_obj.email_status = "FAILED"

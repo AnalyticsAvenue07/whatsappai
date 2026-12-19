@@ -100,6 +100,75 @@ def get_leads_count(
     return query.count()
 
 
+def attach_outreach_statuses_batch(db: Session, leads: List[models.Lead]) -> List[models.Lead]:
+    """
+    Batch-attach lightweight independent Email & WhatsApp outreach status snapshots
+    (including suppression/failure reasons) to a list of Lead objects in one query.
+    Avoids N+1 queries on GET /leads/.
+    """
+    if not leads:
+        return leads
+
+    lead_ids = [l.id for l in leads if getattr(l, "id", None) is not None]
+    if not lead_ids:
+        return leads
+
+    events = (
+        db.query(models.CommunicationEvent)
+        .filter(
+            models.CommunicationEvent.lead_id.in_(lead_ids),
+            models.CommunicationEvent.message_type.in_(
+                ["WELCOME_WHATSAPP", "WELCOME_MESSAGE", "WELCOME_EMAIL", "CRM_NOTIFICATION"]
+            ),
+        )
+        .order_by(models.CommunicationEvent.created_at.asc(), models.CommunicationEvent.id.asc())
+        .all()
+    )
+
+    by_lead: Dict[int, Dict[str, models.CommunicationEvent]] = {}
+    for ev in events:
+        bucket = by_lead.setdefault(ev.lead_id, {})
+        if ev.channel == "whatsapp" and ev.message_type == "WELCOME_WHATSAPP":
+            bucket["wa"] = ev
+        elif ev.channel == "whatsapp" and ev.message_type == "WELCOME_MESSAGE" and "wa" not in bucket:
+            bucket["wa"] = ev
+        elif ev.channel == "email" and ev.message_type == "WELCOME_EMAIL":
+            bucket["email"] = ev
+        elif ev.channel == "crm_group" and ev.message_type == "CRM_NOTIFICATION":
+            bucket["crm"] = ev
+
+    def _ev_snapshot(ev: Optional[models.CommunicationEvent], fallback_sent: bool, fallback_status: Optional[str]) -> Dict[str, Any]:
+        if ev is not None:
+            st = str(ev.delivery_status or "PENDING").upper()
+            return {
+                "status": st,
+                "sent": st in ("SENT", "DELIVERED", "READ", "COMPLETED"),
+                "wamid": ev.wamid,
+                "provider_status": getattr(ev, "provider_status", None),
+                "provider_error_code": getattr(ev, "provider_error_code", None),
+                "failure_reason": ev.failure_reason,
+                "suppression_reason": getattr(ev, "suppression_reason", None),
+                "delivered_at": getattr(ev, "delivered_at", None),
+                "read_at": getattr(ev, "read_at", None),
+                "timestamp": ev.sent_at or ev.created_at,
+            }
+        if fallback_sent:
+            return {"status": "SENT", "sent": True, "wamid": None, "failure_reason": None, "suppression_reason": None, "delivered_at": None, "read_at": None}
+        if fallback_status and str(fallback_status).upper() != "NOT_CREATED":
+            st = str(fallback_status).upper()
+            return {"status": st, "sent": st in ("SENT", "DELIVERED", "READ", "COMPLETED"), "wamid": None, "failure_reason": None, "suppression_reason": None, "delivered_at": None, "read_at": None}
+        return {"status": "PENDING", "sent": False, "wamid": None, "failure_reason": None, "suppression_reason": None, "delivered_at": None, "read_at": None}
+
+    for lead in leads:
+        bucket = by_lead.get(lead.id, {})
+        lead.outreach_status = {
+            "welcome_whatsapp": _ev_snapshot(bucket.get("wa"), bool(getattr(lead, "welcome_whatsapp_sent", False)), getattr(lead, "whatsapp_status", None)),
+            "welcome_email": _ev_snapshot(bucket.get("email"), bool(getattr(lead, "welcome_email_sent", False)), getattr(lead, "email_status", None)),
+            "crm_notification": _ev_snapshot(bucket.get("crm"), bool(getattr(lead, "notification_sent", False)), None),
+        }
+    return leads
+
+
 def get_leads(
     db: Session,
     skip: int = 0,
@@ -124,12 +193,13 @@ def get_leads(
                 models.Lead.lead_id.ilike(s),
             )
         )
-    return (
+    rows = (
         query.order_by(models.Lead.created_at.desc())
         .offset(skip)
         .limit(limit)
         .all()
     )
+    return attach_outreach_statuses_batch(db, rows)
 
 
 def get_lead_stats(db: Session) -> dict:
@@ -219,17 +289,78 @@ def get_lead_stats(db: Session) -> dict:
     chart_14d = build_velocity(14)
     chart_30d = build_velocity(30)
 
-    # Channel outreach status counts
+    # Channel outreach status counts (separate accurate states for Email & WhatsApp)
     welcome_email_cnt = db.query(models.Lead).filter(models.Lead.welcome_email_sent == True).count()
     welcome_wa_cnt = db.query(models.Lead).filter(models.Lead.welcome_whatsapp_sent == True).count()
     crm_notif_cnt = db.query(models.Lead).filter(models.Lead.notification_sent == True).count()
 
+    all_welcome_events = (
+        db.query(
+            models.CommunicationEvent.lead_id,
+            models.CommunicationEvent.channel,
+            models.CommunicationEvent.message_type,
+            models.CommunicationEvent.delivery_status,
+            models.CommunicationEvent.delivered_at,
+        )
+        .filter(
+            models.CommunicationEvent.message_type.in_(
+                ["WELCOME_EMAIL", "WELCOME_WHATSAPP", "WELCOME_MESSAGE"]
+            )
+        )
+        .order_by(models.CommunicationEvent.created_at.asc(), models.CommunicationEvent.id.asc())
+        .all()
+    )
+    latest_em: Dict[int, tuple] = {}
+    latest_wa: Dict[int, tuple] = {}
+    for ev_lid, ev_ch, ev_mt, ev_st, ev_deliv in all_welcome_events:
+        st_u = str(ev_st or "").upper()
+        if ev_ch == "email" and ev_mt == "WELCOME_EMAIL":
+            latest_em[ev_lid] = (st_u, ev_deliv)
+        elif ev_ch == "whatsapp" and ev_mt in ("WELCOME_WHATSAPP", "WELCOME_MESSAGE"):
+            latest_wa[ev_lid] = (st_u, ev_deliv)
+
+    email_breakdown = {"pending": 0, "smtp_accepted": 0, "delivered": 0, "failed": 0, "suppressed": 0}
+    for st_u, ev_deliv in latest_em.values():
+        if st_u == "DELIVERED" or (ev_deliv is not None and st_u in ("SENT", "DELIVERED", "READ")):
+            email_breakdown["delivered"] += 1
+        elif st_u in ("SENT", "ACCEPTED", "COMPLETED"):
+            email_breakdown["smtp_accepted"] += 1
+        elif st_u in ("FAILED", "DEAD_LETTER", "UNCERTAIN_TIMEOUT"):
+            email_breakdown["failed"] += 1
+        elif st_u in ("SUPPRESSED", "OPTED_OUT", "SKIPPED", "SKIPPED_OPT_OUT", "SKIPPED_HISTORICAL"):
+            email_breakdown["suppressed"] += 1
+        else:
+            email_breakdown["pending"] += 1
+
+    wa_breakdown = {
+        "pending": 0, "processing": 0, "sent": 0, "delivered": 0,
+        "read": 0, "failed": 0, "suppressed": 0, "dead_letter": 0,
+    }
+    for st_u, ev_deliv in latest_wa.values():
+        if st_u == "READ":
+            wa_breakdown["read"] += 1
+        elif st_u == "DELIVERED" or ev_deliv is not None:
+            wa_breakdown["delivered"] += 1
+        elif st_u in ("SENT", "ACCEPTED", "COMPLETED"):
+            wa_breakdown["sent"] += 1
+        elif st_u == "PROCESSING":
+            wa_breakdown["processing"] += 1
+        elif st_u == "DEAD_LETTER":
+            wa_breakdown["dead_letter"] += 1
+        elif st_u in ("FAILED", "UNCERTAIN_TIMEOUT"):
+            wa_breakdown["failed"] += 1
+        elif st_u in ("SUPPRESSED", "OPTED_OUT", "SKIPPED", "SKIPPED_HISTORICAL"):
+            wa_breakdown["suppressed"] += 1
+        else:
+            wa_breakdown["pending"] += 1
+
     # 10 Most recent leads
-    recent = (
+    recent = attach_outreach_statuses_batch(
+        db,
         db.query(models.Lead)
         .order_by(models.Lead.created_at.desc())
         .limit(10)
-        .all()
+        .all(),
     )
 
     return {
@@ -246,6 +377,8 @@ def get_lead_stats(db: Session) -> dict:
             "welcome_email_sent": welcome_email_cnt,
             "welcome_whatsapp_sent": welcome_wa_cnt,
             "crm_notification_sent": crm_notif_cnt,
+            "email_breakdown": email_breakdown,
+            "whatsapp_breakdown": wa_breakdown,
         },
         "recent_leads": recent,
         "last_updated": now,

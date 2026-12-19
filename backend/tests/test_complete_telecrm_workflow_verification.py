@@ -222,6 +222,7 @@ async def test_webhook_syncs_root_envelope_consent_without_fabrication(isolated_
 
 
 def test_reconcile_all_existing_leads_and_pii_free_dry_run_report(isolated_db, monkeypatch):
+    monkeypatch.setattr(settings, "INDEPENDENT_CHANNEL_ONBOARDING", False)
     db, _ = isolated_db
 
     # 1. Eligible lead with accepted welcome email -> recover ONLY welcome WhatsApp (no email resend)
@@ -571,6 +572,7 @@ async def test_internal_crm_notifications_work_while_global_outbound_disabled(is
 def test_complete_new_lead_sequential_workflow_stages(isolated_db, monkeypatch):
     db, _ = isolated_db
     monkeypatch.setattr(settings, "OUTBOUND_AUTOMATION_ENABLED", True)
+    monkeypatch.setattr(settings, "INDEPENDENT_CHANNEL_ONBOARDING", False)
     lead = _create_lead(db, idx=50)
     _grant_consent(db, lead.id, "email")
     _grant_consent(db, lead.id, "whatsapp")

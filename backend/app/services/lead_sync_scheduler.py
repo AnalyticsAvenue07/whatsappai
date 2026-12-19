@@ -47,6 +47,7 @@ class LeadSyncScheduler:
     def __init__(self) -> None:
         self._task: Optional[asyncio.Task] = None
         self._stop_event: asyncio.Event = asyncio.Event()
+        self._sync_lock: asyncio.Lock = asyncio.Lock()
         self._telecrm_service: TeleCRMSyncService = TeleCRMSyncService()
 
         polling_enabled = getattr(settings, "TELECRM_POLLING_ENABLED", False)
@@ -222,6 +223,15 @@ class LeadSyncScheduler:
             )
             return
 
+        if self._sync_lock.locked():
+            logger.warning("TELECRM_SYNC_CYCLE_SKIPPED | reason=previous_cycle_still_running")
+            return
+
+        async with self._sync_lock:
+            await self._sync_cycle_locked(since_timestamp)
+
+    async def _sync_cycle_locked(self, since_timestamp: datetime) -> None:
+        """Internal overlap-protected TeleCRM sync cycle implementation."""
         import hashlib
         self._sync_health["last_sync_time"] = datetime.now(tz=timezone.utc).isoformat()
 
@@ -266,17 +276,37 @@ class LeadSyncScheduler:
         # The DB resolver below remains responsible for deduplication.
         leads_by_id = {}
         max_pages = 3
+        page_errors = []
         for page in range(1, max_pages + 1):
             page_leads = await self._telecrm_service.get_recent_leads(
                 since_timestamp=since_timestamp,
                 page=page,
             )
+            page_err = getattr(self._telecrm_service, "last_error", None)
+            if page_err:
+                page_errors.append(f"page={page}:{page_err}")
+                logger.error(f"TELECRM_PAGE_SYNC_ERROR | page={page} | error={page_err}")
+                if page_err.startswith("auth_failed"):
+                    break
             for item in page_leads:
                 if item.lead_id:
                     leads_by_id[item.lead_id] = item
 
             # Continue through the bounded page window even when a page
             # has no eligible records; later pages may contain recent leads.
+
+        if page_errors and not leads_by_id:
+            err_summary = "; ".join(page_errors)
+            self._sync_health["consecutive_errors"] += 1
+            self._sync_health["sync_errors"].append({
+                "timestamp": datetime.now(tz=timezone.utc).isoformat(),
+                "error": err_summary[:500],
+            })
+            logger.error(
+                f"TELECRM_POLL_FAILED | errors={err_summary} | "
+                f"consecutive_errors={self._sync_health['consecutive_errors']}"
+            )
+            return
 
         leads = list(leads_by_id.values())
         logger.info(
@@ -413,20 +443,24 @@ class LeadSyncScheduler:
                 )
 
                 if is_changed:
-                    # Lead already exists — update fields
+                    # Lead already exists — update fields without wiping prior explicit consent metadata
+                    from app.services.consent_service import ConsentService
+                    merged_data = ConsentService.merge_preserving_consent_data(
+                        existing_lead.data if isinstance(existing_lead.data, dict) else None,
+                        lead.raw_payload if isinstance(lead.raw_payload, dict) else None,
+                    )
                     update_data = {
                         "name": lead.name or existing_lead.name,
                         "phone": lead.phone or existing_lead.phone,
                         "email": lead.email or existing_lead.email,
                         "source": lead.source or existing_lead.source,
-                        "data": lead.raw_payload,
+                        "data": merged_data if merged_data is not None else lead.raw_payload,
                     }
 
                     crud.update_lead(db, existing_lead.id, update_data)
 
                     # Sync explicit TeleCRM consent updates/revocations before status/awareness/followup dispatch
                     if not getattr(existing_lead, "historical_import", False):
-                        from app.services.consent_service import ConsentService
                         ConsentService.sync_explicit_consent_from_payload(db, existing_lead, lead.raw_payload)
 
                     logger.info(
@@ -589,18 +623,27 @@ class LeadSyncScheduler:
                 logger.info(f"[{request_id}] FRESH_LEAD_ADMITTED | lead_id={lead.lead_id} | eligible_for_onboarding=True")
 
                 # New live lead — insert into DB with DB-first initial timeline event creation
-                new_lead = crud.create_lead(
-                    db,
-                    LeadCreate(
-                        lead_id=lead.lead_id,
-                        name=lead.name,
-                        phone=lead.phone,
-                        email=lead.email,
-                        status=lead.status,
-                        source=lead.source,
-                        data=lead.raw_payload,
-                    ),
-                )
+                from sqlalchemy.exc import IntegrityError
+                try:
+                    new_lead = crud.create_lead(
+                        db,
+                        LeadCreate(
+                            lead_id=lead.lead_id,
+                            name=lead.name,
+                            phone=lead.phone,
+                            email=lead.email,
+                            status=lead.status,
+                            source=lead.source,
+                            data=lead.raw_payload,
+                        ),
+                    )
+                except IntegrityError:
+                    db.rollback()
+                    logger.info(
+                        f"[{request_id}] LEAD_DUPLICATE_RACE_AVOIDED | external_id={lead.lead_id} | "
+                        f"reason=concurrent_insert_unique_violation"
+                    )
+                    return False
                 new_lead.first_seen_at = now_utc
                 new_lead.last_seen_at = now_utc
                 db.commit()
@@ -642,9 +685,11 @@ class LeadSyncScheduler:
                     except Exception as notif_dispatch_err:
                         logger.warning(f"[{request_id}] LEAD_GROUP_NOTIF_IMMEDIATE_WARN | lead_id={new_lead.id} | error={notif_dispatch_err}")
 
-                # Only enqueue immediate WhatsApp welcome when email is inapplicable/consent-suppressed
+                # Enqueue immediate WhatsApp welcome independently (when INDEPENDENT_CHANNEL_ONBOARDING=True)
+                # or when email is inapplicable/consent-suppressed in legacy sequential mode.
                 if (
-                    not onb_res.get("email_scheduled")
+                    (getattr(settings, "INDEPENDENT_CHANNEL_ONBOARDING", True) or not onb_res.get("email_scheduled"))
+                    and not onb_res.get("whatsapp_scheduled")
                     and new_lead.phone
                     and not getattr(new_lead, "historical_import", False)
                     and getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False)

@@ -106,6 +106,8 @@ class TeleCRMSyncService:
         self.timeout: float = REQUEST_TIMEOUT
         # Always use the confirmed sync URL
         self.sync_url: str = _build_sync_url(self.enterprise_id)
+        self.last_error: Optional[str] = None
+        self.last_status_code: Optional[int] = None
 
     def _headers(self) -> Dict[str, str]:
         """Return auth headers.
@@ -126,7 +128,12 @@ class TeleCRMSyncService:
         params: Optional[Dict[str, int]] = None,
     ) -> Optional[Dict[str, Any]]:
         """POST to TeleCRM search API with pagination in URL query parameters."""
+        if retry_count == 0:
+            self.last_error = None
+            self.last_status_code = None
+
         if not self.access_token:
+            self.last_error = "no_access_token"
             logger.error("TELECRM_API_ERROR | reason=no_access_token")
             return None
 
@@ -143,22 +150,33 @@ class TeleCRMSyncService:
                     params=params,
                     headers=self._headers(),
                 )
+                self.last_status_code = response.status_code
 
                 if response.status_code == 200:
+                    self.last_error = None
                     return response.json()
 
                 if response.status_code in (401, 403):
+                    self.last_error = f"auth_failed_http_{response.status_code}"
                     logger.error(
                         f"TELECRM_AUTH_FAILED | status={response.status_code}"
                     )
                     return None
 
-                if response.status_code >= 500:
+                if response.status_code == 429:
+                    self.last_error = "rate_limited_http_429"
+                    logger.warning(
+                        f"TELECRM_RATE_LIMITED | status=429 | "
+                        f"retry={retry_count + 1}/{MAX_RETRIES}"
+                    )
+                elif response.status_code >= 500:
+                    self.last_error = f"server_error_http_{response.status_code}"
                     logger.warning(
                         f"TELECRM_SERVER_ERROR | status={response.status_code} | "
                         f"retry={retry_count + 1}/{MAX_RETRIES}"
                     )
                 else:
+                    self.last_error = f"api_error_http_{response.status_code}"
                     logger.error(
                         f"TELECRM_API_ERROR | status={response.status_code} | "
                         f"body={response.text[:300]}"
@@ -166,10 +184,18 @@ class TeleCRMSyncService:
                     return None
 
         except httpx.TimeoutException:
+            self.last_error = "timeout"
             logger.warning(
                 f"TELECRM_TIMEOUT | retry={retry_count + 1}/{MAX_RETRIES}"
             )
+        except httpx.RequestError as req_err:
+            self.last_error = f"request_error:{type(req_err).__name__}"
+            logger.warning(
+                f"TELECRM_REQUEST_ERROR | error={type(req_err).__name__} | "
+                f"retry={retry_count + 1}/{MAX_RETRIES}"
+            )
         except Exception:
+            self.last_error = "unexpected_exception"
             logger.error(
                 f"TELECRM_EXCEPTION | retry={retry_count + 1}/{MAX_RETRIES}\n"
                 + traceback.format_exc()

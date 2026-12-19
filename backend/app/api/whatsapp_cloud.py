@@ -729,6 +729,38 @@ def _dispatch_status_update(
 
         # ── Handle Status Transitions ──
         if status_val == "failed":
+            # Out-of-order protection: a delayed failure webhook older than DELIVERED/READ
+            # (or any failure arriving after READ) must NEVER regress confirmed status.
+            if comm_event and str(comm_event.delivery_status or "").upper() in ("DELIVERED", "READ"):
+                existing_dt = comm_event.read_at or comm_event.delivered_at or comm_event.provider_timestamp
+                if existing_dt and existing_dt.tzinfo is None:
+                    existing_dt = existing_dt.replace(tzinfo=timezone.utc)
+                is_older_failure = (
+                    existing_dt is not None
+                    and provider_dt is not None
+                    and int(provider_dt.timestamp()) < int(existing_dt.timestamp())
+                )
+                if str(comm_event.delivery_status or "").upper() == "READ" or is_older_failure:
+                    logger.warning(
+                        f"[{request_id}] META_OUT_OF_ORDER_FAILURE_IGNORED | lead_id={lead_id} | "
+                        f"wamid={wamid} | current_status={comm_event.delivery_status} | "
+                        f"incoming_error_code={err_code}"
+                    )
+                    return
+
+            # Duplicate failure webhook protection: avoid repeating side effects for identical error
+            if (
+                comm_event
+                and str(comm_event.delivery_status or "").upper() == "FAILED"
+                and comm_event.provider_error_code == err_code
+                and comm_event.provider_timestamp is not None
+            ):
+                logger.info(
+                    f"[{request_id}] META_DUPLICATE_FAILURE_IGNORED | lead_id={lead_id} | "
+                    f"wamid={wamid} | error_code={err_code}"
+                )
+                return
+
             # Exact Root-Cause Logging (multi-line exact format and structured line)
             logger.error(
                 f"[{request_id}] META_DELIVERY_FAILED\n"
@@ -1039,23 +1071,28 @@ def _dispatch_status_update(
         if lead_id:
             try:
                 from app.websocket_manager import manager
-                asyncio.create_task(
-                    manager.broadcast({
-                        "type": "lead_update",
-                        "lead_id": lead_id,
-                        "update_type": "COMMUNICATION_STATUS_CHANGED",
-                        "data": {
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    loop = None
+                if loop is not None:
+                    loop.create_task(
+                        manager.broadcast({
+                            "type": "lead_update",
                             "lead_id": lead_id,
-                            "event_id": comm_event.id if comm_event else None,
-                            "wamid": wamid,
-                            "delivery_status": comm_event.delivery_status if comm_event else status_val.upper(),
-                            "provider_status": status_val,
-                            "provider_error_code": err_code if status_val == "failed" else None,
-                            "next_retry_at": lead.next_retry_at.isoformat() if lead and getattr(lead, "next_retry_at", None) else None,
-                            "provider_retry_blocked": getattr(lead, "provider_retry_blocked", False) if lead else False,
-                        }
-                    })
-                )
+                            "update_type": "COMMUNICATION_STATUS_CHANGED",
+                            "data": {
+                                "lead_id": lead_id,
+                                "event_id": comm_event.id if comm_event else None,
+                                "wamid": wamid,
+                                "delivery_status": comm_event.delivery_status if comm_event else status_val.upper(),
+                                "provider_status": status_val,
+                                "provider_error_code": err_code if status_val == "failed" else None,
+                                "next_retry_at": lead.next_retry_at.isoformat() if lead and getattr(lead, "next_retry_at", None) else None,
+                                "provider_retry_blocked": getattr(lead, "provider_retry_blocked", False) if lead else False,
+                            }
+                        })
+                    )
             except Exception as ws_err:
                 logger.warning(f"[{request_id}] Error broadcasting WebSocket status: {ws_err}")
 

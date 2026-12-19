@@ -784,15 +784,34 @@ export default function Dashboard() {
                 </Box>
                 <Box sx={{ mb: 1.5 }}>
                   <Box sx={{ display: 'flex', justifyContent: 'space-between', mb: 0.5 }}>
-                    <Typography variant="caption" sx={{ color: colors.textMuted }}>WhatsApp Welcome Sent</Typography>
+                    <Typography variant="caption" sx={{ color: colors.textMuted }}>WhatsApp Welcome</Typography>
                     <Typography variant="caption" sx={{ fontWeight: 700, color: colors.primary.light }}>
-                      {stats.outreachStats.welcome_whatsapp_sent} Delivered
+                      {stats.outreachStats.whatsapp_breakdown
+                        ? `${stats.outreachStats.whatsapp_breakdown.delivered || 0} Deliv · ${stats.outreachStats.whatsapp_breakdown.read || 0} Read · ${stats.outreachStats.whatsapp_breakdown.sent || 0} Sent`
+                        : `${stats.outreachStats.welcome_whatsapp_sent} Sent`}
                     </Typography>
                   </Box>
-                  <LinearProgress variant="determinate" value={100} sx={{ height: 6, borderRadius: 3, bgcolor: 'rgba(255,255,255,0.08)', '& .MuiLinearProgress-bar': { bgcolor: colors.primary.main } }} />
+                  {stats.outreachStats.whatsapp_breakdown && (
+                    <Typography variant="caption" sx={{ color: colors.textSecondary, display: 'block', mb: 0.75, fontSize: '0.68rem' }}>
+                      Pending: {stats.outreachStats.whatsapp_breakdown.pending || 0} · Processing: {stats.outreachStats.whatsapp_breakdown.processing || 0} · Suppressed: {stats.outreachStats.whatsapp_breakdown.suppressed || 0} · Failed: {stats.outreachStats.whatsapp_breakdown.failed || 0} · DLQ: {stats.outreachStats.whatsapp_breakdown.dead_letter || 0}
+                    </Typography>
+                  )}
+                  <Box sx={{ display: 'flex', justifyContent: 'space-between', mb: 0.5, mt: 1 }}>
+                    <Typography variant="caption" sx={{ color: colors.textMuted }}>Welcome Email</Typography>
+                    <Typography variant="caption" sx={{ fontWeight: 700, color: '#34d399' }}>
+                      {stats.outreachStats.email_breakdown
+                        ? `${stats.outreachStats.email_breakdown.smtp_accepted || 0} SMTP Accepted · ${stats.outreachStats.email_breakdown.delivered || 0} Deliv`
+                        : `${stats.outreachStats.welcome_email_sent} SMTP Accepted`}
+                    </Typography>
+                  </Box>
+                  {stats.outreachStats.email_breakdown && (
+                    <Typography variant="caption" sx={{ color: colors.textSecondary, display: 'block', fontSize: '0.68rem' }}>
+                      Pending: {stats.outreachStats.email_breakdown.pending || 0} · Suppressed: {stats.outreachStats.email_breakdown.suppressed || 0} · Failed: {stats.outreachStats.email_breakdown.failed || 0}
+                    </Typography>
+                  )}
                 </Box>
                 <Typography variant="caption" sx={{ color: colors.textSecondary, display: 'block' }}>
-                  Messages are instantly sent to leads upon status updates or incoming customer inquiries.
+                  Email and WhatsApp lifecycles are tracked independently. SMTP acceptance is never reported as inbox delivery.
                 </Typography>
               </GlassCard>
             </Grid>

@@ -473,13 +473,14 @@ class HistoricalTeleCRMCampaignService:
                 ts_iso = _parse_optional_timestamp(rec.consent_timestamp)
                 src_clean = str(rec.consent_source).strip() if rec.consent_source else ""
                 if rec.revoked_at is not None or not rec.consent_granted:
+                    sub_reason = "revoked" if rec.revoked_at is not None else "denied"
                     return ConsentEvaluation(
                         channel=channel,
                         status="DENIED",
                         granted=False,
                         consent_source=src_clean or None,
                         consent_timestamp=ts_iso,
-                        evidence_ref=f"lead_consent_records:{rec.id}:revoked_or_denied",
+                        evidence_ref=f"lead_consent_records:{rec.id}:{sub_reason}",
                         exclusion_reason="CONSENT_REVOKED_OR_DENIED",
                     )
                 if not src_clean or not ts_iso:
@@ -605,9 +606,29 @@ class HistoricalTeleCRMCampaignService:
 
         # Detect conflicting or ambiguous consent signals across nested & flat TeleCRM keys
         channel_keys = (
-            ("email_consent", "email_opt_in", "marketing_email_consent", "consent_email", "email_marketing_consent", "newsletter_consent")
+            (
+                "email_consent",
+                "email_opt_in",
+                "email_optin",
+                "opt_in_email",
+                "marketing_email_consent",
+                "consent_email",
+                "email_marketing_consent",
+                "newsletter_consent",
+            )
             if channel == "email"
-            else ("whatsapp_consent", "whatsapp_opt_in", "wa_consent", "marketing_whatsapp_consent", "consent_whatsapp", "whatsapp_marketing_consent")
+            else (
+                "whatsapp_consent",
+                "whatsapp_opt_in",
+                "whatsapp_optin",
+                "opt_in_whatsapp",
+                "wa_consent",
+                "wa_opt_in",
+                "wa_optin",
+                "marketing_whatsapp_consent",
+                "consent_whatsapp",
+                "whatsapp_marketing_consent",
+            )
         )
         observed_parsed: List[Optional[bool]] = []
         cn_val = nested_consent.get(channel)
@@ -707,9 +728,29 @@ class HistoricalTeleCRMCampaignService:
 
         # 3b. Channel-specific flat keys in fields or raw_data
         channel_keys = (
-            ("email_consent", "email_opt_in", "marketing_email_consent", "consent_email", "email_marketing_consent", "newsletter_consent")
+            (
+                "email_consent",
+                "email_opt_in",
+                "email_optin",
+                "opt_in_email",
+                "marketing_email_consent",
+                "consent_email",
+                "email_marketing_consent",
+                "newsletter_consent",
+            )
             if channel == "email"
-            else ("whatsapp_consent", "whatsapp_opt_in", "wa_consent", "marketing_whatsapp_consent", "consent_whatsapp", "whatsapp_marketing_consent")
+            else (
+                "whatsapp_consent",
+                "whatsapp_opt_in",
+                "whatsapp_optin",
+                "opt_in_whatsapp",
+                "wa_consent",
+                "wa_opt_in",
+                "wa_optin",
+                "marketing_whatsapp_consent",
+                "consent_whatsapp",
+                "whatsapp_marketing_consent",
+            )
         )
         for container_name, container in (("fields", fields), ("data", raw_data)):
             for key in channel_keys:

@@ -30,7 +30,7 @@ import DialogTitle from '@mui/material/DialogTitle';
 import DialogContent from '@mui/material/DialogContent';
 import DialogActions from '@mui/material/DialogActions';
 import Tooltip from '@mui/material/Tooltip';
-import { getLead, getLeadTimeline, generateAIResponse, sendWhatsAppMessage, updateLeadStatus, resendGreeting } from '../services/api';
+import { getLead, getLeadTimeline, getLeadConsentStatus, generateAIResponse, sendWhatsAppMessage, updateLeadStatus, resendGreeting } from '../services/api';
 import { websocketService } from '../services/websocket';
 import toast from 'react-hot-toast';
 import { colors } from '../theme/colors';
@@ -524,13 +524,36 @@ function OutreachBadge({ statusInfo, fallbackSent, label, onResend, resending, o
     status = ['FAILED', 'DEAD_LETTER'].includes(statusInfo.status) ? String(statusInfo.status).toUpperCase() : (statusInfo.status ? String(statusInfo.status).toUpperCase() : 'NOT_SENT');
   }
   const isStaleQueued = ['QUEUED', 'PROCESSING'].includes(status) && queueState === 'STALE_QUEUED';
-  const displayLabel = isStaleQueued
-    ? 'STALE (NOT IN QUEUE)'
-    : (status === 'QUEUED' && (queueState === 'LIVE_QUEUED' || queueState === 'LIVE_DURABLE_QUEUE'))
-      ? 'QUEUED (WAITING)'
-      : (label === 'Welcome Email' && status === 'SENT' && !statusInfo?.delivered_at)
-        ? 'SENT (SMTP ACCEPTED)'
-        : status;
+  const isEmailLabel = label === 'Welcome Email';
+  const isWaLabel = label === 'Welcome WhatsApp';
+  let displayLabel = status;
+  if (isStaleQueued) {
+    displayLabel = 'Stale (Not in Queue)';
+  } else if (isEmailLabel) {
+    if (status === 'DELIVERED' || (statusInfo?.delivered_at && ['SENT', 'DELIVERED', 'READ'].includes(status))) {
+      displayLabel = 'Delivered';
+    } else if (['SENT', 'ACCEPTED', 'COMPLETED'].includes(status)) {
+      displayLabel = 'SMTP Accepted';
+    } else if (['FAILED', 'DEAD_LETTER', 'UNCERTAIN_TIMEOUT'].includes(status)) {
+      displayLabel = 'Failed';
+    } else if (['SUPPRESSED', 'OPTED_OUT', 'SKIPPED', 'SKIPPED_OPT_OUT', 'SKIPPED_HISTORICAL'].includes(status)) {
+      displayLabel = 'Suppressed';
+    } else {
+      displayLabel = 'Pending';
+    }
+  } else if (isWaLabel) {
+    if (status === 'READ') displayLabel = 'Read';
+    else if (status === 'DELIVERED' || statusInfo?.delivered_at) displayLabel = 'Delivered';
+    else if (['SENT', 'ACCEPTED', 'COMPLETED'].includes(status)) displayLabel = 'Sent';
+    else if (status === 'PROCESSING' || queueState === 'PROCESSING_ACTIVE') displayLabel = 'Processing';
+    else if (status === 'DEAD_LETTER') displayLabel = 'Dead Letter';
+    else if (['FAILED', 'UNCERTAIN_TIMEOUT'].includes(status)) displayLabel = 'Failed';
+    else if (['SUPPRESSED', 'OPTED_OUT', 'SKIPPED', 'SKIPPED_HISTORICAL'].includes(status)) displayLabel = 'Suppressed';
+    else displayLabel = 'Pending';
+  } else if (status === 'QUEUED' && (queueState === 'LIVE_QUEUED' || queueState === 'LIVE_DURABLE_QUEUE')) {
+    displayLabel = 'QUEUED (WAITING)';
+  }
+  const detailReason = statusInfo?.suppression_reason || statusInfo?.failure_reason || null;
   
   let icon = <HourglassEmptyIcon sx={{ fontSize: '14px !important' }} />;
   let bgColor = 'rgba(255,255,255,0.05)';
@@ -573,43 +596,60 @@ function OutreachBadge({ statusInfo, fallbackSent, label, onResend, resending, o
     <Box
       sx={{
         display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
+        flexDirection: 'column',
+        gap: 0.6,
         p: 1.1,
         borderRadius: 2,
         bgcolor: bgColor,
         border: `1px solid ${borderColor}`,
       }}
     >
-      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-        {icon}
-        <Typography variant="body2" sx={{ fontWeight: 700, fontSize: '0.78rem', color: textColor }}>
-          {label}
-        </Typography>
-      </Box>
-      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-        <Chip
-          size="small"
-          label={displayLabel}
-          sx={{
-            height: 19,
-            fontSize: '0.62rem',
-            fontWeight: 800,
-            bgcolor: 'rgba(0,0,0,0.35)',
-            color: textColor,
-            border: `1px solid ${borderColor}`,
-          }}
-        />
-        {label === 'Welcome WhatsApp' && (
-          <ResendGreetingControl
-            status={status}
-            statusInfo={statusInfo}
-            resending={resending}
-            onResend={onResend}
-            onCooldownExpired={onCooldownExpired}
+      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1 }}>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+          {icon}
+          <Typography variant="body2" sx={{ fontWeight: 700, fontSize: '0.78rem', color: textColor }}>
+            {label}
+          </Typography>
+        </Box>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+          <Chip
+            size="small"
+            label={displayLabel}
+            sx={{
+              height: 19,
+              fontSize: '0.62rem',
+              fontWeight: 800,
+              bgcolor: 'rgba(0,0,0,0.35)',
+              color: textColor,
+              border: `1px solid ${borderColor}`,
+            }}
           />
-        )}
+          {label === 'Welcome WhatsApp' && (
+            <ResendGreetingControl
+              status={status}
+              statusInfo={statusInfo}
+              resending={resending}
+              onResend={onResend}
+              onCooldownExpired={onCooldownExpired}
+            />
+          )}
+        </Box>
       </Box>
+      {detailReason && ['SUPPRESSED', 'OPTED_OUT', 'SKIPPED', 'SKIPPED_OPT_OUT', 'SKIPPED_HISTORICAL', 'FAILED', 'DEAD_LETTER', 'UNCERTAIN_TIMEOUT'].includes(status) && (
+        <Typography
+          variant="caption"
+          sx={{
+            fontFamily: 'monospace',
+            fontSize: '0.66rem',
+            color: textColor,
+            opacity: 0.9,
+            wordBreak: 'break-word',
+          }}
+        >
+          Reason: {detailReason}
+          {statusInfo?.provider_error_code ? ` (Meta ${statusInfo.provider_error_code})` : ''}
+        </Typography>
+      )}
     </Box>
   );
 }
@@ -1245,6 +1285,7 @@ function ConversationViewContent() {
   const { leadId } = useParams();
   const navigate = useNavigate();
   const [lead, setLead] = useState(null);
+  const [consentStatus, setConsentStatus] = useState(null);
   const [timeline, setTimeline] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -1304,7 +1345,7 @@ function ConversationViewContent() {
     setLoading(true);
     setError(null);
     try {
-      await Promise.all([loadLead(), loadTimeline()]);
+      await Promise.all([loadLead(), loadTimeline(), loadConsentStatus()]);
     } catch (err) {
       console.error('Error loading lead conversation details:', err);
       setError('Failed to fetch lead communication records.');
@@ -1320,6 +1361,15 @@ function ConversationViewContent() {
     } catch (err) {
       console.error('Failed to load lead details:', err);
       toast.error('Failed to load lead details');
+    }
+  }
+
+  async function loadConsentStatus() {
+    try {
+      const data = await getLeadConsentStatus(leadId);
+      setConsentStatus(data);
+    } catch (err) {
+      console.warn('Consent status load skipped:', err?.message);
     }
   }
 
@@ -1513,6 +1563,50 @@ function ConversationViewContent() {
               />
             </Box>
           </GlassCard>
+
+          {/* Independent Consent Status */}
+          {consentStatus && (
+            <GlassCard sx={{ mt: 3 }}>
+              <Typography variant="caption" sx={{ fontWeight: 800, color: colors.textMuted, letterSpacing: '0.08em', textTransform: 'uppercase', mb: 1.5, display: 'block' }}>
+                CONSENT STATUS (INDEPENDENT)
+              </Typography>
+              {['email', 'whatsapp'].map((ch) => {
+                const info = consentStatus[ch] || {};
+                const granted = Boolean(info.granted);
+                const stateText = granted ? 'Opted In' : (info.status || 'Missing');
+                const badgeColor = granted ? colors.success.main : colors.warning.main;
+                return (
+                  <Box key={ch} sx={{ mb: 1.2, p: 1, borderRadius: 1.5, bgcolor: 'rgba(255,255,255,0.03)', border: `1px solid ${colors.borderGlow}` }}>
+                    <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <Typography variant="caption" sx={{ fontWeight: 700, color: colors.textPrimary, textTransform: 'uppercase' }}>
+                        {ch}
+                      </Typography>
+                      <Chip
+                        size="small"
+                        label={stateText}
+                        sx={{ height: 18, fontSize: '0.62rem', fontWeight: 800, color: badgeColor, bgcolor: 'rgba(0,0,0,0.3)' }}
+                      />
+                    </Box>
+                    {info.reason && !granted && (
+                      <Typography variant="caption" sx={{ display: 'block', fontFamily: 'monospace', fontSize: '0.64rem', color: colors.textSecondary, mt: 0.4 }}>
+                        {info.reason}
+                      </Typography>
+                    )}
+                    {info.consent_source && (
+                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.64rem', color: colors.textMuted, mt: 0.2 }}>
+                        Source: {info.consent_source}
+                      </Typography>
+                    )}
+                  </Box>
+                );
+              })}
+              {consentStatus.capture_link_available && (
+                <Typography variant="caption" sx={{ display: 'block', color: colors.info.main, fontSize: '0.68rem' }}>
+                  Active self-service consent link available for this lead.
+                </Typography>
+              )}
+            </GlassCard>
+          )}
         </Grid>
 
         {/* Right Side Timeline & AI Chat */}

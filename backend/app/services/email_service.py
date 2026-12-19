@@ -879,12 +879,13 @@ class EmailService:
             return True
 
         except aiosmtplib.SMTPAuthenticationError as exc:
+            err_safe = str(exc.message).replace(settings.SMTP_PASSWORD, "[REDACTED]") if settings.SMTP_PASSWORD else str(exc.message)
             logger.error(
                 f"EMAIL_FAILED | reason=smtp_auth_error | "
-                f"to_email={to_email} | error={exc}"
+                f"to_email={mask_email(to_email)} | error={err_safe}"
             )
             if outcome_out is not None:
-                outcome_out.update({"status": "failed", "reason": f"smtp_auth_error: {exc}", "is_permanent": True, "is_timeout": False})
+                outcome_out.update({"status": "failed", "reason": f"smtp_auth_error: {err_safe}", "is_permanent": True, "is_timeout": False})
             return False
 
         except PermanentSMTPError as exc:
@@ -1068,8 +1069,9 @@ class EmailService:
                 pass
             return response
         except aiosmtplib.SMTPAuthenticationError as exc:
-            logger.error(f"SMTP_AUTH_FAILED | code={exc.code} | message={exc.message}")
-            raise PermanentSMTPError(exc.code, str(exc.message))
+            err_safe = str(exc.message).replace(password, "[REDACTED]") if password else str(exc.message)
+            logger.error(f"SMTP_AUTH_FAILED | code={exc.code} | message={err_safe}")
+            raise PermanentSMTPError(exc.code, err_safe)
         except (aiosmtplib.SMTPRecipientRefused, aiosmtplib.SMTPRecipientsRefused, aiosmtplib.SMTPSenderRefused) as exc:
             code = getattr(exc, "code", 555)
             logger.error(f"SMTP_RECIPIENT_OR_SENDER_REFUSED | code={code} | error={exc}")

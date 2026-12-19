@@ -328,6 +328,175 @@ class ConsentService:
                 synchronize_session=False,
             )
 
+    @staticmethod
+    def merge_preserving_consent_data(
+        existing_data: Optional[Dict[str, Any]],
+        incoming_data: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Merge an incoming TeleCRM lead payload with existing lead.data so that
+        partial TeleCRM updates never silently wipe prior explicit consent fields
+        or provenance metadata. Explicit incoming consent values (including denials
+        and revocations) always win. Never fabricates consent.
+        """
+        if not isinstance(incoming_data, dict):
+            return existing_data if isinstance(existing_data, dict) else incoming_data
+        if not isinstance(existing_data, dict):
+            return dict(incoming_data)
+
+        merged = dict(incoming_data)
+        consent_top_keys = {
+            "consent",
+            "consented_channels",
+            "opted_out",
+            "marketing_opted_out",
+            "consent_source",
+            "opt_in_source",
+            "consent_timestamp",
+            "consent_at",
+            "opt_in_timestamp",
+            "revoked_at",
+            "consent_evidence_reference",
+            "consent_evidence_ref",
+            "evidence_reference",
+            "evidence_ref",
+            "email_consent",
+            "email_opt_in",
+            "email_optin",
+            "opt_in_email",
+            "marketing_email_consent",
+            "consent_email",
+            "email_marketing_consent",
+            "newsletter_consent",
+            "email_consent_source",
+            "email_consent_timestamp",
+            "email_consent_at",
+            "email_revoked_at",
+            "whatsapp_consent",
+            "whatsapp_opt_in",
+            "whatsapp_optin",
+            "opt_in_whatsapp",
+            "wa_consent",
+            "wa_opt_in",
+            "wa_optin",
+            "marketing_whatsapp_consent",
+            "consent_whatsapp",
+            "whatsapp_marketing_consent",
+            "whatsapp_consent_source",
+            "wa_consent_source",
+            "whatsapp_consent_timestamp",
+            "whatsapp_consent_at",
+            "wa_consent_timestamp",
+            "wa_consent_at",
+            "whatsapp_revoked_at",
+            "wa_revoked_at",
+        }
+
+        for k in consent_top_keys:
+            if k in existing_data and (k not in merged or merged.get(k) is None):
+                merged[k] = existing_data[k]
+
+        existing_fields = existing_data.get("fields")
+        incoming_fields = merged.get("fields")
+        if isinstance(existing_fields, dict):
+            merged_fields = dict(incoming_fields) if isinstance(incoming_fields, dict) else {}
+            for k in consent_top_keys:
+                if k in existing_fields and (k not in merged_fields or merged_fields.get(k) is None):
+                    merged_fields[k] = existing_fields[k]
+            if merged_fields:
+                merged["fields"] = merged_fields
+
+        existing_nested = existing_data.get("consent")
+        incoming_nested = merged.get("consent")
+        if isinstance(existing_nested, dict) and isinstance(incoming_nested, dict):
+            merged_nested = dict(incoming_nested)
+            for ch in ("email", "whatsapp"):
+                if ch in existing_nested and (ch not in merged_nested or merged_nested.get(ch) is None):
+                    merged_nested[ch] = existing_nested[ch]
+            merged["consent"] = merged_nested
+
+        return merged
+
+    @classmethod
+    def get_lead_consent_summary(cls, db: Session, lead: models.Lead) -> Dict[str, Any]:
+        """
+        Return a read-only, independent per-channel consent summary for a lead,
+        including explicit grant/denial/revocation distinction and active portal link state.
+        """
+        def _ch_info(channel: str) -> Dict[str, Any]:
+            ev = cls.evaluate_channel_consent(db, lead, channel, require_provenance=True)
+            rec = (
+                db.query(models.LeadConsentRecord)
+                .filter(
+                    models.LeadConsentRecord.lead_id == lead.id,
+                    models.LeadConsentRecord.channel == channel,
+                )
+                .order_by(models.LeadConsentRecord.id.desc())
+                .first()
+            )
+            revoked_at_iso = _parse_optional_timestamp(rec.revoked_at) if rec and rec.revoked_at else None
+            state_detail = ev.status
+            if rec is not None and (rec.revoked_at is not None or not rec.consent_granted):
+                revoke_logs = (
+                    db.query(models.AuditLog.details)
+                    .filter(
+                        models.AuditLog.lead_id == lead.id,
+                        models.AuditLog.event_type == "CONSENT_REVOKED",
+                    )
+                    .all()
+                )
+                has_revoke_audit = any(
+                    isinstance(d, dict) and str(d.get("channel") or "").strip().lower() in ("", "all", channel)
+                    for (d,) in revoke_logs
+                )
+                consent_ts = rec.consent_timestamp
+                rev_ts = rec.revoked_at
+                if consent_ts and consent_ts.tzinfo is None:
+                    consent_ts = consent_ts.replace(tzinfo=timezone.utc)
+                if rev_ts and rev_ts.tzinfo is None:
+                    rev_ts = rev_ts.replace(tzinfo=timezone.utc)
+                is_revoked_after_grant = bool(
+                    rev_ts is not None
+                    and (has_revoke_audit or (consent_ts is not None and rev_ts > consent_ts))
+                )
+                state_detail = "REVOKED" if is_revoked_after_grant else "DENIED"
+            return {
+                "channel": channel,
+                "granted": bool(ev.granted),
+                "status": state_detail,
+                "policy_status": ev.status,
+                "reason": (ev.exclusion_reason or ev.status).lower() if not ev.granted else "consent_granted",
+                "consent_source": ev.consent_source,
+                "consent_timestamp": ev.consent_timestamp,
+                "revoked_at": revoked_at_iso,
+                "evidence_ref": ev.evidence_ref,
+                "recorded_by": rec.recorded_by if rec else None,
+            }
+
+        now_utc = datetime.now(tz=timezone.utc)
+        active_token = (
+            db.query(models.ConsentCaptureToken)
+            .filter(
+                models.ConsentCaptureToken.lead_id == lead.id,
+                models.ConsentCaptureToken.consumed_at.is_(None),
+                models.ConsentCaptureToken.revoked_at.is_(None),
+                models.ConsentCaptureToken.expires_at > now_utc,
+            )
+            .order_by(models.ConsentCaptureToken.id.desc())
+            .first()
+        )
+        return {
+            "lead_id": lead.id,
+            "opted_out": bool(getattr(lead, "opted_out", False)),
+            "marketing_opted_out": bool(getattr(lead, "marketing_opted_out", False)),
+            "email": _ch_info("email"),
+            "whatsapp": _ch_info("whatsapp"),
+            "capture_link_available": active_token is not None,
+            "capture_link_expires_at": (
+                _parse_optional_timestamp(active_token.expires_at) if active_token else None
+            ),
+        }
+
     @classmethod
     def sync_explicit_consent_from_payload(
         cls,
@@ -399,9 +568,29 @@ class ConsentService:
 
             ch_nested = nested.get(channel)
             keys = (
-                ("email_consent", "email_opt_in", "marketing_email_consent", "consent_email", "email_marketing_consent", "newsletter_consent")
+                (
+                    "email_consent",
+                    "email_opt_in",
+                    "email_optin",
+                    "opt_in_email",
+                    "marketing_email_consent",
+                    "consent_email",
+                    "email_marketing_consent",
+                    "newsletter_consent",
+                )
                 if channel == "email"
-                else ("whatsapp_consent", "whatsapp_opt_in", "wa_consent", "marketing_whatsapp_consent", "consent_whatsapp", "whatsapp_marketing_consent")
+                else (
+                    "whatsapp_consent",
+                    "whatsapp_opt_in",
+                    "whatsapp_optin",
+                    "opt_in_whatsapp",
+                    "wa_consent",
+                    "wa_opt_in",
+                    "wa_optin",
+                    "marketing_whatsapp_consent",
+                    "consent_whatsapp",
+                    "whatsapp_marketing_consent",
+                )
             )
 
             observed_values: list[Optional[bool]] = []

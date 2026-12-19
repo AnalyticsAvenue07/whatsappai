@@ -76,6 +76,7 @@ def isolated_env(monkeypatch):
             pass
 
     monkeypatch.setattr(settings, "OUTBOUND_AUTOMATION_ENABLED", True)
+    monkeypatch.setattr(settings, "INDEPENDENT_CHANNEL_ONBOARDING", False)
     monkeypatch.setattr(settings, "COMMUNICATION_QUEUE_ENABLED", True)
     monkeypatch.setattr(settings, "SMTP_HOST", "smtp.test.local")
     monkeypatch.setattr(settings, "SMTP_USERNAME", "mailer@test.local")

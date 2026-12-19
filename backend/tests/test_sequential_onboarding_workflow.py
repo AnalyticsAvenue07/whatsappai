@@ -86,6 +86,7 @@ def isolated_env(monkeypatch):
             pass
 
     monkeypatch.setattr(settings, "OUTBOUND_AUTOMATION_ENABLED", True)
+    monkeypatch.setattr(settings, "INDEPENDENT_CHANNEL_ONBOARDING", False)
     monkeypatch.setattr(settings, "COMMUNICATION_QUEUE_ENABLED", True)
     monkeypatch.setattr(settings, "TELECRM_ENABLED", True)
     monkeypatch.setattr(settings, "TELECRM_ACCESS_TOKEN", "test_secret_token")

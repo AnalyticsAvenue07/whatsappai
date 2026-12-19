@@ -228,7 +228,6 @@ class TimelineItem(BaseModel):
     retryable: Optional[bool] = None
     sent_at: Optional[datetime] = None
     intended_at: Optional[datetime] = None
-    scheduled_at: Optional[datetime] = None
     next_eligible_check_at: Optional[datetime] = None
     defer_reason: Optional[str] = None
     source_table: str        # 'communication_events' | 'conversations' | 'lead_followup_schedule'

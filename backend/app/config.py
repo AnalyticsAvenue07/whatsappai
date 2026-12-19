@@ -187,6 +187,9 @@ class Settings:
     CONSENT_LINK_TTL_HOURS: int = int(os.getenv("CONSENT_LINK_TTL_HOURS", "72"))
     CONSENT_PORTAL_BASE_URL: str = os.getenv("CONSENT_PORTAL_BASE_URL", "")
 
+    # Independent Email & WhatsApp onboarding (default True: email failure never blocks WA and vice versa)
+    INDEPENDENT_CHANNEL_ONBOARDING: bool = os.getenv("INDEPENDENT_CHANNEL_ONBOARDING", "true").lower() == "true"
+
     # Configurable WhatsApp candidate greeting template details
     META_GREETING_TEMPLATE_NAME: str = os.getenv("META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
     META_GREETING_TEMPLATE_LANGUAGE: str = os.getenv("META_GREETING_TEMPLATE_LANGUAGE", "en_US")
