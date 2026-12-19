@@ -617,6 +617,13 @@ def claim_communication_event_for_send(
         )
         return False, event, "already_delivered"
 
+    if event.delivery_status in ("SUPPRESSED", "OPTED_OUT", "EXPIRED", "CANCELLED", "SKIPPED", "SKIPPED_HISTORICAL"):
+        logger.warning(
+            f"[{worker_id}] SUPPRESSED_SEND_BLOCKED | event_id={event_id} | "
+            f"lead_id={event.lead_id} | status={event.delivery_status} | reason=terminal_suppressed"
+        )
+        return False, event, f"terminal_{event.delivery_status.lower()}"
+
     now_utc = datetime.now(tz=timezone.utc)
     if event.delivery_status == "PROCESSING":
         if event.sent_at:
@@ -707,6 +714,34 @@ def get_lead_authoritative_outreach_status(db: Session, lead_id: int) -> Dict[st
         lead.welcome_whatsapp_sent = False
         db.commit()
 
+    def _resolve_queue_state(event):
+        if not event:
+            return None
+        ev_st = str(event.delivery_status or "").upper()
+        if ev_st not in ("QUEUED", "PROCESSING"):
+            return ev_st or None
+        try:
+            from app.services.outbound_queue import get_outbound_queue
+            oq = get_outbound_queue()
+            if event.id in oq._active_customer_event_ids:
+                return "PROCESSING_ACTIVE"
+            if event.id in oq.get_live_customer_event_ids():
+                return "LIVE_QUEUED"
+            if event.channel == "whatsapp" and event.message_type in ("WELCOME_WHATSAPP", "template"):
+                durable = (
+                    db.query(models.LeadCommunicationQueue)
+                    .filter(
+                        models.LeadCommunicationQueue.lead_id == event.lead_id,
+                        models.LeadCommunicationQueue.status.in_(["PENDING", "PROCESSING"]),
+                    )
+                    .first()
+                )
+                if durable:
+                    return "LIVE_DURABLE_QUEUE"
+            return "STALE_QUEUED"
+        except Exception:
+            return ev_st
+
     def _resolve_state(event, fallback_sent_flag, fallback_status):
         if event:
             status = str(event.delivery_status or "QUEUED").upper()
@@ -722,9 +757,11 @@ def get_lead_authoritative_outreach_status(db: Session, lead_id: int) -> Dict[st
                 is_retryable = cls_info.is_retryable
             return {
                 "status": status,
+                "queue_state": _resolve_queue_state(event),
                 "sent": is_sent,
                 "wamid": event.wamid,
                 "failure_reason": event.failure_reason,
+                "suppression_reason": getattr(event, "suppression_reason", None),
                 "provider_error_code": err_code,
                 "provider_error_title": getattr(event, "provider_error_title", None),
                 "provider_error_message": getattr(event, "provider_error_message", None),
@@ -790,6 +827,25 @@ def get_lead_timeline(
     # ── Communication events ────────────────────────────────────────────────
     comm_events = get_communication_events_by_lead(db, lead_id)
     existing_wamids = {ev.wamid for ev in comm_events if ev.wamid}
+    live_customer_ids = set()
+    active_customer_ids = set()
+    durable_pending = False
+    try:
+        from app.services.outbound_queue import get_outbound_queue
+        _oq = get_outbound_queue()
+        live_customer_ids = _oq.get_live_customer_event_ids()
+        active_customer_ids = set(_oq._active_customer_event_ids)
+        durable_pending = (
+            db.query(models.LeadCommunicationQueue)
+            .filter(
+                models.LeadCommunicationQueue.lead_id == lead_id,
+                models.LeadCommunicationQueue.status.in_(["PENDING", "PROCESSING"]),
+            )
+            .first()
+            is not None
+        )
+    except Exception:
+        pass
     for ev in comm_events:
         is_ret = True
         if getattr(ev, "provider_error_code", None):
@@ -799,6 +855,18 @@ def get_lead_timeline(
                 getattr(ev, "provider_error_message", None) or getattr(ev, "failure_reason", None) or "",
             )
             is_ret = c_info.is_retryable
+        ev_status_upper = str(ev.delivery_status or "").upper()
+        if ev_status_upper in ("QUEUED", "PROCESSING") and ev.channel == "whatsapp":
+            if ev.id in active_customer_ids:
+                ev_queue_state = "PROCESSING_ACTIVE"
+            elif ev.id in live_customer_ids:
+                ev_queue_state = "LIVE_QUEUED"
+            elif durable_pending and ev.message_type in ("WELCOME_WHATSAPP", "template"):
+                ev_queue_state = "LIVE_DURABLE_QUEUE"
+            else:
+                ev_queue_state = "STALE_QUEUED"
+        else:
+            ev_queue_state = ev_status_upper or None
         items.append(
             schemas.TimelineItem(
                 id=ev.id,
@@ -822,6 +890,8 @@ def get_lead_timeline(
                 template_params=getattr(ev, "template_params", None),
                 wamid=ev.wamid,
                 failure_reason=ev.failure_reason,
+                suppression_reason=getattr(ev, "suppression_reason", None),
+                queue_state=ev_queue_state,
                 retry_count=ev.retry_count or 0,
                 retryable=is_ret,
                 sent_at=ev.sent_at,

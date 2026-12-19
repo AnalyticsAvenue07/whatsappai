@@ -221,6 +221,8 @@ class TimelineItem(BaseModel):
     template_params: Optional[Any] = None
     wamid: Optional[str] = None
     failure_reason: Optional[str] = None
+    suppression_reason: Optional[str] = None
+    queue_state: Optional[str] = None
     scheduled_at: Optional[datetime] = None
     retry_count: Optional[int] = 0
     retryable: Optional[bool] = None

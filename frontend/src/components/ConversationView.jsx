@@ -151,9 +151,10 @@ function fmtDateTime(ts) {
   }
 }
 
-function getStatusStyle(rawStatus, providerStatus) {
+function getStatusStyle(rawStatus, providerStatus, queueState) {
   const status = (rawStatus || '').toUpperCase();
   const prov = (providerStatus || '').toLowerCase();
+  const qState = (queueState || '').toUpperCase();
 
   if (prov === 'read' || status === 'READ') {
     return {
@@ -212,11 +213,27 @@ function getStatusStyle(rawStatus, providerStatus) {
     };
   }
   if (['QUEUED', 'PROCESSING'].includes(status)) {
+    if (qState === 'STALE_QUEUED') {
+      return {
+        bg: colors.warning.bg,
+        color: colors.warning.main,
+        border: colors.warning.border,
+        label: 'Stale (Not in Queue)',
+      };
+    }
+    if (qState === 'PROCESSING_ACTIVE' || status === 'PROCESSING') {
+      return {
+        bg: colors.info.bg,
+        color: colors.info.main,
+        border: colors.info.border,
+        label: 'Processing',
+      };
+    }
     return {
       bg: colors.info.bg,
       color: colors.info.main,
       border: colors.info.border,
-      label: 'Queued',
+      label: qState === 'LIVE_QUEUED' || qState === 'LIVE_DURABLE_QUEUE' ? 'Queued (Waiting)' : 'Queued',
     };
   }
   if (['SCHEDULED', 'RETRYING'].includes(status)) {
@@ -498,10 +515,17 @@ function OutreachBadge({ statusInfo, fallbackSent, label, onResend, resending, o
   } else if (fallbackSent) {
     status = 'SENT';
   }
+  const queueState = statusInfo?.queue_state ? String(statusInfo.queue_state).toUpperCase() : null;
   // Hard guard: If statusInfo indicates failure or is explicitly not sent, never let fallbackSent force SENT
   if (statusInfo && (!statusInfo.sent || ['FAILED', 'DEAD_LETTER'].includes(statusInfo.status))) {
     status = ['FAILED', 'DEAD_LETTER'].includes(statusInfo.status) ? String(statusInfo.status).toUpperCase() : (statusInfo.status ? String(statusInfo.status).toUpperCase() : 'NOT_SENT');
   }
+  const isStaleQueued = ['QUEUED', 'PROCESSING'].includes(status) && queueState === 'STALE_QUEUED';
+  const displayLabel = isStaleQueued
+    ? 'STALE (NOT IN QUEUE)'
+    : (status === 'QUEUED' && (queueState === 'LIVE_QUEUED' || queueState === 'LIVE_DURABLE_QUEUE'))
+      ? 'QUEUED (WAITING)'
+      : status;
   
   let icon = <HourglassEmptyIcon sx={{ fontSize: '14px !important' }} />;
   let bgColor = 'rgba(255,255,255,0.05)';
@@ -518,6 +542,11 @@ function OutreachBadge({ statusInfo, fallbackSent, label, onResend, resending, o
     bgColor = colors.error.bg;
     textColor = colors.error.main;
     borderColor = colors.error.border;
+  } else if (isStaleQueued) {
+    icon = <PauseCircleOutlineIcon sx={{ fontSize: '14px !important' }} />;
+    bgColor = colors.warning.bg;
+    textColor = colors.warning.main;
+    borderColor = colors.warning.border;
   } else if (['QUEUED', 'PROCESSING', 'SCHEDULED', 'RETRYING'].includes(status)) {
     icon = <SyncIcon sx={{ fontSize: '14px !important' }} />;
     bgColor = colors.info.bg;
@@ -556,7 +585,7 @@ function OutreachBadge({ statusInfo, fallbackSent, label, onResend, resending, o
       <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
         <Chip
           size="small"
-          label={status}
+          label={displayLabel}
           sx={{
             height: 19,
             fontSize: '0.62rem',
@@ -702,7 +731,7 @@ function TimelineItem({ item, onClick }) {
   const itemType = item.item_type || 'AI_RESPONSE';
   const cfg = ITEM_CONFIG[itemType] || { label: itemType, color: colors.textMuted, Icon: icons.ai };
   const Icon = cfg.Icon || icons.ai;
-  const stStyle = getStatusStyle(item.delivery_status, item.provider_status);
+  const stStyle = getStatusStyle(item.delivery_status, item.provider_status, item.queue_state);
 
   return (
     <Box sx={{ display: 'flex', gap: 2, py: 1.5, position: 'relative' }}>
@@ -863,7 +892,7 @@ function MessageDetailModal({ item, open, onClose, lead, onResend, resending, on
   if (!item) return null;
   const itemType = item.item_type || 'MESSAGE';
   const cfg = ITEM_CONFIG[itemType] || { label: itemType, color: colors.textMuted };
-  const stStyle = getStatusStyle(item.delivery_status, item.provider_status);
+  const stStyle = getStatusStyle(item.delivery_status, item.provider_status, item.queue_state);
 
   const handleCopy = () => {
     if (item.message) {
@@ -939,7 +968,7 @@ function MessageDetailModal({ item, open, onClose, lead, onResend, resending, on
               <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 0.5 }}>
                 <Chip
                   size="small"
-                  label={item.provider_status ? `Provider: ${item.provider_status.toUpperCase()}` : `Delivery: ${item.delivery_status || 'UNKNOWN'}`}
+                  label={item.provider_status ? `Provider: ${item.provider_status.toUpperCase()}` : `Status: ${stStyle.label}`}
                   sx={{
                     height: 20,
                     fontSize: '0.65rem',
@@ -951,7 +980,7 @@ function MessageDetailModal({ item, open, onClose, lead, onResend, resending, on
                 />
               </Box>
               <Typography variant="caption" sx={{ color: colors.textSecondary, display: 'block' }}>
-                Queued: {fmtDateTime(item.timestamp)}
+                {item.queue_state === 'STALE_QUEUED' ? 'Created (Not in Queue)' : 'Created / Enqueued'}: {fmtDateTime(item.timestamp)}
               </Typography>
               {item.sent_at && (
                 <Typography variant="caption" sx={{ color: colors.textSecondary, display: 'block' }}>
@@ -1068,47 +1097,58 @@ function MessageDetailModal({ item, open, onClose, lead, onResend, resending, on
             </Grid>
           ) : null}
 
-          {(item.failure_reason || item.provider_error_code || item.provider_error_message) && (
+          {(item.suppression_reason || item.failure_reason || item.provider_error_code || item.provider_error_message) && (
             <Grid item xs={12}>
-              <Box sx={{ p: 1.5, borderRadius: 2, bgcolor: colors.error.bg, border: `1px solid ${colors.error.border}` }}>
-                <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 0.5 }}>
-                  <Typography variant="caption" sx={{ color: colors.error.main, fontWeight: 800 }}>
-                    META DELIVERY FAILURE & ERROR ANALYSIS
+              {['SUPPRESSED', 'OPTED_OUT', 'SKIPPED', 'SKIPPED_HISTORICAL'].includes(String(item.delivery_status || '').toUpperCase()) ? (
+                <Box sx={{ p: 1.5, borderRadius: 2, bgcolor: colors.warning.bg, border: `1px solid ${colors.warning.border}` }}>
+                  <Typography variant="caption" sx={{ color: colors.warning.main, fontWeight: 800, display: 'block', mb: 0.5 }}>
+                    OUTBOUND POLICY / CONSENT SUPPRESSION
                   </Typography>
-                  {item.provider_error_code && (
-                    <Chip
-                      size="small"
-                      label={`Error Code ${item.provider_error_code}`}
-                      sx={{
-                        height: 19,
-                        fontSize: '0.65rem',
-                        fontWeight: 800,
-                        bgcolor: 'rgba(239, 68, 68, 0.2)',
-                        color: colors.error.main,
-                        border: `1px solid ${colors.error.main}`,
-                      }}
-                    />
+                  <Typography variant="body2" sx={{ color: colors.warning.main, fontWeight: 600, fontFamily: 'monospace', fontSize: '0.82rem' }}>
+                    {item.suppression_reason || item.failure_reason}
+                  </Typography>
+                </Box>
+              ) : (
+                <Box sx={{ p: 1.5, borderRadius: 2, bgcolor: colors.error.bg, border: `1px solid ${colors.error.border}` }}>
+                  <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 0.5 }}>
+                    <Typography variant="caption" sx={{ color: colors.error.main, fontWeight: 800 }}>
+                      META DELIVERY FAILURE & ERROR ANALYSIS
+                    </Typography>
+                    {item.provider_error_code && (
+                      <Chip
+                        size="small"
+                        label={`Error Code ${item.provider_error_code}`}
+                        sx={{
+                          height: 19,
+                          fontSize: '0.65rem',
+                          fontWeight: 800,
+                          bgcolor: 'rgba(239, 68, 68, 0.2)',
+                          color: colors.error.main,
+                          border: `1px solid ${colors.error.main}`,
+                        }}
+                      />
+                    )}
+                  </Box>
+                  {item.provider_error_title && (
+                    <Typography variant="body2" sx={{ color: colors.error.main, fontWeight: 700, mb: 0.5 }}>
+                      {item.provider_error_title}
+                    </Typography>
+                  )}
+                  <Typography variant="body2" sx={{ color: colors.error.main, fontWeight: 600, fontFamily: 'monospace', fontSize: '0.82rem' }}>
+                    {item.provider_error_message || item.failure_reason}
+                  </Typography>
+                  {item.provider_error_details && (
+                    <Typography variant="caption" sx={{ color: colors.textSecondary, display: 'block', mt: 0.5, fontStyle: 'italic' }}>
+                      Details: {item.provider_error_details}
+                    </Typography>
+                  )}
+                  {item.retry_count > 0 && (
+                    <Typography variant="caption" sx={{ color: colors.error.main, display: 'block', mt: 0.5 }}>
+                      Attempts: {item.retry_count}/3
+                    </Typography>
                   )}
                 </Box>
-                {item.provider_error_title && (
-                  <Typography variant="body2" sx={{ color: colors.error.main, fontWeight: 700, mb: 0.5 }}>
-                    {item.provider_error_title}
-                  </Typography>
-                )}
-                <Typography variant="body2" sx={{ color: colors.error.main, fontWeight: 600, fontFamily: 'monospace', fontSize: '0.82rem' }}>
-                  {item.provider_error_message || item.failure_reason}
-                </Typography>
-                {item.provider_error_details && (
-                  <Typography variant="caption" sx={{ color: colors.textSecondary, display: 'block', mt: 0.5, fontStyle: 'italic' }}>
-                    Details: {item.provider_error_details}
-                  </Typography>
-                )}
-                {item.retry_count > 0 && (
-                  <Typography variant="caption" sx={{ color: colors.error.main, display: 'block', mt: 0.5 }}>
-                    Attempts: {item.retry_count}/3
-                  </Typography>
-                )}
-              </Box>
+              )}
             </Grid>
           )}
         </Grid>

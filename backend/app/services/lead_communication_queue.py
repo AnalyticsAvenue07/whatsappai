@@ -798,12 +798,15 @@ class LeadCommunicationQueueService:
                         comm_supp = db.query(models.CommunicationEvent).filter(
                             models.CommunicationEvent.lead_id == lead_id,
                             models.CommunicationEvent.channel == "whatsapp",
-                            models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
+                            models.CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "template"]),
                         ).order_by(models.CommunicationEvent.created_at.desc()).first()
                         if comm_supp and str(comm_supp.delivery_status or "").upper() not in ("SENT", "DELIVERED", "READ"):
                             comm_supp.delivery_status = "SUPPRESSED"
                             comm_supp.whatsapp_status = "SUPPRESSED"
+                            comm_supp.suppression_reason = reply_reason or "incoming_conversation_exists"
                             comm_supp.failure_reason = reply_reason or "incoming_conversation_exists"
+                            if not comm_supp.wamid:
+                                comm_supp.sent_at = None
                         crud.update_communication_queue_status(
                             db, item.id, status="COMPLETED", error=f"suppressed:{reply_reason or 'incoming_conversation_exists'}"
                         )
@@ -942,12 +945,15 @@ class LeadCommunicationQueueService:
                         comm_supp = db.query(models.CommunicationEvent).filter(
                             models.CommunicationEvent.lead_id == lead_id,
                             models.CommunicationEvent.channel == "whatsapp",
-                            models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
+                            models.CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "template"]),
                         ).order_by(models.CommunicationEvent.created_at.desc()).first()
                         if comm_supp and comm_supp.delivery_status not in ("SENT", "DELIVERED", "READ"):
                             comm_supp.delivery_status = supp_status
                             comm_supp.whatsapp_status = supp_status
+                            comm_supp.suppression_reason = consent_res.reason
                             comm_supp.failure_reason = consent_res.reason
+                            if not comm_supp.wamid:
+                                comm_supp.sent_at = None
                         crud.update_communication_queue_status(
                             db, item.id, status="COMPLETED", error=f"suppressed:{consent_res.reason}"
                         )

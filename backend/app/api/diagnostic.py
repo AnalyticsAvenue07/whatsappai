@@ -893,6 +893,12 @@ async def whatsapp_health_diagnostic(db: Session = Depends(get_db)):
     customer_sent = customer_events.filter(CommunicationEvent.delivery_status.in_(["SENT", "sent"])).count()
     customer_delivered = customer_events.filter(CommunicationEvent.delivery_status.in_(["DELIVERED", "delivered", "READ", "read"])).count()
     customer_failed = customer_events.filter(CommunicationEvent.delivery_status.in_(["FAILED", "failed", "DEAD_LETTER", "QUEUE_ENQUEUE_FAILED"])).count()
+    customer_suppressed = customer_events.filter(CommunicationEvent.delivery_status == "SUPPRESSED").count()
+    customer_opted_out = customer_events.filter(CommunicationEvent.delivery_status == "OPTED_OUT").count()
+
+    audit_snap = q.get_queue_audit_snapshot(db)
+    live_queued_db_count = audit_snap["live_total"]
+    stale_queued_db_count = audit_snap["stale_orphaned"]
 
     customer_131049 = customer_events.filter(CommunicationEvent.provider_error_code == 131049).count()
     customer_131026 = customer_events.filter(CommunicationEvent.provider_error_code == 131026).count()
@@ -934,12 +940,16 @@ async def whatsapp_health_diagnostic(db: Session = Depends(get_db)):
         "customer_meta_depth": q_metrics.get("customer_depth", 0),
         "customer_oldest_age": q_metrics.get("customer_oldest_age", 0.0),
         "customer_queued": customer_queued,
+        "live_queued_db_count": live_queued_db_count,
+        "stale_queued_db_count": stale_queued_db_count,
         "customer_processing": customer_processing,
         "customer_meta_processing": customer_processing,
         "customer_sent": customer_sent,
         "customer_accepted": q_metrics.get("customer_accepted", customer_sent),
         "customer_delivered": customer_delivered,
         "customer_failed": customer_failed,
+        "customer_suppressed": customer_suppressed,
+        "customer_opted_out": customer_opted_out,
         "customer_131049": customer_131049,
         "customer_131026": customer_131026,
         "customer_132001": customer_132001,
@@ -947,12 +957,58 @@ async def whatsapp_health_diagnostic(db: Session = Depends(get_db)):
         "customer_last_delivery": customer_last_delivery,
         "customer_meta_next_eligible_at": customer_meta_next_eligible_at,
         "pacing_cooldown_remaining_seconds": pacing_cooldown_remaining_seconds,
+        "pacing_interval_seconds": getattr(settings, "WHATSAPP_SEND_INTERVAL_SECONDS", 300),
+        "max_sends_per_hour": getattr(settings, "WHATSAPP_MAX_SENDS_PER_HOUR", 8),
+        "worker_running": bool(q.running),
+        "active_customer_event_ids": sorted(q._active_customer_event_ids),
         "missing_greeting_count": missing_greeting_count,
         "followups_pending": followups_pending,
         "followups_deferred": followups_deferred,
         "followups_sent": followups_sent,
         "followups_delivered": followups_delivered,
     }
+
+
+@router.get("/diagnostic/whatsapp-queue-audit")
+async def whatsapp_queue_audit_endpoint(
+    message_type: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    """
+    GET /diagnostic/whatsapp-queue-audit
+    Read-only audit comparing QUEUED/PROCESSING CommunicationEvents against the
+    live outbound queue and independently validating consent, opt-out, phone,
+    template approval/language, and duplicate send state.
+    """
+    from app.services.outbound_queue import get_outbound_queue
+    return get_outbound_queue().reconcile_queued_events(
+        db,
+        dry_run=True,
+        requeue_eligible=False,
+        message_type_filter=message_type,
+    )
+
+
+@router.post("/diagnostic/reconcile-queued-whatsapp")
+async def reconcile_queued_whatsapp_endpoint(
+    dry_run: bool = True,
+    requeue_eligible: bool = False,
+    message_type: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    """
+    POST /diagnostic/reconcile-queued-whatsapp
+    Controlled reconciliation for stale/queued WhatsApp CommunicationEvents.
+    Defaults to dry_run=True and requeue_eligible=False. Never bulk-sends
+    without full eligibility checks and never marks unsent rows SENT.
+    """
+    from app.services.outbound_queue import get_outbound_queue
+    return get_outbound_queue().reconcile_queued_events(
+        db,
+        dry_run=dry_run,
+        requeue_eligible=requeue_eligible,
+        message_type_filter=message_type,
+    )
 
 
 @router.post("/diagnostic/reconcile-failed-messages")

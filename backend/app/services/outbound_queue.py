@@ -81,6 +81,7 @@ class OutboundQueue:
         self._email_sent = 0
         self._last_processed_timestamp: Optional[str] = None
         self._last_error_str: Optional[str] = None
+        self._active_customer_event_ids: Set[int] = set()
         self._customer_path_observed = False
         self._customer_last_enqueued_at: Optional[str] = None
         self._customer_last_dispatched_at: Optional[str] = None
@@ -145,6 +146,406 @@ class OutboundQueue:
     def qsize(self) -> int:
         """Alias for compatibility with standard Queue interface."""
         return self.get_queue_depth()
+
+    def _log_queue_transition(
+        self,
+        *,
+        lane: str,
+        event_id: Optional[int],
+        lead_id: Optional[int],
+        from_state: str,
+        to_state: str,
+        reason: Optional[str] = None,
+        request_id: Optional[str] = None,
+        meta_called: Optional[bool] = None,
+    ) -> None:
+        """Emit a single structured observability line for every queue state transition."""
+        prefix = f"[{request_id}] " if request_id else ""
+        meta_str = "none" if meta_called is None else str(bool(meta_called)).lower()
+        logger.info(
+            f"{prefix}QUEUE_TRANSITION | from={from_state} | to={to_state} | lane={lane} | "
+            f"lead_id={lead_id} | event_id={event_id} | reason={reason or 'none'} | "
+            f"meta_called={meta_str} | candidate_depth={len(self._customer_queue)} | "
+            f"crm_depth={len(self._crm_queue)} | email_depth={len(self._email_queue)}"
+        )
+
+    def _restore_pacing_state_if_unsent(
+        self,
+        payload: Dict[str, Any],
+        request_id: str,
+        reason: str,
+    ) -> None:
+        """
+        Restore WhatsAppPacingState(id=1).last_send_at when a popped CUSTOMER_META task
+        was rejected locally BEFORE calling Meta Cloud API (e.g. CONSENT_REVOKED_OR_DENIED,
+        opt-out, invalid phone, duplicate claim). Avoids stalling the queue for 300s
+        when nothing was dispatched to Meta.
+        """
+        if payload.get("_meta_call_attempted"):
+            return
+        prestamp = payload.get("_pacing_prestamp_at")
+        if prestamp is None:
+            return
+        prev_last_send = payload.get("_pacing_prev_last_send_at")
+        db_rst = SessionLocal()
+        try:
+            from app.models import WhatsAppPacingState
+            pstate = db_rst.query(WhatsAppPacingState).filter(WhatsAppPacingState.id == 1).first()
+            if pstate and pstate.last_send_at:
+                cur_dt = pstate.last_send_at if pstate.last_send_at.tzinfo else pstate.last_send_at.replace(tzinfo=timezone.utc)
+                pre_dt = prestamp if prestamp.tzinfo else prestamp.replace(tzinfo=timezone.utc)
+                # Only revert if our own pre-stamp is still the active timestamp (never clobber another worker)
+                if abs((cur_dt - pre_dt).total_seconds()) < 1.0:
+                    pstate.last_send_at = prev_last_send
+                    db_rst.commit()
+                    logger.info(
+                        f"[{request_id}] CUSTOMER_META_PACING_RELEASED | "
+                        f"lead_id={payload.get('lead_id')} | event_id={payload.get('event_id')} | "
+                        f"reason={reason} | restored_last_send_at={prev_last_send.isoformat() if prev_last_send else 'none'}"
+                    )
+        except Exception as rst_err:
+            logger.warning(f"[{request_id}] Failed releasing pacing prestamp: {rst_err}")
+            try:
+                db_rst.rollback()
+            except Exception:
+                pass
+        finally:
+            db_rst.close()
+        payload["_pacing_prestamp_at"] = None
+
+    def get_live_customer_event_ids(self) -> Set[int]:
+        """Return CommunicationEvent IDs genuinely waiting in memory or actively dispatching."""
+        ids: Set[int] = set(self._active_customer_event_ids)
+        for item in self._customer_queue:
+            if len(item) >= 4 and isinstance(item[3], dict):
+                ev_id = item[3].get("event_id") or item[3].get("communication_event_id")
+                if ev_id is not None:
+                    ids.add(int(ev_id))
+        return ids
+
+    def get_queue_audit_snapshot(self, db: Any) -> Dict[str, Any]:
+        """
+        Compare DB CommunicationEvent rows in QUEUED/PROCESSING against actual
+        in-memory and durable queue membership.
+        """
+        from app.models import CommunicationEvent, LeadCommunicationQueue
+        from sqlalchemy import or_
+
+        live_mem_ids = {
+            int(item[3].get("event_id") or item[3].get("communication_event_id"))
+            for item in self._customer_queue
+            if len(item) >= 4 and isinstance(item[3], dict) and (item[3].get("event_id") or item[3].get("communication_event_id")) is not None
+        }
+        active_ids = set(self._active_customer_event_ids)
+        durable_pending_lead_ids = {
+            r[0]
+            for r in db.query(LeadCommunicationQueue.lead_id)
+            .filter(LeadCommunicationQueue.status.in_(["PENDING", "PROCESSING"]))
+            .all()
+        }
+
+        rows = (
+            db.query(CommunicationEvent)
+            .filter(
+                CommunicationEvent.channel == "whatsapp",
+                CommunicationEvent.delivery_status.in_(["QUEUED", "PROCESSING"]),
+                or_(
+                    CommunicationEvent.queue_lane == QueueLane.CUSTOMER_META,
+                    CommunicationEvent.queue_lane.is_(None),
+                ),
+            )
+            .order_by(CommunicationEvent.created_at.asc(), CommunicationEvent.id.asc())
+            .all()
+        )
+
+        counts = {
+            "total_db_queued_or_processing": len(rows),
+            "live_in_memory": 0,
+            "processing_active": 0,
+            "live_durable_queue": 0,
+            "stale_orphaned": 0,
+        }
+        classifications: Dict[int, str] = {}
+        for ev in rows:
+            if ev.id in active_ids:
+                classifications[ev.id] = "PROCESSING_ACTIVE"
+                counts["processing_active"] += 1
+            elif ev.id in live_mem_ids:
+                classifications[ev.id] = "LIVE_IN_MEMORY"
+                counts["live_in_memory"] += 1
+            elif ev.lead_id in durable_pending_lead_ids and ev.message_type in ("WELCOME_WHATSAPP", "template"):
+                classifications[ev.id] = "LIVE_DURABLE_QUEUE"
+                counts["live_durable_queue"] += 1
+            else:
+                classifications[ev.id] = "STALE_ORPHANED"
+                counts["stale_orphaned"] += 1
+
+        return {
+            **counts,
+            "live_total": counts["live_in_memory"] + counts["processing_active"] + counts["live_durable_queue"],
+            "memory_queue_depth": len(self._customer_queue),
+            "classifications": classifications,
+            "events": rows,
+        }
+
+    def reconcile_queued_events(
+        self,
+        db: Any,
+        *,
+        dry_run: bool = True,
+        requeue_eligible: bool = False,
+        message_type_filter: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Independently verify every QUEUED/PROCESSING customer WhatsApp CommunicationEvent:
+          - lead existence / deleted / duplicate / historical_import
+          - opt-out & current WhatsApp marketing consent (fail-closed; never fabricates/overrides)
+          - human handoff / closed status / incoming reply
+          - existing wamid / already-sent duplicate
+          - valid phone number
+          - approved Meta template & language contract
+        Marks ineligible events SUPPRESSED/OPTED_OUT with an accurate reason (when dry_run=False).
+        Never marks unsent records as SENT. Never bulk-sends without eligibility checks.
+        """
+        from app.models import CommunicationEvent, Lead
+        from app.services.consent_service import evaluate_lead_consent
+        from app.services.meta_template_registry import MetaTemplateRegistry
+        from app.services.onboarding_workflow import OnboardingWorkflow
+        from app.utils.comm_utils import validate_phone_number
+
+        snapshot = self.get_queue_audit_snapshot(db)
+        rows = snapshot["events"]
+        classifications = snapshot["classifications"]
+
+        summary: Dict[str, Any] = {
+            "dry_run": dry_run,
+            "requeue_eligible": requeue_eligible,
+            "total_inspected": 0,
+            "live_queued": 0,
+            "stale_queued": 0,
+            "eligible": 0,
+            "requeued": 0,
+            "suppressed": 0,
+            "opted_out": 0,
+            "already_sent_skipped": 0,
+            "wamid_reconciled_sent": 0,
+            "failed_validation": 0,
+            "by_reason": {},
+            "items": [],
+        }
+
+        def _bump(reason: str) -> None:
+            summary["by_reason"][reason] = summary["by_reason"].get(reason, 0) + 1
+
+        for ev in rows:
+            if message_type_filter and ev.message_type != message_type_filter:
+                continue
+            summary["total_inspected"] += 1
+            q_state = classifications.get(ev.id, "STALE_ORPHANED")
+            if q_state == "STALE_ORPHANED":
+                summary["stale_queued"] += 1
+            else:
+                summary["live_queued"] += 1
+
+            lead = db.query(Lead).filter(Lead.id == ev.lead_id).first()
+            action = "keep_live"
+            target_status = ev.delivery_status
+            reason = "ok"
+
+            # 1. If THIS exact event already has a provider WAMID, Meta already accepted it.
+            if ev.wamid:
+                action = "reconcile_wamid_sent"
+                target_status = "SENT"
+                reason = "existing_wamid_present"
+                summary["wamid_reconciled_sent"] += 1
+                if not dry_run:
+                    ev.delivery_status = "SENT"
+                    ev.whatsapp_status = "SENT"
+                    ev.provider_status = ev.provider_status or "accepted"
+            elif not lead:
+                action = "suppress"
+                target_status = "SUPPRESSED"
+                reason = "LEAD_NOT_FOUND"
+                summary["suppressed"] += 1
+            elif getattr(lead, "deleted", False):
+                action = "suppress"
+                target_status = "SUPPRESSED"
+                reason = "LEAD_DELETED"
+                summary["suppressed"] += 1
+            elif getattr(lead, "is_duplicate", False):
+                action = "suppress"
+                target_status = "SUPPRESSED"
+                reason = "DUPLICATE_LEAD"
+                summary["suppressed"] += 1
+            elif getattr(lead, "historical_import", False):
+                action = "suppress"
+                target_status = "SKIPPED_HISTORICAL"
+                reason = "HISTORICAL_IMPORT"
+                summary["suppressed"] += 1
+            else:
+                # 2. Check if another event of same type/channel already succeeded for this lead
+                prior_sent = (
+                    db.query(CommunicationEvent)
+                    .filter(
+                        CommunicationEvent.lead_id == ev.lead_id,
+                        CommunicationEvent.channel == ev.channel,
+                        CommunicationEvent.message_type == ev.message_type,
+                        CommunicationEvent.id != ev.id,
+                        CommunicationEvent.delivery_status.in_(["SENT", "DELIVERED", "READ"]),
+                    )
+                    .first()
+                )
+                if prior_sent:
+                    action = "skip_duplicate"
+                    target_status = "SKIPPED"
+                    reason = f"ALREADY_SENT_EVENT_{prior_sent.id}"
+                    summary["already_sent_skipped"] += 1
+                else:
+                    # 3. Consent & opt-out (authoritative, fail-closed)
+                    is_live_reply = ev.message_type in ("AI_REPLY", "USER_REPLY")
+                    if not is_live_reply:
+                        consent_res = evaluate_lead_consent(db, lead, "whatsapp", lead_id=lead.id)
+                        if not consent_res.allowed:
+                            if consent_res.status == "OPTED_OUT":
+                                action = "opt_out"
+                                target_status = "OPTED_OUT"
+                                summary["opted_out"] += 1
+                            else:
+                                action = "suppress"
+                                target_status = "SUPPRESSED"
+                                summary["suppressed"] += 1
+                            reason = consent_res.reason.upper()
+                    elif getattr(lead, "opted_out", False):
+                        action = "opt_out"
+                        target_status = "OPTED_OUT"
+                        reason = "RECIPIENT_OPTED_OUT"
+                        summary["opted_out"] += 1
+
+                    # 4. Closed/handoff/replied checks for proactive welcome templates
+                    if action == "keep_live" and not is_live_reply:
+                        if OnboardingWorkflow.is_closed_or_handoff(lead):
+                            action = "suppress"
+                            target_status = "SUPPRESSED"
+                            reason = "CLOSED_OR_HANDOFF"
+                            summary["suppressed"] += 1
+                        else:
+                            has_reply, reply_reason = OnboardingWorkflow.has_incoming_conversation_or_reply(db, lead)
+                            if has_reply and ev.message_type in ("WELCOME_WHATSAPP", "template"):
+                                action = "suppress"
+                                target_status = "SUPPRESSED"
+                                reason = (reply_reason or "CANDIDATE_ALREADY_REPLIED").upper()
+                                summary["suppressed"] += 1
+
+                    # 5. Phone validity
+                    if action == "keep_live":
+                        ok_phone, clean_phone, phone_err = validate_phone_number(ev.recipient or lead.phone)
+                        if not ok_phone:
+                            action = "suppress"
+                            target_status = "SUPPRESSED"
+                            reason = f"INVALID_PHONE:{phone_err}"
+                            summary["failed_validation"] += 1
+
+                    # 6. Template approval, language & param preflight
+                    if action == "keep_live" and (ev.template_name or ev.message_type == "WELCOME_WHATSAPP"):
+                        tmpl_name = (
+                            ev.template_name
+                            or getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
+                            or "aa_freshlead_welcome_v1"
+                        ).strip()
+                        spec = MetaTemplateRegistry.get_spec_by_meta_name(tmpl_name)
+                        tmpl_params = ev.template_params
+                        if not tmpl_params and spec is not None:
+                            try:
+                                _, tmpl_params = MetaTemplateRegistry.extract_parameters_for_template(tmpl_name, lead)
+                            except Exception:
+                                tmpl_params = None
+                        lang = spec.language if spec else getattr(settings, "META_GREETING_TEMPLATE_LANGUAGE", "en_US")
+                        tmpl_ok, tmpl_reason = MetaTemplateRegistry.validate_preflight(
+                            template_name=tmpl_name,
+                            language_code=lang,
+                            params=tmpl_params,
+                            stage=spec.stage if spec else None,
+                            lead_id=lead.id,
+                            request_id=f"audit_{ev.id}",
+                        )
+                        if not tmpl_ok:
+                            action = "suppress"
+                            target_status = "SUPPRESSED"
+                            reason = f"TEMPLATE_PREFLIGHT_FAILED:{tmpl_reason}"
+                            summary["failed_validation"] += 1
+
+                    # 7. Eligible!
+                    if action == "keep_live":
+                        summary["eligible"] += 1
+                        if q_state == "STALE_ORPHANED":
+                            action = "eligible_stale_requeue"
+                            reason = "ELIGIBLE_NOT_IN_LIVE_QUEUE"
+                            if not dry_run and requeue_eligible and getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
+                                req_id = f"stale_rec_{ev.id}_{int(time.time())}"
+                                tmpl_name = ev.template_name or getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
+                                spec = MetaTemplateRegistry.get_spec_by_meta_name(tmpl_name)
+                                tmpl_params = ev.template_params
+                                if not tmpl_params and spec is not None:
+                                    _, tmpl_params = MetaTemplateRegistry.extract_parameters_for_template(tmpl_name, lead)
+                                payload = {
+                                    "lead_id": lead.id,
+                                    "name": lead.name,
+                                    "phone": clean_phone,
+                                    "recipient": clean_phone,
+                                    "event_id": ev.id,
+                                    "message": ev.message or f"Template [{tmpl_name}]",
+                                    "message_type": "template" if tmpl_name else "text",
+                                    "original_message_type": ev.message_type,
+                                    "welcome_whatsapp": ev.message_type == "WELCOME_WHATSAPP",
+                                    "template_name": tmpl_name,
+                                    "template_params": tmpl_params,
+                                    "language_code": spec.language if spec else getattr(settings, "META_GREETING_TEMPLATE_LANGUAGE", "en_US"),
+                                    "queue_lane": QueueLane.CUSTOMER_META,
+                                    "is_recovery": True,
+                                    "trigger_source": "stale_queue_recovery",
+                                }
+                                if self.push("whatsapp", payload, req_id, priority=QueuePriority.WELCOME_WHATSAPP if ev.message_type == "WELCOME_WHATSAPP" else QueuePriority.CAMPAIGN):
+                                    summary["requeued"] += 1
+                                    action = "requeued"
+                        else:
+                            action = "eligible_live"
+                            reason = "ELIGIBLE_WAITING_IN_QUEUE"
+
+            _bump(reason)
+            if not dry_run and action in ("suppress", "opt_out", "skip_duplicate"):
+                ev.delivery_status = target_status
+                ev.whatsapp_status = target_status
+                ev.suppression_reason = reason
+                ev.failure_reason = f"Queue audit: {reason}"
+                if not ev.wamid:
+                    ev.sent_at = None
+                self._log_queue_transition(
+                    lane=QueueLane.CUSTOMER_META,
+                    event_id=ev.id,
+                    lead_id=ev.lead_id,
+                    from_state=q_state,
+                    to_state=target_status,
+                    reason=reason,
+                    request_id=f"audit_{ev.id}",
+                    meta_called=False,
+                )
+
+            summary["items"].append({
+                "event_id": ev.id,
+                "lead_id": ev.lead_id,
+                "message_type": ev.message_type,
+                "template_name": ev.template_name,
+                "current_status": ev.delivery_status,
+                "queue_state": q_state,
+                "action": action,
+                "target_status": target_status,
+                "reason": reason,
+            })
+
+        if not dry_run:
+            db.commit()
+
+        return summary
 
     def _get_lane(self, task_type: str, payload: Dict[str, Any]) -> str:
         if payload.get("queue_lane"):
@@ -484,13 +885,13 @@ class OutboundQueue:
             return False
 
         # DB-level dedup + CommunicationEvent creation in ONE session
-        event_id = None
+        event_id = payload.get("event_id") or payload.get("communication_event_id")
         db_persist_success = True
         db = None
         try:
             db = SessionLocal()
             # Enforce Outbound Policy before queuing WhatsApp messages
-            if task_type == 'whatsapp':
+            if task_type in ('whatsapp', 'whatsapp_template'):
                 from app.services.outbound_policy import OutboundPolicyManager
                 category = self.resolve_outbound_category(payload, priority=priority)
                 if not payload.get("original_message_type"):
@@ -518,14 +919,37 @@ class OutboundQueue:
                     lead_id=payload.get("lead_id"),
                     trigger_source=payload.get("trigger_source") or "queue_push",
                     idempotency_key=task_key,
+                    queue_id=event_id,
                     inbound_wamid=inbound_wamid,
                     has_inbound_context=self._has_inbound_context(payload, db),
                 )
                 if not valid:
-                    logger.warning(f"[{request_id}] QUEUE_PUSH_SUPPRESSED | reason={reason}")
+                    is_opt_out = "OPTED_OUT" in reason.upper() or "opt_out" in reason.lower()
+                    supp_status = "OPTED_OUT" if is_opt_out else "SUPPRESSED"
+                    logger.warning(
+                        f"[{request_id}] QUEUE_PUSH_SUPPRESSED | event_id={event_id} | "
+                        f"lead_id={payload.get('lead_id')} | status={supp_status} | reason={reason}"
+                    )
+                    if event_id:
+                        self._update_event_status(
+                            event_id,
+                            supp_status,
+                            error_msg=reason,
+                            suppression_reason=reason,
+                        )
+                    self._log_queue_transition(
+                        lane=lane,
+                        event_id=event_id,
+                        lead_id=payload.get("lead_id"),
+                        from_state="QUEUED" if event_id else "NEW",
+                        to_state=supp_status,
+                        reason=reason,
+                        request_id=request_id,
+                        meta_called=False,
+                    )
                     return False
 
-            if task_type != 'whatsapp':
+            if task_type not in ('whatsapp', 'whatsapp_template'):
                 from app.models import IdempotencyKey, CommunicationEvent
                 existing = db.query(IdempotencyKey).filter(IdempotencyKey.key == task_key).first()
                 if existing:
@@ -614,12 +1038,13 @@ class OutboundQueue:
                             msg_type = "AI_REPLY"
                 payload["message_type"] = msg_type
                 try:
-                    ev_db = db.query(models.CommunicationEvent).filter(models.CommunicationEvent.id == event_id).first()
+                    from app.models import CommunicationEvent
+                    ev_db = db.query(CommunicationEvent).filter(CommunicationEvent.id == event_id).first()
                     if ev_db and not ev_db.message_type:
                         ev_db.message_type = msg_type
                         db.commit()
-                except Exception:
-                    pass
+                except Exception as ev_err:
+                    logger.warning(f"[{request_id}] Failed backfilling message_type for event_id={event_id}: {ev_err}")
             elif lead_id:
                 channel = "email" if task_type == "email" else ("crm_group" if payload.get("group_name") else "whatsapp")
                 lane = self._get_lane(task_type, payload)
@@ -919,6 +1344,8 @@ class OutboundQueue:
             "total_dlq": self._total_dlq,
 
             "is_paused": self._paused,
+            "running": self.running,
+            "active_customer_event_ids": sorted(self._active_customer_event_ids),
             "last_processed": self._last_processed_timestamp,
 
             "customer_last_enqueued_at": self._customer_last_enqueued_at,
@@ -1073,7 +1500,7 @@ class OutboundQueue:
                             continue
                         has_comm_q = db.query(LeadCommunicationQueue).filter(
                             LeadCommunicationQueue.lead_id == event.lead_id,
-                            LeadCommunicationQueue.status.in_(["PENDING", "PROCESSING", "COMPLETED"]),
+                            LeadCommunicationQueue.status.in_(["PENDING", "PROCESSING"]),
                         ).first()
                         if has_comm_q:
                             logger.info(
@@ -1157,9 +1584,27 @@ class OutboundQueue:
                         consent_ch = "email" if task_type == "email" else "whatsapp"
                         consent_res = evaluate_lead_consent(db, event.lead, consent_ch, lead_id=event.lead_id)
                         if not consent_res.allowed:
-                            event.delivery_status = "OPTED_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"
+                            supp_st = "OPTED_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"
+                            event.delivery_status = supp_st
+                            if consent_ch == "email":
+                                event.email_status = supp_st
+                            else:
+                                event.whatsapp_status = supp_st
+                            event.suppression_reason = consent_res.reason
                             event.failure_reason = f"Recovery suppressed: {consent_res.reason}"
+                            if not event.wamid:
+                                event.sent_at = None
                             db.commit()
+                            self._log_queue_transition(
+                                lane="EMAIL" if consent_ch == "email" else QueueLane.CUSTOMER_META,
+                                event_id=event.id,
+                                lead_id=event.lead_id,
+                                from_state="QUEUED",
+                                to_state=supp_st,
+                                reason=consent_res.reason,
+                                request_id=f"rec_{event.id}",
+                                meta_called=False,
+                            )
                             logger.info(
                                 f"RECOVERY_TASK_SUPPRESSED_BY_CONSENT | lead_id={event.lead_id} | "
                                 f"comm_event_id={event.id} | channel={consent_ch} | reason={consent_res.reason}"
@@ -1483,18 +1928,22 @@ class OutboundQueue:
                     None
                 )
 
-                # Query authoritative persistent DB pacing state
+                # Query authoritative persistent DB pacing state and Meta account quality rating
                 pacing_interval = getattr(settings, "WHATSAPP_SEND_INTERVAL_SECONDS", 300)
                 now_utc = datetime.now(tz=timezone.utc)
                 last_send = None
+                meta_quality_red = False
                 db_st = SessionLocal()
                 try:
-                    from app.models import WhatsAppPacingState
+                    from app.models import MetaAccountState, WhatsAppPacingState
                     pstate = db_st.query(WhatsAppPacingState).filter(WhatsAppPacingState.id == 1).first()
                     if pstate and pstate.last_send_at:
                         last_send = pstate.last_send_at
                         if last_send.tzinfo is None:
                             last_send = last_send.replace(tzinfo=timezone.utc)
+                    meta_state = db_st.query(MetaAccountState).filter(MetaAccountState.id == 1).first()
+                    if meta_state and str(getattr(meta_state, "quality_rating", "") or "").upper() == "RED":
+                        meta_quality_red = True
                 except Exception as st_err:
                     logger.error(f"CUSTOMER_META_WORKER_ERROR | error_type=db_pacing_query | error={st_err}")
                 finally:
@@ -1504,7 +1953,14 @@ class OutboundQueue:
                 next_eligible_at_str = "immediate"
                 last_dispatch_str = last_send.isoformat() if last_send else "none"
 
-                if last_send is not None:
+                if meta_quality_red and p0_index is None:
+                    cooldown_remaining = max(float(pacing_interval), 300.0)
+                    next_eligible_at_str = (now_utc + timedelta(seconds=cooldown_remaining)).isoformat()
+                    logger.warning(
+                        f"CUSTOMER_META_QUALITY_THROTTLED | quality_rating=RED | "
+                        f"queue_depth={queue_depth} | sleep_seconds={cooldown_remaining:.1f}"
+                    )
+                elif last_send is not None:
                     next_eligible_dt = last_send + timedelta(seconds=pacing_interval)
                     next_eligible_at_str = next_eligible_dt.isoformat()
                     elapsed = (now_utc - last_send).total_seconds()
@@ -1600,7 +2056,7 @@ class OutboundQueue:
                     # Re-verify candidate index in case of concurrent changes
                     if p0_index is not None:
                         p0_idx_recheck = next(
-                            (i for i, item in enumerate(self._customer_queue) if item[0] == QueuePriority.USER_REPLY),
+                            (i for i, item in enumerate(self._customer_queue) if self._is_live_ai_reply(item[2], item[3], item[0])),
                             None
                         )
                         candidate_index = p0_idx_recheck if p0_idx_recheck is not None else 0
@@ -1658,26 +2114,34 @@ class OutboundQueue:
                         f"priority={priority} | event_id={payload.get('event_id')} | queue_remaining={len(self._customer_queue)}"
                     )
 
-                    # Pre-stamp WhatsAppPacingState(id=1) immediately to block concurrent loops/instances
-                    db_p = SessionLocal()
-                    try:
-                        from app.models import WhatsAppPacingState
-                        pstate = db_p.query(WhatsAppPacingState).filter(WhatsAppPacingState.id == 1).first()
-                        now_stamp = datetime.now(tz=timezone.utc)
-                        if not pstate:
-                            pstate = WhatsAppPacingState(id=1, last_send_at=now_stamp, hourly_send_count=0)
-                            db_p.add(pstate)
-                        else:
-                            pstate.last_send_at = now_stamp
-                        db_p.commit()
-                    except Exception as pst_err:
-                        logger.error(f"CUSTOMER_META_WORKER_ERROR | error_type=db_pacing_prestamp | error={pst_err}")
+                    # Pre-stamp WhatsAppPacingState(id=1) immediately to block concurrent loops/instances.
+                    # Remember previous timestamp so local pre-dispatch suppressions (e.g. revoked consent)
+                    # can release the pacing window instead of stalling the queue for 300s with no send.
+                    payload["_meta_call_attempted"] = False
+                    payload["_pacing_prev_last_send_at"] = last_send
+                    payload["_pacing_prestamp_at"] = None
+                    if not self._is_live_ai_reply(task_type, payload, priority):
+                        db_p = SessionLocal()
                         try:
-                            db_p.rollback()
-                        except Exception:
-                            pass
-                    finally:
-                        db_p.close()
+                            from app.models import WhatsAppPacingState
+                            pstate = db_p.query(WhatsAppPacingState).filter(WhatsAppPacingState.id == 1).first()
+                            now_stamp = datetime.now(tz=timezone.utc)
+                            if not pstate:
+                                pstate = WhatsAppPacingState(id=1, last_send_at=now_stamp, hourly_send_count=0)
+                                db_p.add(pstate)
+                            else:
+                                payload["_pacing_prev_last_send_at"] = pstate.last_send_at
+                                pstate.last_send_at = now_stamp
+                            db_p.commit()
+                            payload["_pacing_prestamp_at"] = now_stamp
+                        except Exception as pst_err:
+                            logger.error(f"CUSTOMER_META_WORKER_ERROR | error_type=db_pacing_prestamp | error={pst_err}")
+                            try:
+                                db_p.rollback()
+                            except Exception:
+                                pass
+                        finally:
+                            db_p.close()
 
                     task_to_dispatch = (task_type, payload, request_id, task_key, priority)
 
@@ -1719,12 +2183,19 @@ class OutboundQueue:
                 )
 
                 # 7. Dispatch exactly ONE task sequentially
+                ev_id_active = payload.get("event_id") or payload.get("communication_event_id")
+                if ev_id_active:
+                    self._active_customer_event_ids.add(ev_id_active)
                 logger.info(
                     f"CUSTOMER_META_WORKER_STATE | state=DISPATCHING | "
                     f"queue_depth={len(self._customer_queue)} | cooldown_remaining=0.0 | "
                     f"next_eligible_at=in_progress"
                 )
-                await self._bounded_run(task_type, payload, request_id, task_key, priority)
+                try:
+                    await self._bounded_run(task_type, payload, request_id, task_key, priority)
+                finally:
+                    if ev_id_active:
+                        self._active_customer_event_ids.discard(ev_id_active)
 
             except asyncio.CancelledError:
                 break
@@ -1816,8 +2287,9 @@ class OutboundQueue:
             await self.run_task_with_retry(task_type, payload, request_id, task_key, priority)
 
     async def run_task_with_retry(self, task_type: str, payload: Dict[str, Any], request_id: str, task_key: str, priority: int = QueuePriority.CAMPAIGN):
-        event_id = payload.get("event_id")
+        event_id = payload.get("event_id") or payload.get("communication_event_id")
         if event_id:
+            payload["event_id"] = event_id
             db_claim = SessionLocal()
             try:
                 claimed, comm_ev, claim_reason = crud.claim_communication_event_for_send(
@@ -1828,13 +2300,24 @@ class OutboundQueue:
                         f"[{request_id}] DUPLICATE_SEND_BLOCKED | event_id={event_id} | "
                         f"lead_id={payload.get('lead_id')} | reason={claim_reason}"
                     )
+                    self._restore_pacing_state_if_unsent(payload, request_id, reason=claim_reason)
+                    self._log_queue_transition(
+                        lane=self._get_lane(task_type, payload),
+                        event_id=event_id,
+                        lead_id=payload.get("lead_id"),
+                        from_state="SELECTED",
+                        to_state="SKIPPED",
+                        reason=claim_reason,
+                        request_id=request_id,
+                        meta_called=False,
+                    )
                     self._pending_tasks.discard(task_key)
                     return
             finally:
                 db_claim.close()
 
         # RE-VALIDATE outbound policy before sending (handles idempotency, rate limits, and state checks)
-        if task_type == 'whatsapp':
+        if task_type in ('whatsapp', 'whatsapp_template'):
             from app.services.outbound_policy import OutboundPolicyManager
             db = SessionLocal()
             try:
@@ -1870,7 +2353,7 @@ class OutboundQueue:
                     # Content-dedup "within 5s" is retryable: set a flag so the retry loop's
                     # first attempt raises a catchable exception, triggering 5s backoff that
                     # lets the dedup window expire before attempt 2. All other rejections
-                    # (idempotency key, rate limit, source errors) are permanent discards.
+                    # (idempotency key, rate limit, source errors, consent) are permanent discards.
                     is_content_dedup = "identical content to same recipient within 5s" in reason
                     if is_content_dedup:
                         logger.warning(
@@ -1879,9 +2362,30 @@ class OutboundQueue:
                         )
                         payload["_content_dedup_retry"] = True
                     else:
-                        logger.warning(f"[{request_id}] OUTBOUND_QUEUE_SUPPRESSED | reason={reason}")
+                        is_opt_out = "OPTED_OUT" in reason.upper() or "opt_out" in reason.lower()
+                        supp_status = "OPTED_OUT" if is_opt_out else "SUPPRESSED"
+                        logger.warning(
+                            f"[{request_id}] OUTBOUND_QUEUE_SUPPRESSED | event_id={event_id} | "
+                            f"lead_id={payload.get('lead_id')} | status={supp_status} | reason={reason}"
+                        )
                         if event_id:
-                            self._update_event_status(event_id, "SUPPRESSED")
+                            self._update_event_status(
+                                event_id,
+                                supp_status,
+                                error_msg=reason,
+                                suppression_reason=reason,
+                            )
+                        self._restore_pacing_state_if_unsent(payload, request_id, reason=reason)
+                        self._log_queue_transition(
+                            lane=self._get_lane(task_type, payload),
+                            event_id=event_id,
+                            lead_id=payload.get("lead_id"),
+                            from_state="PROCESSING",
+                            to_state=supp_status,
+                            reason=reason,
+                            request_id=request_id,
+                            meta_called=False,
+                        )
                         self._pending_tasks.discard(task_key)
                         return
             finally:
@@ -1937,23 +2441,27 @@ class OutboundQueue:
                 error_str = str(e)
                 self._last_error_str = error_str
 
-                # Stamp WhatsApp last_send_at on attempt failure to keep pacing clock accurate
+                # Stamp WhatsApp last_send_at ONLY when an actual Meta/Baileys dispatch was attempted.
+                # Local pre-dispatch suppressions/validation failures must NOT stall the queue for 300s.
                 if task_type in ('whatsapp', 'whatsapp_template'):
-                    is_crm = self._get_lane(task_type, payload) == QueueLane.CRM_BAILEYS
-                    lane_pacing_id = 2 if is_crm else 1
-                    db_st = SessionLocal()
-                    try:
-                        from app.models import WhatsAppPacingState
-                        pstate = db_st.query(WhatsAppPacingState).filter(WhatsAppPacingState.id == lane_pacing_id).first()
-                        if not pstate:
-                            pstate = WhatsAppPacingState(id=lane_pacing_id)
-                            db_st.add(pstate)
-                        pstate.last_send_at = datetime.now(tz=timezone.utc)
-                        db_st.commit()
-                    except Exception:
-                        pass
-                    finally:
-                        db_st.close()
+                    if payload.get("_meta_call_attempted"):
+                        is_crm = self._get_lane(task_type, payload) == QueueLane.CRM_BAILEYS
+                        lane_pacing_id = 2 if is_crm else 1
+                        db_st = SessionLocal()
+                        try:
+                            from app.models import WhatsAppPacingState
+                            pstate = db_st.query(WhatsAppPacingState).filter(WhatsAppPacingState.id == lane_pacing_id).first()
+                            if not pstate:
+                                pstate = WhatsAppPacingState(id=lane_pacing_id)
+                                db_st.add(pstate)
+                            pstate.last_send_at = datetime.now(tz=timezone.utc)
+                            db_st.commit()
+                        except Exception:
+                            pass
+                        finally:
+                            db_st.close()
+                    else:
+                        self._restore_pacing_state_if_unsent(payload, request_id, reason=error_str[:160])
 
                 # Check for Window Closed or Opted Out (Clean Non-Crash Discards)
                 from app.services.whatsapp_client import (
@@ -1981,7 +2489,13 @@ class OutboundQueue:
                         f"lead_id={payload.get('lead_id')} | reason={error_str} | action=discard"
                     )
                     if event_id:
-                        self._update_event_status(event_id, "OPTED_OUT", error_msg="Lead opted out")
+                        self._update_event_status(
+                            event_id,
+                            "OPTED_OUT",
+                            error_msg=error_str or "Lead opted out",
+                            suppression_reason=error_str or "Lead opted out",
+                        )
+                    self._restore_pacing_state_if_unsent(payload, request_id, reason="lead_opted_out")
                     success = False
                     break
 
@@ -2025,6 +2539,23 @@ class OutboundQueue:
                             db_to.close()
                     success = False
                     break
+
+                # Check for local consent/policy suppression raised from _send_whatsapp:
+                # preserve SUPPRESSED / OPTED_OUT status and NEVER overwrite it with DEAD_LETTER.
+                if error_str.startswith("CONSENT_SUPPRESSED:") or error_str.startswith("WhatsApp suppressed:"):
+                    self._restore_pacing_state_if_unsent(payload, request_id, reason=error_str[:160])
+                    self._log_queue_transition(
+                        lane=self._get_lane(task_type, payload),
+                        event_id=event_id,
+                        lead_id=payload.get("lead_id"),
+                        from_state="PROCESSING",
+                        to_state="SUPPRESSED",
+                        reason=error_str,
+                        request_id=request_id,
+                        meta_called=False,
+                    )
+                    self._pending_tasks.discard(task_key)
+                    return
 
                 # Check for Non-Retryable Programming, Schema, or Permanent Errors
                 from app.services.provider_error_classifier import MetaErrorClassifier
@@ -2376,6 +2907,7 @@ class OutboundQueue:
         provider_error_title: Optional[str] = None,
         provider_error_message: Optional[str] = None,
         provider_error_details: Optional[str] = None,
+        suppression_reason: Optional[str] = None,
     ):
         """Update CommunicationEvent and Lead channel status in the DB."""
         db = SessionLocal()
@@ -2384,7 +2916,7 @@ class OutboundQueue:
             event = db.query(CommunicationEvent).filter(CommunicationEvent.id == event_id).first()
             if event:
                 # Terminal status regression guard: never overwrite SENT/DELIVERED/READ with FAILED/DEAD_LETTER/UNCERTAIN_TIMEOUT
-                if event.delivery_status in ("SENT", "DELIVERED", "READ") and status in ("FAILED", "DEAD_LETTER", "QUEUED", "PROCESSING", "UNCERTAIN_TIMEOUT"):
+                if event.delivery_status in ("SENT", "DELIVERED", "READ") and status in ("FAILED", "DEAD_LETTER", "QUEUED", "PROCESSING", "UNCERTAIN_TIMEOUT", "SUPPRESSED", "OPTED_OUT"):
                     logger.warning(
                         f"STATUS_REGRESSION_PREVENTED | event_id={event_id} | "
                         f"current_status={event.delivery_status} | rejected_status={status} | "
@@ -2392,6 +2924,7 @@ class OutboundQueue:
                     )
                     return
 
+                prev_status = event.delivery_status
                 event.delivery_status = status
                 if status == "RETRYING":
                     event.retry_count = (event.retry_count or 0) + 1
@@ -2414,6 +2947,15 @@ class OutboundQueue:
 
                 if error_msg:
                     event.failure_reason = error_msg
+
+                if suppression_reason:
+                    event.suppression_reason = suppression_reason
+                elif status in ("SUPPRESSED", "OPTED_OUT") and error_msg and not event.suppression_reason:
+                    event.suppression_reason = error_msg
+
+                # Clear stale claim sent_at if event ended without actually being sent to provider
+                if status in ("SUPPRESSED", "OPTED_OUT", "FAILED", "DEAD_LETTER", "DEFERRED", "EXPIRED", "SKIPPED", "QUEUED") and not (wamid or event.wamid):
+                    event.sent_at = None
 
                 if error_msg and provider_error_code is None:
                     from app.services.provider_error_classifier import MetaErrorClassifier
@@ -2467,6 +3009,15 @@ class OutboundQueue:
                 if error_msg:
                     logger.debug(f"Communication event {event_id} status={status} error: {error_msg}")
                 db.commit()
+                self._log_queue_transition(
+                    lane=QueueLane.CRM_BAILEYS if event.channel == "crm_group" else ("EMAIL" if event.channel == "email" else QueueLane.CUSTOMER_META),
+                    event_id=event_id,
+                    lead_id=event.lead_id,
+                    from_state=str(prev_status or "NONE"),
+                    to_state=status,
+                    reason=suppression_reason or error_msg,
+                    meta_called=bool(wamid or provider_status in ("sent", "delivered", "read", "accepted")),
+                )
                 logger.info(
                     f"TIMELINE_MESSAGE_STORED | event_id={event_id} | lead_id={event.lead_id} | "
                     f"channel={event.channel} | status={status} | wamid={wamid or event.wamid}"
@@ -2629,7 +3180,11 @@ class OutboundQueue:
                 from app.services.consent_service import evaluate_lead_consent
                 from app.services.whatsapp_client import LeadOptedOutError
 
-                consent_res = evaluate_lead_consent(None, None, "whatsapp", lead_id=lead_id)
+                consent_db = SessionLocal()
+                try:
+                    consent_res = evaluate_lead_consent(consent_db, None, "whatsapp", lead_id=lead_id)
+                finally:
+                    consent_db.close()
                 if not consent_res.allowed:
                     logger.warning(
                         f"[{request_id}] QUEUE_WHATSAPP_SUPPRESSED | lead_id={lead_id} | reason={consent_res.reason}"
@@ -2671,6 +3226,7 @@ class OutboundQueue:
                 db_seq.close()
 
         client = get_whatsapp_client()
+        payload["_meta_call_attempted"] = True
         is_initial_fu = (
             payload.get("followup_type") in ("INITIAL_5M", "INITIAL_30M", "INITIAL_1H", "INITIAL_6H")
             or str(message_type or "").startswith("INITIAL_")
@@ -2753,7 +3309,14 @@ class OutboundQueue:
                 if res.get("blocked") or res.get("status") in ("suppressed", "blocked"):
                     logger.warning(f"[{request_id}] WHATSAPP_SEND_SUPPRESSED | lead_id={lead_id} | phone={mask_phone(phone)} | reason={err}")
                     if event_id:
-                        self._update_event_status(event_id, "SUPPRESSED", f"WhatsAppSendSuppressed: {err}")
+                        self._update_event_status(
+                            event_id,
+                            "OPTED_OUT" if "opt_out" in str(err).lower() or "opted_out" in str(err).lower() else "SUPPRESSED",
+                            error_msg=f"WhatsAppSendSuppressed: {err}",
+                            suppression_reason=str(err),
+                        )
+                    payload["_meta_call_attempted"] = False
+                    self._restore_pacing_state_if_unsent(payload, request_id, reason=str(err))
                     raise ValueError(f"WhatsApp suppressed: {err}")
                 logger.warning(f"[{request_id}] WHATSAPP_SEND_FAILED | lead_id={lead_id} | phone={mask_phone(phone)} | error={err}")
                 if event_id:

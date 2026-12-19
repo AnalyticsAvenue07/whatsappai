@@ -934,7 +934,7 @@ class CatchupCampaignService:
                 logger.info(f"[CATCHUP_RECOVERY_SKIP] event_id={ev.id} | reason=terminal_status:{lead_status}")
                 continue
 
-            if ev.wamid or ev.sent_at:
+            if ev.wamid:
                 ev.delivery_status = "SENT"
                 db.commit()
                 skipped_count += 1

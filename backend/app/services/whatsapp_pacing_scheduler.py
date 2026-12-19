@@ -351,9 +351,16 @@ class WhatsAppPacingScheduler:
                 has_inbound_context=has_inbound_ctx,
             )
             if not valid:
-                logger.warning(f"[{request_id}] WHATSAPP_PACER_SUPPRESSED | reason={reason}")
+                is_opt_out = "OPTED_OUT" in reason.upper() or "opt_out" in reason.lower()
+                supp_status = "OPTED_OUT" if is_opt_out else "SUPPRESSED"
+                logger.warning(f"[{request_id}] WHATSAPP_PACER_SUPPRESSED | event_id={event_id} | status={supp_status} | reason={reason}")
                 if event_id:
-                    outbound_q._update_event_status(event_id, "SUPPRESSED")
+                    outbound_q._update_event_status(
+                        event_id,
+                        supp_status,
+                        error_msg=reason,
+                        suppression_reason=reason,
+                    )
                 outbound_q._pending_tasks.discard(task_key)
                 return False, "SUPPRESSED"
         finally:
