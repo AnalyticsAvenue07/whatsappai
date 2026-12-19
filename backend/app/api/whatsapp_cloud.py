@@ -820,6 +820,15 @@ def _dispatch_status_update(
                             f"[{request_id}] GREETING_RESEND_COOLDOWN | lead_id={lead_id} | "
                             f"next_retry_at={lead.next_retry_at.isoformat()} | cooldown_hours={cooldown_hours}"
                         )
+                    elif err_code == 130472 or "part of an experiment" in f"{err_msg} {err_details}".lower():
+                        # 130472: Recipient phone number is part of a Meta experiment (never auto-retry)
+                        lead.provider_retry_blocked = True
+                        lead.next_retry_at = None
+                        lead.last_provider_failure_at = provider_dt
+                        logger.warning(
+                            f"[{request_id}] RECIPIENT_EXPERIMENT_RESTRICTED | lead_id={lead_id} | "
+                            f"phone={lead.phone} | error_code={err_code or 130472} | action=mark_permanent_no_auto_retry"
+                        )
                     elif err_code == 131026:
                         # 131026: Recipient not on WhatsApp / undeliverable (Permanent, zero spam retry)
                         lead.provider_retry_blocked = True

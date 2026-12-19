@@ -164,7 +164,7 @@ def ensure_fresh_lead_greeting(
             .filter(
                 models.CommunicationEvent.lead_id == lead.id,
                 models.CommunicationEvent.channel == "whatsapp",
-                models.CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "template"]),
+                models.CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "WELCOME_MESSAGE", "template"]),
             )
             .order_by(models.CommunicationEvent.created_at.desc(), models.CommunicationEvent.id.desc())
             .all()
@@ -196,18 +196,20 @@ def ensure_fresh_lead_greeting(
         err_code = failed_ev.provider_error_code
         err_msg = failed_ev.provider_error_message or failed_ev.failure_reason or ""
 
-        # 131049 Cooldown Check
+        # 130472 / Experiment Restriction Check (never automatically retry)
+        is_experiment = (err_code == 130472) or ("part of an experiment" in err_msg.lower())
+        if is_experiment:
+            return GreetingDecision.PERMANENT_RECIPIENT_FAILURE, failed_ev, f"recipient_experiment_restricted_{err_code or 130472}"
+
+        # 131049 Healthy Ecosystem Engagement Restriction (never blindly auto-retry)
         is_131049 = (err_code == 131049) or getattr(lead, "provider_retry_blocked", False)
         if is_131049:
             next_retry = getattr(lead, "next_retry_at", None)
             if next_retry:
                 if next_retry.tzinfo is None:
                     next_retry = next_retry.replace(tzinfo=timezone.utc)
-                if now_utc < next_retry:
-                    return GreetingDecision.PROVIDER_COOLDOWN, failed_ev, f"provider_131049_cooldown_until_{next_retry.isoformat()}"
-                else:
-                    logger.info(f"COOLDOWN_EXPIRED | lead_id={lead.id} | next_retry_at={next_retry.isoformat()}")
-                    return GreetingDecision.RETRY_ELIGIBLE, failed_ev, "cooldown_expired_retry_eligible"
+                return GreetingDecision.PROVIDER_COOLDOWN, failed_ev, f"provider_131049_restriction_no_auto_retry_until_{next_retry.isoformat()}"
+            return GreetingDecision.PROVIDER_COOLDOWN, failed_ev, "provider_131049_restriction_no_auto_retry"
 
         # Classify retryability
         classification = MetaErrorClassifier.classify(err_code, err_msg)
@@ -321,7 +323,7 @@ def enqueue_fresh_lead_greeting(
             .filter(
                 models.CommunicationEvent.lead_id == lead.id,
                 models.CommunicationEvent.channel == "whatsapp",
-                models.CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "template"]),
+                models.CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "WELCOME_MESSAGE", "template"]),
                 models.CommunicationEvent.delivery_status.in_(["QUEUED", "QUEUE_ENQUEUE_FAILED"]),
             )
             .order_by(models.CommunicationEvent.id.desc())

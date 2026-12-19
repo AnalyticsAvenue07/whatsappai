@@ -571,7 +571,7 @@ class OnboardingWorkflow:
             .filter(
                 models.CommunicationEvent.lead_id == lead.id,
                 models.CommunicationEvent.channel == "whatsapp",
-                models.CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "template"]),
+                models.CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "WELCOME_MESSAGE", "template"]),
             )
             .all()
         )

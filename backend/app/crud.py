@@ -706,6 +706,8 @@ def get_lead_authoritative_outreach_status(db: Session, lead_id: int) -> Dict[st
     )
 
     wa_ev = next((e for e in reversed(events) if e.channel == "whatsapp" and e.message_type == "WELCOME_WHATSAPP"), None)
+    if wa_ev is None:
+        wa_ev = next((e for e in reversed(events) if e.channel == "whatsapp" and e.message_type == "WELCOME_MESSAGE"), None)
     email_ev = next((e for e in reversed(events) if e.channel == "email" and e.message_type == "WELCOME_EMAIL"), None)
     crm_ev = next((e for e in reversed(events) if e.channel == "crm_group" and e.message_type == "CRM_NOTIFICATION"), None)
 
@@ -768,6 +770,7 @@ def get_lead_authoritative_outreach_status(db: Session, lead_id: int) -> Dict[st
                 "provider_error_details": getattr(event, "provider_error_details", None),
                 "retryable": is_retryable,
                 "timestamp": event.sent_at or event.created_at,
+                "delivered_at": getattr(event, "delivered_at", None),
             }
         elif fallback_sent_flag:
             return {"status": "SENT", "sent": True, "wamid": None, "failure_reason": None, "provider_error_code": None, "retryable": True, "timestamp": None}

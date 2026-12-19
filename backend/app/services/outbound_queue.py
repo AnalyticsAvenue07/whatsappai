@@ -383,13 +383,19 @@ class OutboundQueue:
                 reason = "HISTORICAL_IMPORT"
                 summary["suppressed"] += 1
             else:
-                # 2. Check if another event of same type/channel already succeeded for this lead
+                # Check if another event of same type/channel already succeeded for this lead
+                # Treat WELCOME_WHATSAPP and legacy WELCOME_MESSAGE as one logical welcome message.
+                dup_types = (
+                    ["WELCOME_WHATSAPP", "WELCOME_MESSAGE"]
+                    if ev.message_type in ("WELCOME_WHATSAPP", "WELCOME_MESSAGE")
+                    else [ev.message_type]
+                )
                 prior_sent = (
                     db.query(CommunicationEvent)
                     .filter(
                         CommunicationEvent.lead_id == ev.lead_id,
                         CommunicationEvent.channel == ev.channel,
-                        CommunicationEvent.message_type == ev.message_type,
+                        CommunicationEvent.message_type.in_(dup_types),
                         CommunicationEvent.id != ev.id,
                         CommunicationEvent.delivery_status.in_(["SENT", "DELIVERED", "READ"]),
                     )
@@ -1051,10 +1057,12 @@ class OutboundQueue:
                 if lane == QueueLane.CUSTOMER_META:
                     canonical_meta_type = self.resolve_customer_meta_message_type(payload) or "text"
                     db_msg_type = payload.get("original_message_type") or payload.get("message_type")
-                    if not db_msg_type or db_msg_type in ("template", "text"):
-                        if payload.get("welcome_whatsapp"):
-                            db_msg_type = "WELCOME_WHATSAPP"
-                        elif payload.get("followup_type"):
+                    # Canonicalize WELCOME_MESSAGE category tag to WELCOME_WHATSAPP so we never
+                    # create duplicate logical welcome rows under two different message_type names.
+                    if payload.get("welcome_whatsapp") or db_msg_type == "WELCOME_MESSAGE":
+                        db_msg_type = "WELCOME_WHATSAPP"
+                    elif not db_msg_type or db_msg_type in ("template", "text"):
+                        if payload.get("followup_type"):
                             db_msg_type = f"{payload['followup_type']}_TEXT"
                         elif payload.get("template_name"):
                             db_msg_type = f"TEMPLATE_{str(payload.get('template_name')).upper()}"
@@ -3209,7 +3217,9 @@ class OutboundQueue:
                 message = CustomerResponseValidator.get_safe_fallback(intent_path="", user_question="")
                 payload["message"] = message
 
-        if not group_name and lead_id and (payload.get("welcome_whatsapp") or message_type == "WELCOME_WHATSAPP"):
+        # Email pending/processing must NOT dead-letter or block an independently eligible
+        # WhatsApp welcome message. Log for observability and continue to Meta dispatch.
+        if not group_name and lead_id and (payload.get("welcome_whatsapp") or message_type in ("WELCOME_WHATSAPP", "WELCOME_MESSAGE")):
             from app.database import SessionLocal as _SeqSession
             from app.services.onboarding_workflow import OnboardingWorkflow
             db_seq = _SeqSession()
@@ -3218,10 +3228,11 @@ class OutboundQueue:
                 if seq_lead is not None:
                     blocked, block_reason = OnboardingWorkflow._is_email_stage_blocking_whatsapp(db_seq, seq_lead)
                     if blocked:
-                        logger.warning(
-                            f"[{request_id}] OUTBOUND_WELCOME_WA_BLOCKED_BY_EMAIL | lead_id={lead_id} | reason={block_reason}"
+                        logger.info(
+                            f"[{request_id}] OUTBOUND_WELCOME_WA_INDEPENDENT_OF_EMAIL | "
+                            f"lead_id={lead_id} | email_stage_state={block_reason} | "
+                            f"action=proceed_if_whatsapp_eligible"
                         )
-                        raise ValueError(f"EMAIL_STAGE_BLOCKING_WHATSAPP:{block_reason}")
             finally:
                 db_seq.close()
 

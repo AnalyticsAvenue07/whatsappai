@@ -75,6 +75,7 @@ const icons = {
 
 const ITEM_CONFIG = {
   WELCOME_WHATSAPP: { label: 'Welcome WhatsApp (Template)', color: '#10b981', Icon: icons.whatsapp },
+  WELCOME_MESSAGE: { label: 'Welcome WhatsApp (Legacy Event)', color: '#10b981', Icon: icons.whatsapp },
   WELCOME_EMAIL: { label: 'Welcome Email', color: '#3b82f6', Icon: icons.email },
   CRM_NOTIFICATION: { label: 'CRM Group / Baileys', color: '#f59e0b', Icon: icons.crm },
   FOLLOW_UP: { label: 'WhatsApp Follow-Up (Text)', color: '#06b6d4', Icon: icons.whatsapp },
@@ -91,7 +92,7 @@ const ITEM_CONFIG = {
   AI_RESPONSE: { label: 'AI Response Generated', color: '#94a3b8', Icon: icons.ai },
   STATUS_CHANGED: { label: 'Status Updated', color: '#ec4899', Icon: icons.crm },
   STATUS_EMAIL_QUEUED: { label: 'Status Email Queued', color: '#06b6d4', Icon: icons.email },
-  STATUS_EMAIL_SENT: { label: 'Status Email Delivered', color: '#10b981', Icon: icons.email },
+  STATUS_EMAIL_SENT: { label: 'Status Email Sent (SMTP Accepted)', color: '#10b981', Icon: icons.email },
   CONSULTATION_REQUESTED: { label: 'Consultation Requested', color: '#f59e0b', Icon: icons.crm },
   HUMAN_HANDOFF: { label: 'Human Handoff Triggered', color: '#ef4444', Icon: icons.crm },
 };
@@ -151,10 +152,11 @@ function fmtDateTime(ts) {
   }
 }
 
-function getStatusStyle(rawStatus, providerStatus, queueState) {
+function getStatusStyle(rawStatus, providerStatus, queueState, channel, deliveredAt) {
   const status = (rawStatus || '').toUpperCase();
   const prov = (providerStatus || '').toLowerCase();
   const qState = (queueState || '').toUpperCase();
+  const isEmail = String(channel || '').toLowerCase() === 'email';
 
   if (prov === 'read' || status === 'READ') {
     return {
@@ -173,11 +175,12 @@ function getStatusStyle(rawStatus, providerStatus, queueState) {
     };
   }
   if (prov === 'accepted' || ['SENT', 'ACCEPTED', 'COMPLETED'].includes(status)) {
+    const isUnconfirmedEmail = isEmail && !deliveredAt && status === 'SENT';
     return {
       bg: 'rgba(16, 185, 129, 0.12)',
       color: '#34d399',
       border: 'rgba(16, 185, 129, 0.3)',
-      label: 'Sent',
+      label: isUnconfirmedEmail ? 'Sent (SMTP Accepted)' : 'Sent',
     };
   }
   if (['FAILED', 'DEAD_LETTER'].includes(status)) {
@@ -525,7 +528,9 @@ function OutreachBadge({ statusInfo, fallbackSent, label, onResend, resending, o
     ? 'STALE (NOT IN QUEUE)'
     : (status === 'QUEUED' && (queueState === 'LIVE_QUEUED' || queueState === 'LIVE_DURABLE_QUEUE'))
       ? 'QUEUED (WAITING)'
-      : status;
+      : (label === 'Welcome Email' && status === 'SENT' && !statusInfo?.delivered_at)
+        ? 'SENT (SMTP ACCEPTED)'
+        : status;
   
   let icon = <HourglassEmptyIcon sx={{ fontSize: '14px !important' }} />;
   let bgColor = 'rgba(255,255,255,0.05)';
@@ -625,7 +630,19 @@ function WhyButton({ errorCode, nextRetryAt, secondsRemaining }) {
     "If the candidate replies or messages first on WhatsApp, Meta immediately opens the 24-hour customer service window, and messaging will work immediately.",
   ];
 
-  if (codeNum === 131026) {
+  if (codeNum === 130472) {
+    dialogTitle = "Recipient Experiment Restriction (Meta Error 130472)";
+    badgeTitle = "🧪 Phone Number Part of a Meta Experiment (Error 130472)";
+    badgeColor = colors.warning.main;
+    badgeBg = 'rgba(245, 158, 11, 0.12)';
+    badgeBorder = 'rgba(245, 158, 11, 0.3)';
+    descriptionText = "Meta reported that this recipient's phone number is part of a Meta experiment and cannot receive this marketing template message.";
+    detailText = "Automated retries are blocked for this restriction to avoid degrading account quality. This is a Meta-side recipient restriction, not a CRM bug.";
+    operatorTips = [
+      "Do not blindly retry sending this template to this number.",
+      "Follow up via Welcome Email or phone call instead.",
+    ];
+  } else if (codeNum === 131026) {
     dialogTitle = "Recipient Phone Number Not on WhatsApp (Error 131026)";
     badgeTitle = "🚫 Number Not Registered on WhatsApp (Error 131026)";
     badgeColor = colors.error.light;
@@ -731,7 +748,7 @@ function TimelineItem({ item, onClick }) {
   const itemType = item.item_type || 'AI_RESPONSE';
   const cfg = ITEM_CONFIG[itemType] || { label: itemType, color: colors.textMuted, Icon: icons.ai };
   const Icon = cfg.Icon || icons.ai;
-  const stStyle = getStatusStyle(item.delivery_status, item.provider_status, item.queue_state);
+  const stStyle = getStatusStyle(item.delivery_status, item.provider_status, item.queue_state, item.channel, item.delivered_at);
 
   return (
     <Box sx={{ display: 'flex', gap: 2, py: 1.5, position: 'relative' }}>
@@ -892,7 +909,7 @@ function MessageDetailModal({ item, open, onClose, lead, onResend, resending, on
   if (!item) return null;
   const itemType = item.item_type || 'MESSAGE';
   const cfg = ITEM_CONFIG[itemType] || { label: itemType, color: colors.textMuted };
-  const stStyle = getStatusStyle(item.delivery_status, item.provider_status, item.queue_state);
+  const stStyle = getStatusStyle(item.delivery_status, item.provider_status, item.queue_state, item.channel, item.delivered_at);
 
   const handleCopy = () => {
     if (item.message) {
@@ -984,7 +1001,7 @@ function MessageDetailModal({ item, open, onClose, lead, onResend, resending, on
               </Typography>
               {item.sent_at && (
                 <Typography variant="caption" sx={{ color: colors.textSecondary, display: 'block' }}>
-                  Sent / Accepted: {fmtDateTime(item.sent_at)}
+                  {item.channel === 'email' && !item.delivered_at ? 'Sent (SMTP Accepted — Delivery Unconfirmed)' : 'Sent / Accepted'}: {fmtDateTime(item.sent_at)}
                 </Typography>
               )}
               {item.delivered_at && (

@@ -998,20 +998,31 @@ def audit_historical_failed_greetings(db: Session) -> Dict[str, Any]:
             metrics["details"].append({"event_id": ev.id, "lead_id": lead_id, "category": "invalid_data", "reason": "invalid_phone"})
             continue
 
-        # Check 131049 cooldown
+        # Check 130472 / recipient experiment restriction (never automatically retry)
+        err_combined = f"{ev.provider_error_message or ''} {ev.failure_reason or ''}".lower()
+        if ev.provider_error_code == 130472 or "part of an experiment" in err_combined:
+            metrics["permanent_error"] += 1
+            metrics["details"].append({"event_id": ev.id, "lead_id": lead_id, "category": "permanent_error", "code": ev.provider_error_code or 130472, "reason": "recipient_experiment_restricted"})
+            continue
+
+        # Check 131049 healthy ecosystem restriction (never blindly auto-retry)
         if ev.provider_error_code == 131049 or getattr(lead, "provider_retry_blocked", False):
             next_retry = getattr(lead, "next_retry_at", None)
-            if next_retry:
-                if next_retry.tzinfo is None:
-                    next_retry = next_retry.replace(tzinfo=timezone.utc)
-                if now_utc < next_retry:
-                    metrics["cooldown_131049"] += 1
-                    metrics["details"].append({"event_id": ev.id, "lead_id": lead_id, "category": "cooldown_131049", "next_retry_at": next_retry.isoformat()})
-                    continue
+            if next_retry and next_retry.tzinfo is None:
+                next_retry = next_retry.replace(tzinfo=timezone.utc)
+            metrics["cooldown_131049"] += 1
+            metrics["details"].append({
+                "event_id": ev.id,
+                "lead_id": lead_id,
+                "category": "cooldown_131049",
+                "next_retry_at": next_retry.isoformat() if next_retry else None,
+                "reason": "healthy_ecosystem_restriction_no_auto_retry",
+            })
+            continue
 
         # Check permanent provider error (131026, 131030, etc.)
         cls_res = MetaErrorClassifier.classify(ev.provider_error_code, ev.provider_error_message or ev.failure_reason or "")
-        if not cls_res.is_retryable and cls_res.code != 131049:
+        if not cls_res.is_retryable:
             metrics["permanent_error"] += 1
             metrics["details"].append({"event_id": ev.id, "lead_id": lead_id, "category": "permanent_error", "code": cls_res.code})
             continue

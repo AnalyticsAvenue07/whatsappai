@@ -429,7 +429,7 @@ class OutboundPolicyManager:
                                 if inbound_msg_id and inbound_msg_id != "unknown":
                                     query = query.filter(models.CommunicationEvent.message_version == inbound_msg_id)
                             elif category == MessageCategory.WELCOME_MESSAGE:
-                                query = query.filter(models.CommunicationEvent.message_type == "WELCOME_WHATSAPP")
+                                query = query.filter(models.CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "WELCOME_MESSAGE"]))
                             elif category == MessageCategory.CAMPAIGN:
                                 is_pres = bool(re.search(r"pres(?:entation)?_sched|pres_step|aa_pres", resolved_idemp_key, re.IGNORECASE))
                                 is_fee = bool(re.search(r"fee_pending|aa_fee", resolved_idemp_key, re.IGNORECASE))
@@ -565,7 +565,7 @@ class OutboundPolicyManager:
                                 if inbound_msg_id and inbound_msg_id != "unknown":
                                     query = query.filter(models.CommunicationEvent.message_version == inbound_msg_id)
                             elif category == MessageCategory.WELCOME_MESSAGE:
-                                query = query.filter(models.CommunicationEvent.message_type == "WELCOME_WHATSAPP")
+                                query = query.filter(models.CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "WELCOME_MESSAGE"]))
                             elif category == MessageCategory.CAMPAIGN:
                                 is_pres = bool(re.search(r"pres(?:entation)?_sched|pres_step|aa_pres", resolved_idemp_key, re.IGNORECASE))
                                 is_fee = bool(re.search(r"fee_pending|aa_fee", resolved_idemp_key, re.IGNORECASE))

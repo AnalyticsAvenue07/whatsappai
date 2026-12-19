@@ -892,7 +892,7 @@ class LeadCommunicationQueueService:
                             comm_block = db.query(models.CommunicationEvent).filter(
                                 models.CommunicationEvent.lead_id == lead_id,
                                 models.CommunicationEvent.channel == "whatsapp",
-                                models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
+                                models.CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "WELCOME_MESSAGE", "template"]),
                             ).order_by(models.CommunicationEvent.created_at.desc()).first()
                             if comm_block and comm_block.delivery_status not in ("SENT", "DELIVERED", "READ"):
                                 comm_block.delivery_status = "BLOCKED"

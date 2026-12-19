@@ -55,7 +55,12 @@ META_ERROR_CODE_MAP: Dict[int, Tuple[ProviderErrorCategory, bool, str]] = {
     131049: (
         ProviderErrorCategory.RECIPIENT_SPECIFIC,
         False,
-        "Message Undeliverable: Recipient has opted out, blocked business, or strict privacy settings prevent delivery",
+        "Healthy ecosystem engagement restriction: Meta limited delivery to maintain healthy ecosystem engagement (do not blindly retry)",
+    ),
+    130472: (
+        ProviderErrorCategory.RECIPIENT_SPECIFIC,
+        False,
+        "Recipient Experiment Restriction: Recipient phone number is part of a Meta experiment and cannot receive this message (do not automatically retry)",
     ),
     133010: (
         ProviderErrorCategory.RECIPIENT_SPECIFIC,
@@ -223,6 +228,28 @@ class MetaErrorClassifier:
             )
 
         # 2. Text-based semantic fallback inference
+        if any(k in combined_text for k in ["part of an experiment", "user's number is part of an experiment", "recipient phone number part of an experiment"]):
+            return ProviderErrorClassification(
+                category=ProviderErrorCategory.RECIPIENT_SPECIFIC,
+                is_retryable=False,
+                code=int_code or 130472,
+                title=title_str or "Recipient Experiment Restriction",
+                message=msg_str or "Recipient phone number is part of a Meta experiment",
+                details=det_str,
+                user_friendly_summary=f"Recipient phone number is part of an experiment (Meta {int_code or 130472}): {det_str or msg_str}".strip(),
+            )
+
+        if any(k in combined_text for k in ["healthy ecosystem", "ecosystem engagement"]):
+            return ProviderErrorClassification(
+                category=ProviderErrorCategory.RECIPIENT_SPECIFIC,
+                is_retryable=False,
+                code=int_code or 131049,
+                title=title_str or "Healthy Ecosystem Restriction",
+                message=msg_str or "Healthy ecosystem engagement restriction (Meta 131049)",
+                details=det_str,
+                user_friendly_summary=f"Healthy ecosystem engagement restriction (Meta {int_code or 131049}): {det_str or msg_str}".strip(),
+            )
+
         if any(k in combined_text for k in ["not on whatsapp", "undeliverable", "not registered", "unreachable"]):
             return ProviderErrorClassification(
                 category=ProviderErrorCategory.RECIPIENT_SPECIFIC,
