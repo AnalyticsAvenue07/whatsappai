@@ -286,6 +286,311 @@ _SOURCE_MAP: Dict[str, str] = {
 }
 
 
+# Canonical normalized lead source values (Phase 2)
+CANONICAL_LEAD_SOURCES = ("FACEBOOK", "INSTAGRAM", "MANUAL", "WEBSITE", "OTHER", "UNKNOWN")
+
+
+def _extract_nested_value(containers: List[Dict], *keys: str):
+    """Return the first non-empty value found across ordered dict containers."""
+    for container in containers:
+        if not isinstance(container, dict):
+            continue
+        for key in keys:
+            if key in container and container[key] is not None:
+                val = container[key]
+                if isinstance(val, str):
+                    if val.strip():
+                        return val.strip()
+                else:
+                    return val
+    return None
+
+
+def _parse_iso_timestamp_safe(val) -> Optional[str]:
+    """Parse Unix seconds/ms or ISO string into UTC ISO-8601 string without inventing one."""
+    from datetime import datetime, timezone
+    if val is None or val == "":
+        return None
+    if isinstance(val, datetime):
+        dt = val if val.tzinfo else val.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
+    if isinstance(val, (int, float)):
+        try:
+            sec = val / 1000.0 if val > 1e12 else float(val)
+            return datetime.fromtimestamp(sec, tz=timezone.utc).isoformat()
+        except Exception:
+            return None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            return datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(timezone.utc).isoformat()
+        except Exception:
+            return None
+    return None
+
+
+def normalize_lead_source(raw_source: Optional[str], raw_payload: Optional[Dict] = None) -> str:
+    """
+    Normalize a raw lead source string (and optional payload metadata) into one of:
+      FACEBOOK | INSTAGRAM | MANUAL | WEBSITE | OTHER | UNKNOWN
+    """
+    candidates: List[str] = []
+    if raw_source and str(raw_source).strip():
+        candidates.append(str(raw_source).strip())
+
+    if isinstance(raw_payload, dict):
+        fields = raw_payload.get("fields") if isinstance(raw_payload.get("fields"), dict) else {}
+        for c in (fields, raw_payload):
+            for key in ("platform", "source", "lead_source", "leadSource", "utm_source", "channel", "origin"):
+                v = c.get(key)
+                if v and str(v).strip():
+                    candidates.append(str(v).strip())
+        # Detect Facebook/Instagram leadgen metadata if source text is generic/missing
+        has_fb_meta = any(
+            (fields.get(k) or raw_payload.get(k))
+            for k in ("fb_campaign_id", "facebook_campaign_id", "fb_ad_id", "facebook_ad_id", "fb_form_id", "facebook_form_id", "leadgen_form_id")
+        )
+    else:
+        has_fb_meta = False
+
+    for cand in candidates:
+        low = cand.lower()
+        # Check Instagram first (some strings say "meta instagram" or "ig_lead")
+        if any(tok in low for tok in ("instagram", "ig ", "ig_", "ig-", "insta")) or low == "ig":
+            return "INSTAGRAM"
+        if any(tok in low for tok in ("facebook", "fb ", "fb_", "fb-", "meta lead", "fb_lead", "lead_ads", "leadgen")) or low == "fb":
+            return "FACEBOOK"
+        if any(tok in low for tok in ("manual", "admin entry", "admin_entry", "walk-in", "walk in", "added by")):
+            return "MANUAL"
+        if any(tok in low for tok in ("website", "web form", "web_form", "landing page", "landing_page", "web_lead", "portal")) or low == "web":
+            return "WEBSITE"
+
+    if has_fb_meta:
+        return "FACEBOOK"
+
+    # Generic CRM/sync placeholders with no actual channel provenance
+    if not candidates:
+        return "UNKNOWN"
+    meaningful = [
+        c for c in candidates
+        if c.lower() not in ("unknown", "n/a", "na", "none", "-", "telecrm", "tele crm", "crm")
+    ]
+    if not meaningful:
+        return "UNKNOWN"
+    return "OTHER"
+
+
+def extract_source_and_permission_metadata(
+    raw_source: Optional[str],
+    raw_payload: Optional[Dict] = None,
+) -> Dict:
+    """
+    Extract normalized source, Meta/Facebook IDs, source timestamp, and
+    communication permission evidence verbatim from a TeleCRM/manual payload.
+
+    Invariants:
+      - Never infers permission from phone number or email address presence.
+      - Distinguishes an enquiry submission (ENQUIRY_ONLY) from an explicit
+        agreement to receive subsequent communications (EXPLICIT_AGREEMENT).
+      - Never fabricates timestamps, sources, or permission texts.
+    """
+    payload = raw_payload if isinstance(raw_payload, dict) else {}
+    if isinstance(payload.get("raw_payload"), dict) and "fields" not in payload and "consent" not in payload:
+        payload = payload["raw_payload"]
+
+    fields = payload.get("fields") if isinstance(payload.get("fields"), dict) else {}
+    form_data = payload.get("form_data") if isinstance(payload.get("form_data"), dict) else {}
+    meta_block = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+    fb_block = payload.get("facebook") if isinstance(payload.get("facebook"), dict) else {}
+    containers = [fields, form_data, meta_block, fb_block, payload]
+
+    source_norm = normalize_lead_source(raw_source, payload)
+
+    fb_campaign_id = _extract_nested_value(
+        containers, "fb_campaign_id", "facebook_campaign_id", "meta_campaign_id", "campaign_id", "utm_campaign_id", "ad_campaign_id"
+    )
+    fb_ad_id = _extract_nested_value(
+        containers, "fb_ad_id", "facebook_ad_id", "meta_ad_id", "ad_id", "adset_id"
+    )
+    fb_form_id = _extract_nested_value(
+        containers, "fb_form_id", "facebook_form_id", "meta_form_id", "leadgen_form_id", "form_id"
+    )
+    ts_raw = _extract_nested_value(
+        containers,
+        "source_timestamp", "leadgen_created_time", "form_submitted_at", "created_time",
+        "submitted_at", "created_on", "createdAt", "created_at", "createDate",
+    )
+    source_timestamp = _parse_iso_timestamp_safe(ts_raw)
+
+    # Preserve permission evidence verbatim without fabricating consent
+    nested_consent = payload.get("consent") if isinstance(payload.get("consent"), dict) else {}
+    evidence: Dict = {
+        "lead_source": source_norm,
+        "original_source": (raw_source or "").strip() or None,
+        "fb_campaign_id": str(fb_campaign_id).strip() if fb_campaign_id is not None else None,
+        "fb_ad_id": str(fb_ad_id).strip() if fb_ad_id is not None else None,
+        "fb_form_id": str(fb_form_id).strip() if fb_form_id is not None else None,
+        "source_timestamp": source_timestamp,
+        "channels": {},
+        "raw_form_questions": [],
+        "enquiry_submitted": False,
+    }
+
+    # Inspect FB/IG field_data / form_fields arrays for exact question text & selection
+    form_fields_list = (
+        payload.get("field_data")
+        or fields.get("field_data")
+        or form_data.get("field_data")
+        or payload.get("form_fields")
+        or fields.get("form_fields")
+        or []
+    )
+    affirmative_tokens = {"true", "yes", "1", "opted_in", "granted", "consented", "approved", "agree", "agreed", "checked"}
+    negative_tokens = {"false", "no", "0", "opted_out", "denied", "unsubscribed", "revoked", "disagree", "declined"}
+    permission_keywords = ("consent", "opt_in", "opt-in", "optin", "permission", "agree", "receive", "updates", "whatsapp", "email", "contact me", "subscribe")
+    enquiry_only_keywords = ("enquiry", "inquiry", "submit", "interested", "request info", "callback", "brochure", "demo", "course")
+
+    if isinstance(form_fields_list, list):
+        for entry in form_fields_list:
+            if not isinstance(entry, dict):
+                continue
+            q_name = str(entry.get("name") or entry.get("question") or entry.get("label") or entry.get("key") or "").strip()
+            q_text = str(entry.get("permission_text") or entry.get("text") or entry.get("question") or entry.get("label") or q_name).strip()
+            raw_vals = entry.get("values")
+            if isinstance(raw_vals, list):
+                selection = ", ".join(str(v) for v in raw_vals if v is not None).strip()
+            else:
+                selection = str(entry.get("value") if entry.get("value") is not None else entry.get("selection") or "").strip()
+            if not q_name and not q_text:
+                continue
+            q_low = f"{q_name} {q_text}".lower()
+            sel_low = selection.lower()
+            if any(k in q_low for k in permission_keywords):
+                if sel_low in affirmative_tokens:
+                    cls_tag = "EXPLICIT_AGREEMENT"
+                elif sel_low in negative_tokens:
+                    cls_tag = "DENIED"
+                else:
+                    cls_tag = "AMBIGUOUS"
+            elif any(k in q_low for k in enquiry_only_keywords):
+                cls_tag = "ENQUIRY_ONLY"
+                evidence["enquiry_submitted"] = True
+            else:
+                cls_tag = "FORM_FIELD"
+            evidence["raw_form_questions"].append({
+                "name": q_name,
+                "permission_text": q_text,
+                "selection": selection,
+                "classification": cls_tag,
+                "source": _extract_nested_value(containers, "consent_source", "opt_in_source") or (
+                    f"facebook_form:{fb_form_id}" if (fb_form_id and source_norm in ("FACEBOOK", "INSTAGRAM")) else None
+                ),
+                "timestamp": _parse_iso_timestamp_safe(
+                    entry.get("timestamp") or _extract_nested_value(containers, "consent_timestamp", "opt_in_timestamp", "source_timestamp")
+                ),
+            })
+
+    # Per-channel evidence summary (strictly factual, no inference)
+    for ch in ("email", "whatsapp"):
+        ch_aliases = [ch] + (["wa"] if ch == "whatsapp" else [])
+        ch_nested = nested_consent.get(ch)
+        ch_granted_raw = None
+        ch_text = None
+        ch_src = None
+        ch_ts = None
+        ch_ref = None
+        if isinstance(ch_nested, dict):
+            ch_granted_raw = ch_nested.get("granted", ch_nested.get("opt_in", ch_nested.get("status")))
+            ch_text = ch_nested.get("permission_text") or ch_nested.get("consent_text") or ch_nested.get("disclaimer_text")
+            ch_src = ch_nested.get("source") or ch_nested.get("consent_source")
+            ch_ts = ch_nested.get("timestamp") or ch_nested.get("at") or ch_nested.get("consent_timestamp")
+            ch_ref = (
+                ch_nested.get("evidence_reference")
+                or ch_nested.get("evidence_ref")
+                or ch_nested.get("proof_id")
+                or ch_nested.get("consent_id")
+                or ch_nested.get("form_submission_id")
+            )
+        elif ch_nested is not None:
+            ch_granted_raw = ch_nested
+
+        if ch_granted_raw is None:
+            key_names = (
+                ("email_consent", "email_opt_in", "email_optin", "opt_in_email", "marketing_email_consent", "consent_email", "email_marketing_consent", "newsletter_consent")
+                if ch == "email"
+                else ("whatsapp_consent", "whatsapp_opt_in", "whatsapp_optin", "opt_in_whatsapp", "wa_consent", "wa_opt_in", "wa_optin", "marketing_whatsapp_consent", "consent_whatsapp", "whatsapp_marketing_consent")
+            )
+            ch_granted_raw = _extract_nested_value(containers, *key_names)
+        if not ch_text:
+            ch_text = _extract_nested_value(
+                containers,
+                *(f"{p}_{s}" for p in ch_aliases for s in ("permission_text", "consent_text", "disclaimer_text")),
+                "permission_text", "consent_text", "disclaimer_text",
+            )
+        if not ch_src:
+            ch_src = _extract_nested_value(
+                containers,
+                *(f"{p}_consent_source" for p in ch_aliases),
+                "consent_source", "opt_in_source",
+            )
+        if not ch_ts:
+            ch_ts = _extract_nested_value(
+                containers,
+                *(f"{p}_{s}" for p in ch_aliases for s in ("consent_timestamp", "consent_at")),
+                "consent_timestamp", "consent_at", "opt_in_timestamp",
+            )
+        if not ch_ref:
+            ch_ref = _extract_nested_value(
+                containers,
+                *(f"{p}_{s}" for p in ch_aliases for s in ("consent_evidence_reference", "consent_evidence_ref", "evidence_reference", "evidence_ref")),
+                "consent_evidence_reference", "consent_evidence_ref", "evidence_reference", "evidence_ref",
+            )
+
+        ch_ts_iso = _parse_iso_timestamp_safe(ch_ts)
+        sel_str = str(ch_granted_raw).strip().lower() if ch_granted_raw is not None else None
+        if isinstance(ch_granted_raw, bool):
+            sel_bool = ch_granted_raw
+        elif sel_str in affirmative_tokens:
+            sel_bool = True
+        elif sel_str in negative_tokens:
+            sel_bool = False
+        else:
+            sel_bool = None
+
+        if sel_bool is True and ch_src and ch_ts_iso:
+            classification = "EXPLICIT_AGREEMENT"
+        elif sel_bool is True:
+            classification = "INCOMPLETE_PROVENANCE"
+        elif sel_bool is False:
+            classification = "DENIED"
+        elif evidence["enquiry_submitted"]:
+            classification = "ENQUIRY_ONLY"
+        elif ch_granted_raw is not None:
+            classification = "AMBIGUOUS"
+        else:
+            classification = "MISSING"
+
+        evidence["channels"][ch] = {
+            "selection": ch_granted_raw if ch_granted_raw is None or isinstance(ch_granted_raw, (bool, int, float, str)) else str(ch_granted_raw),
+            "permission_text": str(ch_text).strip() if ch_text else None,
+            "source": str(ch_src).strip() if ch_src else None,
+            "timestamp": ch_ts_iso,
+            "evidence_ref": str(ch_ref).strip() if ch_ref else None,
+            "classification": classification,
+        }
+
+    return {
+        "source_normalized": source_norm,
+        "fb_campaign_id": evidence["fb_campaign_id"],
+        "fb_ad_id": evidence["fb_ad_id"],
+        "fb_form_id": evidence["fb_form_id"],
+        "source_timestamp": source_timestamp,
+        "permission_evidence": evidence,
+    }
+
+
 def get_source_label(raw: Optional[str]) -> str:
     """
     Return a human-readable, canonical source label.

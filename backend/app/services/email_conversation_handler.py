@@ -284,10 +284,10 @@ class EmailConversationHandler:
             if is_email_optout:
                 try:
                     from app.services.consent_service import ConsentService
-                    ConsentService.record_opt_out(
+                    ConsentService.record_channel_unsubscribe(
                         db,
                         lead.id,
-                        opt_out_type="marketing",
+                        "email",
                         reason="candidate_email_unsubscribe",
                     )
                 except Exception as opt_exc:
@@ -314,12 +314,11 @@ class EmailConversationHandler:
                 try:
                     from app.services.followup_scheduler import FollowupScheduler
                     from app.services.onboarding_workflow import OnboardingWorkflow
-                    FollowupScheduler.cancel_initial_followups(db, lead.id, reason="candidate_opted_out")
-                    FollowupScheduler.cancel_post_conversation_followups(db, lead.id, reason="candidate_opted_out")
-                    FollowupScheduler.cancel_memory_followup(db, lead.id, reason="candidate_opted_out")
-                    crud.cancel_all_lead_followup_sequences(db, lead.id, reason="candidate_opted_out")
-                    OnboardingWorkflow.on_followups_stopped_or_completed(
-                        db, lead, reason="candidate_opted_out", channel="email", request_id=request_id
+                    crud.cancel_lead_followups(
+                        db,
+                        lead.id,
+                        followup_types=["STATUS_EMAIL", "STATUS_EMAIL_FOLLOWUP"],
+                        reason="candidate_email_unsubscribe",
                     )
                     db.commit()
                 except Exception:

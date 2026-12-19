@@ -14,6 +14,13 @@ class Lead(Base):
     email = Column(String)
     status = Column(String)
     source = Column(String)
+    # ── Source-Aware Lead Ingestion & Permission Evidence Metadata ──────────
+    source_normalized = Column(String(32), default="UNKNOWN", server_default="UNKNOWN", nullable=True, index=True)
+    fb_campaign_id = Column(String(128), nullable=True, index=True)
+    fb_ad_id = Column(String(128), nullable=True)
+    fb_form_id = Column(String(128), nullable=True)
+    source_timestamp = Column(DateTime(timezone=True), nullable=True)
+    permission_evidence = Column(JSON, nullable=True)
     data = Column(JSON)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
@@ -55,6 +62,10 @@ class Lead(Base):
     migrated_to_meta_api     = Column(Boolean, default=True, nullable=False, server_default="true")
     opted_out                = Column(Boolean, default=False, nullable=False, server_default="false")
     opted_out_at             = Column(DateTime(timezone=True), nullable=True)
+    email_opted_out          = Column(Boolean, default=False, nullable=False, server_default="false")
+    email_opted_out_at       = Column(DateTime(timezone=True), nullable=True)
+    whatsapp_opted_out       = Column(Boolean, default=False, nullable=False, server_default="false")
+    whatsapp_opted_out_at    = Column(DateTime(timezone=True), nullable=True)
 
 
     # ── Admissions AI Agent — Reply-Gate & Conversation Tracking ──────────

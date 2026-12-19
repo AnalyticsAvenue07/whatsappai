@@ -457,6 +457,22 @@ class HistoricalTeleCRMCampaignService:
                 consent_timestamp=_parse_optional_timestamp(getattr(lead, "marketing_opted_out_at", None)),
                 exclusion_reason="MARKETING_OPTED_OUT",
             )
+        if channel == "email" and getattr(lead, "email_opted_out", False):
+            return ConsentEvaluation(
+                channel=channel,
+                status="OPTED_OUT",
+                granted=False,
+                consent_timestamp=_parse_optional_timestamp(getattr(lead, "email_opted_out_at", None)),
+                exclusion_reason="EMAIL_UNSUBSCRIBED",
+            )
+        if channel == "whatsapp" and getattr(lead, "whatsapp_opted_out", False):
+            return ConsentEvaluation(
+                channel=channel,
+                status="OPTED_OUT",
+                granted=False,
+                consent_timestamp=_parse_optional_timestamp(getattr(lead, "whatsapp_opted_out_at", None)),
+                exclusion_reason="WHATSAPP_OPTED_OUT",
+            )
 
         # 2. Explicit LeadConsentRecord in DB
         if db is not None and getattr(lead, "id", None) is not None:

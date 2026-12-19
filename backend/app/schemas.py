@@ -9,6 +9,12 @@ class LeadBase(BaseModel):
     email: Optional[str] = None
     status: Optional[str] = None
     source: Optional[str] = None
+    source_normalized: Optional[str] = None
+    fb_campaign_id: Optional[str] = None
+    fb_ad_id: Optional[str] = None
+    fb_form_id: Optional[str] = None
+    source_timestamp: Optional[datetime] = None
+    permission_evidence: Optional[Dict[str, Any]] = None
     data: Optional[Dict[str, Any]] = None
 
 class LeadCreate(LeadBase):

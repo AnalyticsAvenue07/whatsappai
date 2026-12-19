@@ -390,6 +390,18 @@ class ConsentService:
             "wa_consent_at",
             "whatsapp_revoked_at",
             "wa_revoked_at",
+            "permission_text",
+            "consent_text",
+            "disclaimer_text",
+            "email_permission_text",
+            "whatsapp_permission_text",
+            "wa_permission_text",
+            "field_data",
+            "form_fields",
+            "fb_campaign_id",
+            "fb_ad_id",
+            "fb_form_id",
+            "source_timestamp",
         }
 
         for k in consent_top_keys:
@@ -487,8 +499,17 @@ class ConsentService:
         )
         return {
             "lead_id": lead.id,
+            "source_normalized": getattr(lead, "source_normalized", None) or "UNKNOWN",
+            "original_source": getattr(lead, "source", None),
+            "fb_campaign_id": getattr(lead, "fb_campaign_id", None),
+            "fb_ad_id": getattr(lead, "fb_ad_id", None),
+            "fb_form_id": getattr(lead, "fb_form_id", None),
+            "source_timestamp": _parse_optional_timestamp(getattr(lead, "source_timestamp", None)),
+            "permission_evidence": getattr(lead, "permission_evidence", None),
             "opted_out": bool(getattr(lead, "opted_out", False)),
             "marketing_opted_out": bool(getattr(lead, "marketing_opted_out", False)),
+            "email_opted_out": bool(getattr(lead, "email_opted_out", False)),
+            "whatsapp_opted_out": bool(getattr(lead, "whatsapp_opted_out", False)),
             "email": _ch_info("email"),
             "whatsapp": _ch_info("whatsapp"),
             "capture_link_available": active_token is not None,
@@ -861,6 +882,65 @@ class ConsentService:
 
         db.commit()
         return {"lead_id": lead_id, "channel": channel or "all", "records_revoked": updated, "reason": reason}
+
+    @classmethod
+    def record_channel_unsubscribe(
+        cls,
+        db: Session,
+        lead_id: int,
+        channel: str,
+        *,
+        reason: str = "channel_unsubscribe",
+        suppress_pending_queues: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Record an independent channel-specific unsubscribe/opt-out (email OR whatsapp)
+        without affecting the other channel's eligibility or destroying historical consent rows.
+        """
+        norm_ch = str(channel or "").strip().lower()
+        if norm_ch not in ("email", "whatsapp"):
+            raise ValueError(f"Unsupported channel for unsubscribe: {channel}")
+
+        now_utc = datetime.now(tz=timezone.utc)
+        lead = crud.get_lead(db, lead_id)
+        if not lead:
+            raise ValueError(f"Lead {lead_id} not found")
+
+        if norm_ch == "email":
+            lead.email_opted_out = True
+            lead.email_opted_out_at = now_utc
+        else:
+            lead.whatsapp_opted_out = True
+            lead.whatsapp_opted_out_at = now_utc
+
+        db.add(
+            models.AuditLog(
+                event_type="CHANNEL_UNSUBSCRIBED",
+                lead_id=lead_id,
+                phone=getattr(lead, "phone", None),
+                details={
+                    "channel": norm_ch,
+                    "reason": reason,
+                    "unsubscribed_at": now_utc.isoformat(),
+                },
+                severity="warning",
+            )
+        )
+        rev = cls.revoke_consent(
+            db,
+            lead_id,
+            channel=norm_ch,
+            reason=reason,
+            suppress_pending_queues=suppress_pending_queues,
+        )
+        return {
+            "lead_id": lead_id,
+            "channel": norm_ch,
+            "email_opted_out": bool(getattr(lead, "email_opted_out", False)),
+            "whatsapp_opted_out": bool(getattr(lead, "whatsapp_opted_out", False)),
+            "records_revoked": rev.get("records_revoked", 0),
+            "reason": reason,
+        }
 
     @classmethod
     def record_opt_out(
@@ -1639,6 +1719,22 @@ def evaluate_lead_consent(
                 status="OPTED_OUT",
                 reason="marketing_opt_out",
                 consent_timestamp=_parse_optional_timestamp(getattr(lead, "marketing_opted_out_at", None)),
+            )
+        if norm_channel == "email" and getattr(lead, "email_opted_out", False):
+            return ConsentDecision(
+                allowed=False,
+                channel=norm_channel,
+                status="OPTED_OUT",
+                reason="email_unsubscribed",
+                consent_timestamp=_parse_optional_timestamp(getattr(lead, "email_opted_out_at", None)),
+            )
+        if norm_channel == "whatsapp" and getattr(lead, "whatsapp_opted_out", False):
+            return ConsentDecision(
+                allowed=False,
+                channel=norm_channel,
+                status="OPTED_OUT",
+                reason="whatsapp_opted_out",
+                consent_timestamp=_parse_optional_timestamp(getattr(lead, "whatsapp_opted_out_at", None)),
             )
 
         if active_db is None:

@@ -9,7 +9,7 @@ logger = logging.getLogger(__name__)
 
 
 def create_lead(db: Session, lead: schemas.LeadCreate):
-    from app.utils.comm_utils import normalize_phone
+    from app.utils.comm_utils import normalize_phone, extract_source_and_permission_metadata
     lead_dict = lead.dict()
     now = datetime.now(timezone.utc)
     if not lead_dict.get("first_seen_at"):
@@ -22,6 +22,25 @@ def create_lead(db: Session, lead: schemas.LeadCreate):
         lead_dict["email_status"] = "NOT_CREATED"
     if not lead_dict.get("whatsapp_status"):
         lead_dict["whatsapp_status"] = "NOT_CREATED"
+    src_meta = extract_source_and_permission_metadata(
+        lead_dict.get("source"),
+        lead_dict.get("data") if isinstance(lead_dict.get("data"), dict) else {},
+    )
+    if not lead_dict.get("source_normalized"):
+        lead_dict["source_normalized"] = src_meta.get("source_normalized") or "UNKNOWN"
+    if not lead_dict.get("fb_campaign_id") and src_meta.get("fb_campaign_id"):
+        lead_dict["fb_campaign_id"] = src_meta["fb_campaign_id"]
+    if not lead_dict.get("fb_ad_id") and src_meta.get("fb_ad_id"):
+        lead_dict["fb_ad_id"] = src_meta["fb_ad_id"]
+    if not lead_dict.get("fb_form_id") and src_meta.get("fb_form_id"):
+        lead_dict["fb_form_id"] = src_meta["fb_form_id"]
+    if not lead_dict.get("source_timestamp") and src_meta.get("source_timestamp"):
+        try:
+            lead_dict["source_timestamp"] = datetime.fromisoformat(str(src_meta["source_timestamp"]).replace("Z", "+00:00"))
+        except Exception:
+            pass
+    if not lead_dict.get("permission_evidence"):
+        lead_dict["permission_evidence"] = src_meta.get("permission_evidence")
     db_lead = models.Lead(**lead_dict)
     db.add(db_lead)
     db.commit()
@@ -43,7 +62,7 @@ def create_historical_lead(db: Session, lead: schemas.LeadCreate):
     Create a lead imported during Initial TeleCRM Sync.
     Sets historical_import=True and communication_pending=False to bypass automated greetings.
     """
-    from app.utils.comm_utils import normalize_phone
+    from app.utils.comm_utils import normalize_phone, extract_source_and_permission_metadata
     lead_dict = lead.dict()
     now = datetime.now(timezone.utc)
     if not lead_dict.get("first_seen_at"):
@@ -52,6 +71,25 @@ def create_historical_lead(db: Session, lead: schemas.LeadCreate):
         lead_dict["last_seen_at"] = now
     if lead_dict.get("phone"):
         lead_dict["phone"] = normalize_phone(lead_dict["phone"])
+    src_meta = extract_source_and_permission_metadata(
+        lead_dict.get("source"),
+        lead_dict.get("data") if isinstance(lead_dict.get("data"), dict) else {},
+    )
+    if not lead_dict.get("source_normalized"):
+        lead_dict["source_normalized"] = src_meta.get("source_normalized") or "UNKNOWN"
+    if not lead_dict.get("fb_campaign_id") and src_meta.get("fb_campaign_id"):
+        lead_dict["fb_campaign_id"] = src_meta["fb_campaign_id"]
+    if not lead_dict.get("fb_ad_id") and src_meta.get("fb_ad_id"):
+        lead_dict["fb_ad_id"] = src_meta["fb_ad_id"]
+    if not lead_dict.get("fb_form_id") and src_meta.get("fb_form_id"):
+        lead_dict["fb_form_id"] = src_meta["fb_form_id"]
+    if not lead_dict.get("source_timestamp") and src_meta.get("source_timestamp"):
+        try:
+            lead_dict["source_timestamp"] = datetime.fromisoformat(str(src_meta["source_timestamp"]).replace("Z", "+00:00"))
+        except Exception:
+            pass
+    if not lead_dict.get("permission_evidence"):
+        lead_dict["permission_evidence"] = src_meta.get("permission_evidence")
     lead_dict["historical_import"] = True
     lead_dict["communication_pending"] = False
     db_lead = models.Lead(**lead_dict)
@@ -144,12 +182,15 @@ def attach_outreach_statuses_batch(db: Session, leads: List[models.Lead]) -> Lis
                 "status": st,
                 "sent": st in ("SENT", "DELIVERED", "READ", "COMPLETED"),
                 "wamid": ev.wamid,
+                "meta_message_id": ev.wamid if ev.channel == "whatsapp" else None,
+                "template_name": getattr(ev, "template_name", None),
                 "provider_status": getattr(ev, "provider_status", None),
                 "provider_error_code": getattr(ev, "provider_error_code", None),
                 "failure_reason": ev.failure_reason,
                 "suppression_reason": getattr(ev, "suppression_reason", None),
                 "delivered_at": getattr(ev, "delivered_at", None),
                 "read_at": getattr(ev, "read_at", None),
+                "last_attempted_at": getattr(ev, "failure_timestamp", None) or ev.sent_at or getattr(ev, "provider_timestamp", None) or ev.created_at,
                 "timestamp": ev.sent_at or ev.created_at,
             }
         if fallback_sent:
@@ -895,6 +936,8 @@ def get_lead_authoritative_outreach_status(db: Session, lead_id: int) -> Dict[st
                 "queue_state": _resolve_queue_state(event),
                 "sent": is_sent,
                 "wamid": event.wamid,
+                "meta_message_id": event.wamid if event.channel == "whatsapp" else None,
+                "template_name": getattr(event, "template_name", None),
                 "failure_reason": event.failure_reason,
                 "suppression_reason": getattr(event, "suppression_reason", None),
                 "provider_error_code": err_code,
@@ -902,8 +945,11 @@ def get_lead_authoritative_outreach_status(db: Session, lead_id: int) -> Dict[st
                 "provider_error_message": getattr(event, "provider_error_message", None),
                 "provider_error_details": getattr(event, "provider_error_details", None),
                 "retryable": is_retryable,
+                "retry_count": getattr(event, "retry_count", 0) or 0,
+                "last_attempted_at": getattr(event, "failure_timestamp", None) or event.sent_at or getattr(event, "provider_timestamp", None) or event.created_at,
                 "timestamp": event.sent_at or event.created_at,
                 "delivered_at": getattr(event, "delivered_at", None),
+                "read_at": getattr(event, "read_at", None),
             }
         elif fallback_sent_flag:
             return {"status": "SENT", "sent": True, "wamid": None, "failure_reason": None, "provider_error_code": None, "retryable": True, "timestamp": None}

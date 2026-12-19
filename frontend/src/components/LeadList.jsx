@@ -180,7 +180,7 @@ export default function LeadList() {
               {val || 'Anonymous Lead'}
             </Typography>
             <Typography variant="caption" sx={{ color: colors.textMuted, fontSize: '0.72rem' }}>
-              Src: {row.source || 'TeleCRM Sync'}
+              Src: {row.source_normalized || row.source || 'UNKNOWN'}{row.source && row.source_normalized && row.source.toUpperCase() !== row.source_normalized ? ` (${row.source})` : ''}
             </Typography>
           </Box>
         </Box>

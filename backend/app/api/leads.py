@@ -57,8 +57,16 @@ async def create_manual_lead(
             )
         lead.phone = clean_phone
 
-    from app.utils.comm_utils import mask_phone, mask_email
-    logger.info(f"[{request_id}] LEAD_RECEIVED | source=manual | name={lead.name} | phone={mask_phone(lead.phone)} | email={mask_email(lead.email)}")
+    # Enforce MANUAL normalized source while preserving any admin-supplied permission evidence
+    # (never auto-grants permission just because an administrator entered contact details).
+    if not lead.source:
+        lead.source = "MANUAL"
+    lead.source_normalized = "MANUAL"
+    from app.utils.comm_utils import mask_phone, mask_email, extract_source_and_permission_metadata
+    src_meta = extract_source_and_permission_metadata(lead.source, lead.data if isinstance(lead.data, dict) else {})
+    if not lead.permission_evidence:
+        lead.permission_evidence = src_meta.get("permission_evidence")
+    logger.info(f"[{request_id}] LEAD_RECEIVED | source=MANUAL | original_source={lead.source} | name={lead.name} | phone={mask_phone(lead.phone)} | email={mask_email(lead.email)}")
     logger.info(f"[{request_id}] LEAD_VALIDATED | lead_id={lead.lead_id} | is_valid=True")
     logger.info(f"[{request_id}] LEAD_CLASSIFIED | lead_id={lead.lead_id} | status={lead.status or 'Fresh Lead'} | historical=False")
     logger.info(f"[{request_id}] LEAD_ELIGIBLE | lead_id={lead.lead_id} | eligible_for_onboarding=True")
@@ -80,10 +88,7 @@ async def create_manual_lead(
     from app.websocket_manager import manager
     await manager.send_new_lead_event(db_lead.lead_id)
 
-    # Sequential onboarding workflow:
-    # 1. Enqueue & immediately attempt internal CRM group notification
-    # 2. Schedule welcome email at creation_time + 3 minutes
-    # 3. Defer welcome WhatsApp until welcome email SMTP acceptance (unless email inapplicable)
+    # Also ensure independent WhatsApp eligibility is evaluated via onboarding workflow
     from app.services.onboarding_workflow import OnboardingWorkflow
     from app.services.lead_notification_scheduler import get_lead_notification_scheduler
 

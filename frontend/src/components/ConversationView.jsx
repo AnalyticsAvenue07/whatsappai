@@ -646,8 +646,34 @@ function OutreachBadge({ statusInfo, fallbackSent, label, onResend, resending, o
             wordBreak: 'break-word',
           }}
         >
-          Reason: {detailReason}
+          {['SUPPRESSED', 'OPTED_OUT', 'SKIPPED', 'SKIPPED_OPT_OUT', 'SKIPPED_HISTORICAL'].includes(status)
+            ? `Suppressed: ${detailReason}`
+            : `Failure: ${detailReason}`}
           {statusInfo?.provider_error_code ? ` (Meta ${statusInfo.provider_error_code})` : ''}
+        </Typography>
+      )}
+      {isWaLabel && (statusInfo?.wamid || statusInfo?.meta_message_id) && (
+        <Typography
+          variant="caption"
+          sx={{ fontFamily: 'monospace', fontSize: '0.62rem', color: colors.textMuted, wordBreak: 'break-all' }}
+        >
+          Meta ID: {statusInfo.wamid || statusInfo.meta_message_id}
+        </Typography>
+      )}
+      {isWaLabel && statusInfo?.template_name && (
+        <Typography
+          variant="caption"
+          sx={{ fontSize: '0.62rem', color: colors.textMuted }}
+        >
+          Template: {statusInfo.template_name}
+        </Typography>
+      )}
+      {(statusInfo?.last_attempted_at || statusInfo?.timestamp) && (
+        <Typography
+          variant="caption"
+          sx={{ fontSize: '0.62rem', color: colors.textMuted }}
+        >
+          Last Attempted: {fmtDateTime(statusInfo.last_attempted_at || statusInfo.timestamp)}
         </Typography>
       )}
     </Box>
@@ -1506,6 +1532,31 @@ function ConversationViewContent() {
               <Typography variant="caption" sx={{ color: colors.textMuted, fontSize: '0.72rem' }}>Email Address</Typography>
               <Typography variant="body2" sx={{ color: colors.textSecondary }}>{lead?.email || '—'}</Typography>
             </Box>
+
+            <Box sx={{ mb: 1.5 }}>
+              <Typography variant="caption" sx={{ color: colors.textMuted, fontSize: '0.72rem', display: 'block', mb: 0.4 }}>Lead Source</Typography>
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+                <Chip
+                  size="small"
+                  label={lead?.source_normalized || consentStatus?.source_normalized || 'UNKNOWN'}
+                  sx={{ height: 20, fontSize: '0.64rem', fontWeight: 800, bgcolor: 'rgba(99,102,241,0.18)', color: colors.primary.light, border: `1px solid ${colors.borderGlow}` }}
+                />
+                {lead?.source && (
+                  <Typography variant="caption" sx={{ color: colors.textMuted, fontSize: '0.68rem' }}>
+                    Original: {lead.source}
+                  </Typography>
+                )}
+              </Box>
+              {(lead?.fb_campaign_id || lead?.fb_ad_id || lead?.fb_form_id) && (
+                <Typography variant="caption" sx={{ display: 'block', fontFamily: 'monospace', fontSize: '0.64rem', color: colors.textSecondary, mt: 0.5 }}>
+                  {[
+                    lead?.fb_campaign_id ? `Campaign: ${lead.fb_campaign_id}` : null,
+                    lead?.fb_ad_id ? `Ad: ${lead.fb_ad_id}` : null,
+                    lead?.fb_form_id ? `Form: ${lead.fb_form_id}` : null,
+                  ].filter(Boolean).join(' • ')}
+                </Typography>
+              )}
+            </Box>
           </GlassCard>
 
           {/* TeleCRM Status Sync Controls */}
@@ -1564,22 +1615,23 @@ function ConversationViewContent() {
             </Box>
           </GlassCard>
 
-          {/* Independent Consent Status */}
+          {/* Source-Aware Channel Eligibility & Permission Evidence (Read-Only) */}
           {consentStatus && (
             <GlassCard sx={{ mt: 3 }}>
               <Typography variant="caption" sx={{ fontWeight: 800, color: colors.textMuted, letterSpacing: '0.08em', textTransform: 'uppercase', mb: 1.5, display: 'block' }}>
-                CONSENT STATUS (INDEPENDENT)
+                CHANNEL ELIGIBILITY & EVIDENCE
               </Typography>
               {['email', 'whatsapp'].map((ch) => {
                 const info = consentStatus[ch] || {};
                 const granted = Boolean(info.granted);
-                const stateText = granted ? 'Opted In' : (info.status || 'Missing');
+                const stateText = granted ? 'ELIGIBLE' : (info.status || 'SUPPRESSED');
                 const badgeColor = granted ? colors.success.main : colors.warning.main;
+                const evMeta = consentStatus?.permission_evidence?.channels?.[ch] || {};
                 return (
                   <Box key={ch} sx={{ mb: 1.2, p: 1, borderRadius: 1.5, bgcolor: 'rgba(255,255,255,0.03)', border: `1px solid ${colors.borderGlow}` }}>
                     <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <Typography variant="caption" sx={{ fontWeight: 700, color: colors.textPrimary, textTransform: 'uppercase' }}>
-                        {ch}
+                        {ch} Eligibility
                       </Typography>
                       <Chip
                         size="small"
@@ -1589,22 +1641,22 @@ function ConversationViewContent() {
                     </Box>
                     {info.reason && !granted && (
                       <Typography variant="caption" sx={{ display: 'block', fontFamily: 'monospace', fontSize: '0.64rem', color: colors.textSecondary, mt: 0.4 }}>
-                        {info.reason}
+                        Suppression Reason: {info.reason}
                       </Typography>
                     )}
-                    {info.consent_source && (
+                    {(info.consent_source || evMeta.source) && (
                       <Typography variant="caption" sx={{ display: 'block', fontSize: '0.64rem', color: colors.textMuted, mt: 0.2 }}>
-                        Source: {info.consent_source}
+                        Evidence Source: {info.consent_source || evMeta.source}
+                      </Typography>
+                    )}
+                    {evMeta.classification && (
+                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.textMuted, mt: 0.2 }}>
+                        Classification: {evMeta.classification}
                       </Typography>
                     )}
                   </Box>
                 );
               })}
-              {consentStatus.capture_link_available && (
-                <Typography variant="caption" sx={{ display: 'block', color: colors.info.main, fontSize: '0.68rem' }}>
-                  Active self-service consent link available for this lead.
-                </Typography>
-              )}
             </GlassCard>
           )}
         </Grid>

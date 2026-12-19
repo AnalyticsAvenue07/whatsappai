@@ -61,6 +61,12 @@ class NormalisedLead:
         created_at: Optional[datetime] = None,
         updated_at: Optional[datetime] = None,
         raw_payload: Optional[Dict[str, Any]] = None,
+        source_normalized: Optional[str] = None,
+        fb_campaign_id: Optional[str] = None,
+        fb_ad_id: Optional[str] = None,
+        fb_form_id: Optional[str] = None,
+        source_timestamp: Optional[datetime] = None,
+        permission_evidence: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.lead_id = lead_id
         self.name = name
@@ -72,6 +78,12 @@ class NormalisedLead:
         self.created_at = created_at
         self.updated_at = updated_at
         self.raw_payload = raw_payload or {}
+        self.source_normalized = source_normalized
+        self.fb_campaign_id = fb_campaign_id
+        self.fb_ad_id = fb_ad_id
+        self.fb_form_id = fb_form_id
+        self.source_timestamp = source_timestamp
+        self.permission_evidence = permission_evidence
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -81,6 +93,12 @@ class NormalisedLead:
             "email": self.email,
             "status": self.status,
             "source": self.source,
+            "source_normalized": self.source_normalized,
+            "fb_campaign_id": self.fb_campaign_id,
+            "fb_ad_id": self.fb_ad_id,
+            "fb_form_id": self.fb_form_id,
+            "source_timestamp": self.source_timestamp.isoformat() if isinstance(self.source_timestamp, datetime) else self.source_timestamp,
+            "permission_evidence": self.permission_evidence,
             "event_type": self.event_type,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
@@ -311,6 +329,17 @@ class TeleCRMSyncService:
                     except Exception:
                         pass
 
+            from app.utils.comm_utils import extract_source_and_permission_metadata
+            src_meta = extract_source_and_permission_metadata(source, lead_data)
+            src_ts_dt: Optional[datetime] = None
+            if src_meta.get("source_timestamp"):
+                try:
+                    src_ts_dt = datetime.fromisoformat(str(src_meta["source_timestamp"]).replace("Z", "+00:00"))
+                except Exception:
+                    src_ts_dt = None
+            if src_ts_dt is None:
+                src_ts_dt = created_at
+
             return NormalisedLead(
                 lead_id=lead_id,
                 name=name,
@@ -322,6 +351,12 @@ class TeleCRMSyncService:
                 created_at=created_at,
                 updated_at=updated_at,
                 raw_payload=lead_data,
+                source_normalized=src_meta.get("source_normalized"),
+                fb_campaign_id=src_meta.get("fb_campaign_id"),
+                fb_ad_id=src_meta.get("fb_ad_id"),
+                fb_form_id=src_meta.get("fb_form_id"),
+                source_timestamp=src_ts_dt,
+                permission_evidence=src_meta.get("permission_evidence"),
             )
 
         except Exception:

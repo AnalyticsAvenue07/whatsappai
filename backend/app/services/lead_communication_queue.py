@@ -177,6 +177,7 @@ class LeadCommunicationQueueService:
             for proc_item in processing_items:
                 lead = crud.get_lead(db, proc_item.lead_id)
                 already_sent = False
+                is_uncertain = False
                 is_proc_greeting = (proc_item.correlation_id or "").startswith("notif_greeting_") or getattr(proc_item, "task_category", "") == "GREETING"
                 if is_proc_greeting:
                     if lead and lead.welcome_whatsapp_sent:
@@ -187,12 +188,17 @@ class LeadCommunicationQueueService:
                             .filter(
                                 models.CommunicationEvent.lead_id == proc_item.lead_id,
                                 models.CommunicationEvent.channel == "whatsapp",
-                                models.CommunicationEvent.delivery_status.in_(["SENT", "DELIVERED", "READ", "COMPLETED"])
+                                models.CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "WELCOME_MESSAGE", "template"]),
                             )
+                            .order_by(models.CommunicationEvent.id.desc())
                             .first()
                         )
                         if comm_ev_wa:
-                            already_sent = True
+                            st_up = str(comm_ev_wa.delivery_status or "").upper()
+                            if comm_ev_wa.wamid or st_up in ("SENT", "DELIVERED", "READ", "COMPLETED"):
+                                already_sent = True
+                            elif st_up == "UNCERTAIN_TIMEOUT":
+                                is_uncertain = True
 
                 if already_sent:
                     crud.update_communication_queue_status(db, proc_item.id, status="COMPLETED")
@@ -200,6 +206,13 @@ class LeadCommunicationQueueService:
                         f"QUEUE_RECOVERED | lead_id={proc_item.lead_id} | correlation_id={proc_item.correlation_id} | "
                         f"comm_event_id=None | retry_count={proc_item.attempts} | queue_position={proc_item.queue_position} | "
                         f"worker_id={worker_id} | action=marked_completed_already_sent | timestamp={now_iso}"
+                    )
+                elif is_uncertain:
+                    crud.update_communication_queue_status(db, proc_item.id, status="UNCERTAIN_TIMEOUT", error="restart_recovery_uncertain_timeout")
+                    logger.warning(
+                        f"QUEUE_RECOVERED | lead_id={proc_item.lead_id} | correlation_id={proc_item.correlation_id} | "
+                        f"comm_event_id=None | retry_count={proc_item.attempts} | queue_position={proc_item.queue_position} | "
+                        f"worker_id={worker_id} | action=held_uncertain_timeout_no_resend | timestamp={now_iso}"
                     )
                 else:
                     proc_item.status = "PENDING"

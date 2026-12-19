@@ -796,6 +796,13 @@ class OutboundQueue:
             return f"crm_notification:{lead_id}:unknown"
 
 
+        if payload.get("lead_id") and (
+            payload.get("welcome_whatsapp")
+            or payload.get("original_message_type") == "WELCOME_WHATSAPP"
+            or payload.get("message_type") == "WELCOME_WHATSAPP"
+        ):
+            return f"whatsapp:{lead_id}:greeting:welcome_whatsapp"
+
         # Catch-up campaign tasks use campaign-specific idempotency key
         if payload.get("is_catchup_campaign"):
             if payload.get("idempotency_key"):
@@ -2567,9 +2574,20 @@ class OutboundQueue:
 
                 # Check for Non-Retryable Programming, Schema, or Permanent Errors
                 from app.services.provider_error_classifier import MetaErrorClassifier
+                import re as _re_err
+                extracted_meta_code = None
+                err_data_dict = getattr(e, "error_data", None)
+                if isinstance(err_data_dict, dict):
+                    inner_err = err_data_dict.get("error", {})
+                    if isinstance(inner_err, dict) and inner_err.get("code") is not None:
+                        extracted_meta_code = inner_err.get("code")
+                if extracted_meta_code is None:
+                    m_code = _re_err.search(r"\b(131049|130472|131026|131030|131031|131047|131051|131057|132000|132001|132005|132007|132012|133010|190)\b", error_str)
+                    if m_code:
+                        extracted_meta_code = int(m_code.group(1))
                 is_meta_retryable = True
                 if task_type in ('whatsapp', 'whatsapp_template'):
-                    is_meta_retryable = MetaErrorClassifier.is_retryable(message=error_str)
+                    is_meta_retryable = MetaErrorClassifier.is_retryable(code=extracted_meta_code, message=error_str)
 
                 is_non_retryable = (
                     isinstance(e, (
@@ -2604,7 +2622,7 @@ class OutboundQueue:
                     if payload.get("message_type") == "FOLLOW_UP" or str(payload.get("trigger_source", "")).startswith("initial_followup"):
                         logger.error(f"[{request_id}] FOLLOWUP_DEAD_LETTERED | lead_id={payload.get('lead_id')} | reason={error_str}")
                     
-                    prov_cls = MetaErrorClassifier.classify(message=error_str) if task_type in ('whatsapp', 'whatsapp_template') else None
+                    prov_cls = MetaErrorClassifier.classify(code=extracted_meta_code, message=error_str) if task_type in ('whatsapp', 'whatsapp_template') else None
                     if event_id:
                         self._update_event_status(
                             event_id,
@@ -2636,7 +2654,7 @@ class OutboundQueue:
                     logger.info(f"[{request_id}] OUTBOUND_QUEUE_BACKOFF | sleeping {backoff_seconds}s")
                     await asyncio.sleep(backoff_seconds)
                 else:
-                    prov_cls = MetaErrorClassifier.classify(message=error_str) if task_type in ('whatsapp', 'whatsapp_template') else None
+                    prov_cls = MetaErrorClassifier.classify(code=extracted_meta_code, message=error_str) if task_type in ('whatsapp', 'whatsapp_template') else None
                     if event_id:
                         self._update_event_status(
                             event_id,
@@ -3002,6 +3020,12 @@ class OutboundQueue:
                         if lead_131049:
                             lead_131049.provider_retry_blocked = True
                             lead_131049.next_retry_at = datetime.now(tz=timezone.utc) + timedelta(hours=24)
+                    elif provider_error_code == 130472 or (error_msg and "130472" in str(error_msg)):
+                        event.provider_error_code = 130472
+                        lead_130472 = db.query(Lead).filter(Lead.id == event.lead_id).first()
+                        if lead_130472:
+                            lead_130472.provider_retry_blocked = True
+                            lead_130472.next_retry_at = None
 
                 if status == "SENT":
                     event.sent_at = sent_at or datetime.now(tz=timezone.utc)
