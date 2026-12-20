@@ -75,8 +75,19 @@ def _trigger_post_consent_queues(db: Session, lead: Any, res: Dict[str, Any]) ->
         if not getattr(lead, "welcome_email_sent", False):
             try:
                 from app.services.email_pacing_scheduler import get_email_pacing_scheduler
+                from app.services.onboarding_workflow import OnboardingWorkflow, WorkflowStage
                 entry = get_email_pacing_scheduler().enqueue_lead(lead.id, req_id)
-                queued["email_queued"] = entry is not None
+                queued["email_queued"] = entry is not None and getattr(entry, "status", None) in ("QUEUED", "SCHEDULED", "COMPLETED")
+                if queued["email_queued"]:
+                    OnboardingWorkflow.transition_stage(
+                        db,
+                        lead,
+                        WorkflowStage.WELCOME_EMAIL_SCHEDULED,
+                        commit=True,
+                        channel="email",
+                        delivery_status=getattr(entry, "status", "SCHEDULED"),
+                        request_id=req_id,
+                    )
             except Exception as err:
                 logger.error(f"CONSENT_PORTAL_EMAIL_ENQUEUE_ERR | lead_id={lead.id} | err={err}")
 
@@ -120,6 +131,18 @@ def _trigger_post_consent_queues(db: Session, lead: Any, res: Dict[str, Any]) ->
                         .first()
                     )
                     if wa_ev is None:
+                        import time as _time
+                        prior_v1 = (
+                            db.query(models.CommunicationEvent.id)
+                            .filter(
+                                models.CommunicationEvent.lead_id == lead.id,
+                                models.CommunicationEvent.channel == "whatsapp",
+                                models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
+                                models.CommunicationEvent.message_version == "1.0",
+                            )
+                            .first()
+                        )
+                        wa_msg_ver = f"consent_{int(_time.time())}" if prior_v1 is not None else "1.0"
                         wa_ev = crud.create_initial_communication_event(
                             db,
                             lead_id=lead.id,
@@ -130,7 +153,7 @@ def _trigger_post_consent_queues(db: Session, lead: Any, res: Dict[str, Any]) ->
                             delivery_status="QUEUED",
                             template_name=tmpl_name,
                             template_params=tmpl_params,
-                            message_version="1.0",
+                            message_version=wa_msg_ver,
                             priority=1,
                             queue_lane="CUSTOMER_WHATSAPP_META",
                         )
@@ -157,6 +180,17 @@ def _trigger_post_consent_queues(db: Session, lead: Any, res: Dict[str, Any]) ->
                             "whatsapp", payload, corr_id, priority=QueuePriority.WELCOME_WHATSAPP
                         )
                     )
+                    if queued["whatsapp_queued"]:
+                        from app.services.onboarding_workflow import OnboardingWorkflow, WorkflowStage
+                        OnboardingWorkflow.transition_stage(
+                            db,
+                            lead,
+                            WorkflowStage.WELCOME_WHATSAPP_SCHEDULED,
+                            commit=True,
+                            channel="whatsapp",
+                            delivery_status="QUEUED",
+                            request_id=req_id,
+                        )
                 else:
                     logger.warning(f"CONSENT_PORTAL_WA_PREFLIGHT_FAILED | lead_id={lead.id} | reason={reason}")
             except Exception as err:

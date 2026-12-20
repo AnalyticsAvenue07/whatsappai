@@ -27,6 +27,7 @@ import { colors } from '../theme/colors';
 import DataTable from './ui/DataTable';
 import StatusBadge from './ui/StatusBadge';
 import Breadcrumbs from './ui/Breadcrumbs';
+import { resolveChannelDisplayStatus } from '../utils/outreachStatus';
 
 export default function LeadList() {
   const [leads, setLeads] = useState([]);
@@ -217,29 +218,31 @@ export default function LeadList() {
       label: 'Email',
       minWidth: 135,
       render: (_, row) => {
-        const info = row.outreach_status?.welcome_email || {};
-        const raw = String(info.status || row.email_status || 'PENDING').toUpperCase();
-        let label = 'Pending';
+        const info = row.outreach_status?.welcome_email || null;
+        const resolved = resolveChannelDisplayStatus('email', info, {
+          fallbackSent: Boolean(row.welcome_email_sent),
+          fallbackStatus: row.email_status,
+          lead: row,
+        });
         let color = colors.textMuted;
         let bg = 'rgba(255,255,255,0.05)';
         let border = 'rgba(255,255,255,0.12)';
-        if (raw === 'DELIVERED' || (info.delivered_at && ['SENT', 'DELIVERED', 'READ'].includes(raw))) {
-          label = 'Delivered'; color = colors.success.main; bg = colors.success.bg; border = colors.success.border;
-        } else if (['SENT', 'ACCEPTED', 'COMPLETED'].includes(raw)) {
-          label = 'SMTP Accepted'; color = '#34d399'; bg = 'rgba(16,185,129,0.12)'; border = 'rgba(16,185,129,0.3)';
-        } else if (['FAILED', 'DEAD_LETTER', 'UNCERTAIN_TIMEOUT'].includes(raw)) {
-          label = 'Failed'; color = colors.error.main; bg = colors.error.bg; border = colors.error.border;
-        } else if (['SUPPRESSED', 'OPTED_OUT', 'SKIPPED', 'SKIPPED_OPT_OUT', 'SKIPPED_HISTORICAL'].includes(raw)) {
-          label = 'Suppressed'; color = colors.warning.main; bg = colors.warning.bg; border = colors.warning.border;
-        } else if (['QUEUED', 'SCHEDULED', 'PROCESSING', 'RETRY_QUEUED', 'NOT_CREATED', 'PENDING'].includes(raw)) {
-          label = 'Pending'; color = colors.info.main; bg = colors.info.bg; border = colors.info.border;
+        if (resolved.category === 'delivered' || resolved.category === 'read') {
+          color = colors.success.main; bg = colors.success.bg; border = colors.success.border;
+        } else if (resolved.category === 'sent') {
+          color = '#34d399'; bg = 'rgba(16,185,129,0.12)'; border = 'rgba(16,185,129,0.3)';
+        } else if (resolved.category === 'failed') {
+          color = colors.error.main; bg = colors.error.bg; border = colors.error.border;
+        } else if (resolved.category === 'suppressed' || resolved.category === 'warning') {
+          color = colors.warning.main; bg = colors.warning.bg; border = colors.warning.border;
+        } else if (resolved.category === 'queued' || resolved.category === 'pending') {
+          color = colors.info.main; bg = colors.info.bg; border = colors.info.border;
         }
-        const reason = info.suppression_reason || info.failure_reason || '';
         return (
-          <Tooltip title={reason ? `Email: ${label} — ${reason}` : `Email: ${label}`}>
+          <Tooltip title={resolved.reason ? `Email: ${resolved.label} — ${resolved.reason}` : `Email: ${resolved.label}`}>
             <Chip
               size="small"
-              label={label}
+              label={resolved.label}
               sx={{ height: 22, fontSize: '0.68rem', fontWeight: 700, bgcolor: bg, color, border: `1px solid ${border}` }}
             />
           </Tooltip>
@@ -251,33 +254,31 @@ export default function LeadList() {
       label: 'WhatsApp',
       minWidth: 135,
       render: (_, row) => {
-        const info = row.outreach_status?.welcome_whatsapp || {};
-        const raw = String(info.status || row.whatsapp_status || 'PENDING').toUpperCase();
-        let label = 'Pending';
+        const info = row.outreach_status?.welcome_whatsapp || null;
+        const resolved = resolveChannelDisplayStatus('whatsapp', info, {
+          fallbackSent: Boolean(row.welcome_whatsapp_sent),
+          fallbackStatus: row.whatsapp_status,
+          lead: row,
+        });
         let color = colors.info.main;
         let bg = colors.info.bg;
         let border = colors.info.border;
-        if (raw === 'READ') {
-          label = 'Read'; color = '#60a5fa'; bg = 'rgba(59,130,246,0.15)'; border = 'rgba(59,130,246,0.35)';
-        } else if (raw === 'DELIVERED' || info.delivered_at) {
-          label = 'Delivered'; color = colors.success.main; bg = colors.success.bg; border = colors.success.border;
-        } else if (['SENT', 'ACCEPTED', 'COMPLETED'].includes(raw)) {
-          label = 'Sent'; color = '#34d399'; bg = 'rgba(16,185,129,0.12)'; border = 'rgba(16,185,129,0.3)';
-        } else if (raw === 'PROCESSING') {
-          label = 'Processing'; color = colors.info.main; bg = colors.info.bg; border = colors.info.border;
-        } else if (raw === 'DEAD_LETTER') {
-          label = 'Dead Letter'; color = colors.error.main; bg = colors.error.bg; border = colors.error.border;
-        } else if (['FAILED', 'UNCERTAIN_TIMEOUT'].includes(raw)) {
-          label = 'Failed'; color = colors.error.main; bg = colors.error.bg; border = colors.error.border;
-        } else if (['SUPPRESSED', 'OPTED_OUT', 'SKIPPED', 'SKIPPED_HISTORICAL'].includes(raw)) {
-          label = 'Suppressed'; color = colors.warning.main; bg = colors.warning.bg; border = colors.warning.border;
+        if (resolved.category === 'read') {
+          color = '#60a5fa'; bg = 'rgba(59,130,246,0.15)'; border = 'rgba(59,130,246,0.35)';
+        } else if (resolved.category === 'delivered') {
+          color = colors.success.main; bg = colors.success.bg; border = colors.success.border;
+        } else if (resolved.category === 'sent') {
+          color = '#34d399'; bg = 'rgba(16,185,129,0.12)'; border = 'rgba(16,185,129,0.3)';
+        } else if (resolved.category === 'failed') {
+          color = colors.error.main; bg = colors.error.bg; border = colors.error.border;
+        } else if (resolved.category === 'suppressed' || resolved.category === 'warning') {
+          color = colors.warning.main; bg = colors.warning.bg; border = colors.warning.border;
         }
-        const reason = info.suppression_reason || info.failure_reason || '';
         return (
-          <Tooltip title={reason ? `WhatsApp: ${label} — ${reason}` : `WhatsApp: ${label}`}>
+          <Tooltip title={resolved.reason ? `WhatsApp: ${resolved.label} — ${resolved.reason}` : `WhatsApp: ${resolved.label}`}>
             <Chip
               size="small"
-              label={label}
+              label={resolved.label}
               sx={{ height: 22, fontSize: '0.68rem', fontWeight: 700, bgcolor: bg, color, border: `1px solid ${border}` }}
             />
           </Tooltip>

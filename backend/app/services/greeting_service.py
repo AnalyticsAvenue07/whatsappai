@@ -344,6 +344,22 @@ def enqueue_fresh_lead_greeting(
         )
 
     if not target_event or is_retry:
+        # Avoid uq_lead_channel_msg_ver collision when a prior SUPPRESSED/OPTED_OUT/SKIPPED
+        # event already occupies message_version="1.0" (preserve immutable audit trail).
+        msg_version = f"retry_{int(now_utc.timestamp())}" if is_retry else "1.0"
+        if not is_retry:
+            prior_v1 = (
+                db.query(models.CommunicationEvent.id)
+                .filter(
+                    models.CommunicationEvent.lead_id == lead.id,
+                    models.CommunicationEvent.channel == "whatsapp",
+                    models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
+                    models.CommunicationEvent.message_version == "1.0",
+                )
+                .first()
+            )
+            if prior_v1 is not None:
+                msg_version = f"resumed_{int(now_utc.timestamp())}_{uuid.uuid4().hex[:6]}"
         # Create brand new CommunicationEvent
         target_event = crud.create_communication_event(
             db,
@@ -356,7 +372,7 @@ def enqueue_fresh_lead_greeting(
                 delivery_status="QUEUED",
                 template_name=tmpl_name,
                 template_params=tmpl_params,
-                message_version=f"retry_{int(now_utc.timestamp())}" if is_retry else "1.0",
+                message_version=msg_version,
                 priority=QueuePriority.WELCOME_WHATSAPP,
             ),
         )
@@ -404,6 +420,11 @@ def enqueue_fresh_lead_greeting(
 
     if enqueue_ok:
         _last_customer_greeting_enqueued_at = now_utc
+        try:
+            lead.whatsapp_status = "QUEUED"
+            db.commit()
+        except Exception as st_err:
+            logger.warning(f"[{request_id}] CUSTOMER_GREETING_STATUS_UPDATE_WARN | lead_id={lead.id} | err={st_err}")
         logger.info(
             f"[{request_id}] CUSTOMER_GREETING_ENQUEUED | lead_id={lead.id} | event_id={event_id} | "
             f"correlation_id={correlation_id} | idempotency_key={idempotency_key} | "

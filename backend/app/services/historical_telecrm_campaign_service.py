@@ -165,6 +165,13 @@ def _parse_optional_timestamp(val: Any) -> Optional[str]:
         s = val.strip()
         if not s:
             return None
+        if s.replace(".", "", 1).isdigit():
+            try:
+                num = float(s)
+                sec = num / 1000.0 if num > 1e12 else num
+                return datetime.fromtimestamp(sec, tz=timezone.utc).isoformat()
+            except Exception:
+                return None
         try:
             dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
             return _to_utc(dt).isoformat()
@@ -551,6 +558,23 @@ class HistoricalTeleCRMCampaignService:
                     or fields.get("opt_in_source")
                     or raw_data.get("opt_in_source")
                 )
+            if src is None or not str(src).strip():
+                fb_fid = (
+                    fields.get("fb_form_id")
+                    or raw_data.get("fb_form_id")
+                    or fields.get("facebook_form_id")
+                    or raw_data.get("facebook_form_id")
+                    or fields.get("meta_form_id")
+                    or raw_data.get("meta_form_id")
+                    or fields.get("leadgen_form_id")
+                    or raw_data.get("leadgen_form_id")
+                    or fields.get("form_id")
+                    or raw_data.get("form_id")
+                )
+                if fb_fid and str(fb_fid).strip():
+                    from app.utils.comm_utils import normalize_lead_source
+                    if normalize_lead_source(getattr(lead, "source", None), raw_data) in ("FACEBOOK", "INSTAGRAM"):
+                        src = f"facebook_lead_form:{str(fb_fid).strip()}"
             ts_raw = None
             for pfx in aliases:
                 ts_raw = (
@@ -567,10 +591,16 @@ class HistoricalTeleCRMCampaignService:
                     or fields.get("consent_at")
                     or fields.get("opt_in_timestamp")
                     or fields.get("consent_given_at")
+                    or fields.get("leadgen_created_time")
+                    or fields.get("form_submitted_at")
+                    or fields.get("source_timestamp")
                     or raw_data.get("consent_timestamp")
                     or raw_data.get("consent_at")
                     or raw_data.get("opt_in_timestamp")
                     or raw_data.get("consent_given_at")
+                    or raw_data.get("leadgen_created_time")
+                    or raw_data.get("form_submitted_at")
+                    or raw_data.get("source_timestamp")
                 )
             src_str = str(src).strip() if src is not None and str(src).strip() else None
             return src_str, _parse_optional_timestamp(ts_raw), ts_raw
@@ -644,6 +674,14 @@ class HistoricalTeleCRMCampaignService:
                 "consent_email",
                 "email_marketing_consent",
                 "newsletter_consent",
+                "email_permission",
+                "email_consent_status",
+                "email_opt_in_status",
+                "receive_email_updates",
+                "Email Consent",
+                "Email Opt-In",
+                "Email Opt-in",
+                "Email Permission",
             )
             if channel == "email"
             else (
@@ -657,6 +695,17 @@ class HistoricalTeleCRMCampaignService:
                 "marketing_whatsapp_consent",
                 "consent_whatsapp",
                 "whatsapp_marketing_consent",
+                "whatsapp_permission",
+                "wa_permission",
+                "whatsapp_consent_status",
+                "wa_consent_status",
+                "whatsapp_opt_in_status",
+                "wa_opt_in_status",
+                "receive_whatsapp_updates",
+                "WhatsApp Consent",
+                "WhatsApp Opt-In",
+                "WhatsApp Opt-in",
+                "WhatsApp Permission",
             )
         )
         observed_parsed: List[Optional[bool]] = []
@@ -766,6 +815,14 @@ class HistoricalTeleCRMCampaignService:
                 "consent_email",
                 "email_marketing_consent",
                 "newsletter_consent",
+                "email_permission",
+                "email_consent_status",
+                "email_opt_in_status",
+                "receive_email_updates",
+                "Email Consent",
+                "Email Opt-In",
+                "Email Opt-in",
+                "Email Permission",
             )
             if channel == "email"
             else (
@@ -779,6 +836,17 @@ class HistoricalTeleCRMCampaignService:
                 "marketing_whatsapp_consent",
                 "consent_whatsapp",
                 "whatsapp_marketing_consent",
+                "whatsapp_permission",
+                "wa_permission",
+                "whatsapp_consent_status",
+                "wa_consent_status",
+                "whatsapp_opt_in_status",
+                "wa_opt_in_status",
+                "receive_whatsapp_updates",
+                "WhatsApp Consent",
+                "WhatsApp Opt-In",
+                "WhatsApp Opt-in",
+                "WhatsApp Permission",
             )
         )
         for container_name, container in (("fields", fields), ("data", raw_data)):

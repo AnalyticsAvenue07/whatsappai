@@ -40,6 +40,7 @@ import GlassCard from './ui/GlassCard';
 import Breadcrumbs from './ui/Breadcrumbs';
 import StatusBadge from './ui/StatusBadge';
 import ErrorBoundary from './ErrorBoundary';
+import { resolveChannelDisplayStatus } from '../utils/outreachStatus';
 
 // ─── Inline Icons ────────────────────────────────────────────────────────────
 const icons = {
@@ -511,61 +512,32 @@ function ResendGreetingControl({ status, statusInfo, resending, onResend, onCool
   return null;
 }
 
-function OutreachBadge({ statusInfo, fallbackSent, label, onResend, resending, onCooldownExpired }) {
-  let status = 'NOT_SENT';
-  if (statusInfo?.status) {
-    status = String(statusInfo.status).toUpperCase();
-  } else if (fallbackSent) {
-    status = 'SENT';
-  }
-  const queueState = statusInfo?.queue_state ? String(statusInfo.queue_state).toUpperCase() : null;
-  // Hard guard: If statusInfo indicates failure or is explicitly not sent, never let fallbackSent force SENT
-  if (statusInfo && (!statusInfo.sent || ['FAILED', 'DEAD_LETTER'].includes(statusInfo.status))) {
-    status = ['FAILED', 'DEAD_LETTER'].includes(statusInfo.status) ? String(statusInfo.status).toUpperCase() : (statusInfo.status ? String(statusInfo.status).toUpperCase() : 'NOT_SENT');
-  }
-  const isStaleQueued = ['QUEUED', 'PROCESSING'].includes(status) && queueState === 'STALE_QUEUED';
+function OutreachBadge({ statusInfo, fallbackSent, fallbackStatus, consentInfo, lead, label, onResend, resending, onCooldownExpired }) {
   const isEmailLabel = label === 'Welcome Email';
   const isWaLabel = label === 'Welcome WhatsApp';
-  let displayLabel = status;
-  if (isStaleQueued) {
-    displayLabel = 'Stale (Not in Queue)';
-  } else if (isEmailLabel) {
-    if (status === 'DELIVERED' || (statusInfo?.delivered_at && ['SENT', 'DELIVERED', 'READ'].includes(status))) {
-      displayLabel = 'Delivered';
-    } else if (['SENT', 'ACCEPTED', 'COMPLETED'].includes(status)) {
-      displayLabel = 'SMTP Accepted';
-    } else if (['FAILED', 'DEAD_LETTER', 'UNCERTAIN_TIMEOUT'].includes(status)) {
-      displayLabel = 'Failed';
-    } else if (['SUPPRESSED', 'OPTED_OUT', 'SKIPPED', 'SKIPPED_OPT_OUT', 'SKIPPED_HISTORICAL'].includes(status)) {
-      displayLabel = 'Suppressed';
-    } else {
-      displayLabel = 'Pending';
-    }
-  } else if (isWaLabel) {
-    if (status === 'READ') displayLabel = 'Read';
-    else if (status === 'DELIVERED' || statusInfo?.delivered_at) displayLabel = 'Delivered';
-    else if (['SENT', 'ACCEPTED', 'COMPLETED'].includes(status)) displayLabel = 'Sent';
-    else if (status === 'PROCESSING' || queueState === 'PROCESSING_ACTIVE') displayLabel = 'Processing';
-    else if (status === 'DEAD_LETTER') displayLabel = 'Dead Letter';
-    else if (['FAILED', 'UNCERTAIN_TIMEOUT'].includes(status)) displayLabel = 'Failed';
-    else if (['SUPPRESSED', 'OPTED_OUT', 'SKIPPED', 'SKIPPED_HISTORICAL'].includes(status)) displayLabel = 'Suppressed';
-    else displayLabel = 'Pending';
-  } else if (status === 'QUEUED' && (queueState === 'LIVE_QUEUED' || queueState === 'LIVE_DURABLE_QUEUE')) {
-    displayLabel = 'QUEUED (WAITING)';
-  }
-  const detailReason = statusInfo?.suppression_reason || statusInfo?.failure_reason || null;
+  const channelKey = isEmailLabel ? 'email' : (isWaLabel ? 'whatsapp' : 'crm_group');
+  const resolved = resolveChannelDisplayStatus(channelKey, statusInfo, {
+    fallbackSent,
+    fallbackStatus,
+    consentInfo,
+    lead,
+  });
+  const status = resolved.status;
+  const displayLabel = resolved.label;
+  const detailReason = resolved.reason;
+  const isStaleQueued = resolved.isStaleQueued;
   
   let icon = <HourglassEmptyIcon sx={{ fontSize: '14px !important' }} />;
   let bgColor = 'rgba(255,255,255,0.05)';
   let textColor = colors.textMuted;
   let borderColor = 'rgba(255,255,255,0.1)';
 
-  if (['SENT', 'DELIVERED', 'READ', 'COMPLETED'].includes(status)) {
+  if (['SENT', 'DELIVERED', 'READ', 'COMPLETED'].includes(status) || resolved.category === 'delivered' || resolved.category === 'read' || resolved.category === 'sent') {
     icon = <CheckCircleIcon sx={{ fontSize: '14px !important' }} />;
     bgColor = colors.success.bg;
     textColor = colors.success.main;
     borderColor = colors.success.border;
-  } else if (['FAILED', 'DEAD_LETTER'].includes(status)) {
+  } else if (resolved.isFailed || ['FAILED', 'DEAD_LETTER', 'UNCERTAIN_TIMEOUT'].includes(status)) {
     icon = <CancelIcon sx={{ fontSize: '14px !important' }} />;
     bgColor = colors.error.bg;
     textColor = colors.error.main;
@@ -575,7 +547,7 @@ function OutreachBadge({ statusInfo, fallbackSent, label, onResend, resending, o
     bgColor = colors.warning.bg;
     textColor = colors.warning.main;
     borderColor = colors.warning.border;
-  } else if (['QUEUED', 'PROCESSING', 'SCHEDULED', 'RETRYING'].includes(status)) {
+  } else if (resolved.category === 'queued' || ['QUEUED', 'PROCESSING', 'SCHEDULED', 'RETRYING', 'RETRY_QUEUED'].includes(status)) {
     icon = <SyncIcon sx={{ fontSize: '14px !important' }} />;
     bgColor = colors.info.bg;
     textColor = colors.info.main;
@@ -585,11 +557,11 @@ function OutreachBadge({ statusInfo, fallbackSent, label, onResend, resending, o
     bgColor = colors.warning.bg;
     textColor = colors.warning.main;
     borderColor = colors.warning.border;
-  } else if (['SKIPPED', 'OPTED_OUT', 'CANCELLED', 'SUPPRESSED'].includes(status)) {
+  } else if (resolved.isSuppressed || ['SKIPPED', 'SKIPPED_OPT_OUT', 'SKIPPED_HISTORICAL', 'OPTED_OUT', 'CANCELLED', 'SUPPRESSED'].includes(status)) {
     icon = <BlockIcon sx={{ fontSize: '14px !important' }} />;
-    bgColor = 'rgba(255,255,255,0.06)';
-    textColor = colors.textSecondary;
-    borderColor = 'rgba(255,255,255,0.15)';
+    bgColor = colors.warning.bg;
+    textColor = colors.warning.main;
+    borderColor = colors.warning.border;
   }
 
   return (
@@ -635,7 +607,7 @@ function OutreachBadge({ statusInfo, fallbackSent, label, onResend, resending, o
           )}
         </Box>
       </Box>
-      {detailReason && ['SUPPRESSED', 'OPTED_OUT', 'SKIPPED', 'SKIPPED_OPT_OUT', 'SKIPPED_HISTORICAL', 'FAILED', 'DEAD_LETTER', 'UNCERTAIN_TIMEOUT'].includes(status) && (
+      {detailReason && (resolved.isSuppressed || resolved.isFailed) && (
         <Typography
           variant="caption"
           sx={{
@@ -646,7 +618,7 @@ function OutreachBadge({ statusInfo, fallbackSent, label, onResend, resending, o
             wordBreak: 'break-word',
           }}
         >
-          {['SUPPRESSED', 'OPTED_OUT', 'SKIPPED', 'SKIPPED_OPT_OUT', 'SKIPPED_HISTORICAL'].includes(status)
+          {resolved.isSuppressed
             ? `Suppressed: ${detailReason}`
             : `Failure: ${detailReason}`}
           {statusInfo?.provider_error_code ? ` (Meta ${statusInfo.provider_error_code})` : ''}
@@ -1597,6 +1569,9 @@ function ConversationViewContent() {
               <OutreachBadge
                 statusInfo={lead?.outreach_status?.welcome_whatsapp}
                 fallbackSent={lead?.welcome_whatsapp_sent}
+                fallbackStatus={lead?.whatsapp_status}
+                consentInfo={consentStatus?.whatsapp}
+                lead={lead}
                 label="Welcome WhatsApp"
                 onResend={handleResendGreeting}
                 resending={resendingGreeting}
@@ -1605,6 +1580,9 @@ function ConversationViewContent() {
               <OutreachBadge
                 statusInfo={lead?.outreach_status?.welcome_email}
                 fallbackSent={lead?.welcome_email_sent}
+                fallbackStatus={lead?.email_status}
+                consentInfo={consentStatus?.email}
+                lead={lead}
                 label="Welcome Email"
               />
               <OutreachBadge

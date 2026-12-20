@@ -355,6 +355,8 @@ class EmailPacingScheduler:
                     )
                     if existing_ev and existing_ev.delivery_status not in ("SENT", "DELIVERED", "READ"):
                         existing_ev.delivery_status = skip_status
+                        existing_ev.email_status = skip_status
+                        existing_ev.suppression_reason = consent_res.reason
                         existing_ev.failure_reason = consent_res.reason
                     log_workflow_event(
                         "EMAIL_SKIPPED_CONSENT",

@@ -371,6 +371,14 @@ class ConsentService:
             "consent_email",
             "email_marketing_consent",
             "newsletter_consent",
+            "email_permission",
+            "email_consent_status",
+            "email_opt_in_status",
+            "receive_email_updates",
+            "Email Consent",
+            "Email Opt-In",
+            "Email Opt-in",
+            "Email Permission",
             "email_consent_source",
             "email_consent_timestamp",
             "email_consent_at",
@@ -386,6 +394,17 @@ class ConsentService:
             "marketing_whatsapp_consent",
             "consent_whatsapp",
             "whatsapp_marketing_consent",
+            "whatsapp_permission",
+            "wa_permission",
+            "whatsapp_consent_status",
+            "wa_consent_status",
+            "whatsapp_opt_in_status",
+            "wa_opt_in_status",
+            "receive_whatsapp_updates",
+            "WhatsApp Consent",
+            "WhatsApp Opt-In",
+            "WhatsApp Opt-in",
+            "WhatsApp Permission",
             "whatsapp_consent_source",
             "wa_consent_source",
             "whatsapp_consent_timestamp",
@@ -407,6 +426,12 @@ class ConsentService:
             "fb_campaign_id",
             "fb_ad_id",
             "fb_form_id",
+            "facebook_form_id",
+            "meta_form_id",
+            "leadgen_form_id",
+            "form_id",
+            "leadgen_created_time",
+            "form_submitted_at",
             "source_timestamp",
         }
 
@@ -605,6 +630,14 @@ class ConsentService:
                     "consent_email",
                     "email_marketing_consent",
                     "newsletter_consent",
+                    "email_permission",
+                    "email_consent_status",
+                    "email_opt_in_status",
+                    "receive_email_updates",
+                    "Email Consent",
+                    "Email Opt-In",
+                    "Email Opt-in",
+                    "Email Permission",
                 )
                 if channel == "email"
                 else (
@@ -618,6 +651,17 @@ class ConsentService:
                     "marketing_whatsapp_consent",
                     "consent_whatsapp",
                     "whatsapp_marketing_consent",
+                    "whatsapp_permission",
+                    "wa_permission",
+                    "whatsapp_consent_status",
+                    "wa_consent_status",
+                    "whatsapp_opt_in_status",
+                    "wa_opt_in_status",
+                    "receive_whatsapp_updates",
+                    "WhatsApp Consent",
+                    "WhatsApp Opt-In",
+                    "WhatsApp Opt-in",
+                    "WhatsApp Permission",
                 )
             )
 
@@ -697,6 +741,23 @@ class ConsentService:
                         or fields.get("opt_in_source")
                         or raw.get("opt_in_source")
                     )
+                if src_raw is None or not str(src_raw).strip():
+                    fb_fid = (
+                        fields.get("fb_form_id")
+                        or raw.get("fb_form_id")
+                        or fields.get("facebook_form_id")
+                        or raw.get("facebook_form_id")
+                        or fields.get("meta_form_id")
+                        or raw.get("meta_form_id")
+                        or fields.get("leadgen_form_id")
+                        or raw.get("leadgen_form_id")
+                        or fields.get("form_id")
+                        or raw.get("form_id")
+                    )
+                    if fb_fid and str(fb_fid).strip():
+                        from app.utils.comm_utils import normalize_lead_source
+                        if normalize_lead_source(getattr(lead, "source", None), raw) in ("FACEBOOK", "INSTAGRAM"):
+                            src_raw = f"facebook_lead_form:{str(fb_fid).strip()}"
             src_val = str(src_raw).strip() if src_raw is not None and str(src_raw).strip() else None
 
             if ts_raw is None:
@@ -715,10 +776,16 @@ class ConsentService:
                         or fields.get("consent_at")
                         or fields.get("opt_in_timestamp")
                         or fields.get("consent_given_at")
+                        or fields.get("leadgen_created_time")
+                        or fields.get("form_submitted_at")
+                        or fields.get("source_timestamp")
                         or raw.get("consent_timestamp")
                         or raw.get("consent_at")
                         or raw.get("opt_in_timestamp")
                         or raw.get("consent_given_at")
+                        or raw.get("leadgen_created_time")
+                        or raw.get("form_submitted_at")
+                        or raw.get("source_timestamp")
                     )
             ts_iso = _parse_optional_timestamp(ts_raw)
 

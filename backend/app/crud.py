@@ -175,9 +175,64 @@ def attach_outreach_statuses_batch(db: Session, leads: List[models.Lead]) -> Lis
         elif ev.channel == "crm_group" and ev.message_type == "CRM_NOTIFICATION":
             bucket["crm"] = ev
 
-    def _ev_snapshot(ev: Optional[models.CommunicationEvent], fallback_sent: bool, fallback_status: Optional[str]) -> Dict[str, Any]:
+    # Batch-fetch latest per-channel consent records so leads without CommunicationEvents
+    # report accurate SUPPRESSED / OPTED_OUT state and reason instead of misleading PENDING.
+    consent_rows = (
+        db.query(models.LeadConsentRecord)
+        .filter(models.LeadConsentRecord.lead_id.in_(lead_ids))
+        .order_by(models.LeadConsentRecord.id.asc())
+        .all()
+    )
+    consent_by_lead: Dict[int, Dict[str, models.LeadConsentRecord]] = {}
+    for cr in consent_rows:
+        consent_by_lead.setdefault(cr.lead_id, {})[str(cr.channel or "").lower()] = cr
+
+    def _derive_suppression(lead_obj: models.Lead, channel_name: str) -> Tuple[Optional[str], Optional[str]]:
+        if getattr(lead_obj, "opted_out", False):
+            return "OPTED_OUT", "global_opt_out"
+        if getattr(lead_obj, "marketing_opted_out", False):
+            return "OPTED_OUT", "marketing_opt_out"
+        if channel_name == "email" and getattr(lead_obj, "email_opted_out", False):
+            return "OPTED_OUT", "email_unsubscribed"
+        if channel_name == "whatsapp" and getattr(lead_obj, "whatsapp_opted_out", False):
+            return "OPTED_OUT", "whatsapp_opted_out"
+        if getattr(lead_obj, "historical_import", False):
+            return "SKIPPED_HISTORICAL", "historical_import"
+        cr = consent_by_lead.get(lead_obj.id, {}).get(channel_name)
+        if cr is not None:
+            if cr.revoked_at is not None or not cr.consent_granted:
+                return "SUPPRESSED", "consent_revoked_or_denied"
+            if not (cr.consent_source and str(cr.consent_source).strip()) or cr.consent_timestamp is None:
+                return "SUPPRESSED", "missing_consent_provenance"
+        ev_ch = (
+            (lead_obj.permission_evidence or {}).get("channels", {}).get(channel_name, {})
+            if isinstance(getattr(lead_obj, "permission_evidence", None), dict)
+            else {}
+        )
+        cls_tag = str(ev_ch.get("classification") or "").upper()
+        if cls_tag == "REVOKED":
+            return "SUPPRESSED", "consent_revoked_or_denied"
+        if cls_tag in ("DENIED", "CONFLICTING"):
+            return "SUPPRESSED", "channel_consent_denied"
+        if cls_tag in ("MISSING", "ENQUIRY_ONLY"):
+            return "SUPPRESSED", "consent_evidence_unavailable_pending_review"
+        return None, None
+
+    def _ev_snapshot(
+        lead_obj: models.Lead,
+        channel_name: str,
+        ev: Optional[models.CommunicationEvent],
+        fallback_sent: bool,
+        fallback_status: Optional[str],
+    ) -> Dict[str, Any]:
+        derived_st, derived_reason = (None, None)
+        if channel_name in ("email", "whatsapp"):
+            derived_st, derived_reason = _derive_suppression(lead_obj, channel_name)
         if ev is not None:
             st = str(ev.delivery_status or "PENDING").upper()
+            supp_reason = getattr(ev, "suppression_reason", None)
+            if not supp_reason and st in ("SUPPRESSED", "OPTED_OUT", "SKIPPED", "SKIPPED_OPT_OUT", "SKIPPED_HISTORICAL"):
+                supp_reason = ev.failure_reason or derived_reason
             return {
                 "status": st,
                 "sent": st in ("SENT", "DELIVERED", "READ", "COMPLETED"),
@@ -187,7 +242,7 @@ def attach_outreach_statuses_batch(db: Session, leads: List[models.Lead]) -> Lis
                 "provider_status": getattr(ev, "provider_status", None),
                 "provider_error_code": getattr(ev, "provider_error_code", None),
                 "failure_reason": ev.failure_reason,
-                "suppression_reason": getattr(ev, "suppression_reason", None),
+                "suppression_reason": supp_reason,
                 "delivered_at": getattr(ev, "delivered_at", None),
                 "read_at": getattr(ev, "read_at", None),
                 "last_attempted_at": getattr(ev, "failure_timestamp", None) or ev.sent_at or getattr(ev, "provider_timestamp", None) or ev.created_at,
@@ -197,15 +252,18 @@ def attach_outreach_statuses_batch(db: Session, leads: List[models.Lead]) -> Lis
             return {"status": "SENT", "sent": True, "wamid": None, "failure_reason": None, "suppression_reason": None, "delivered_at": None, "read_at": None}
         if fallback_status and str(fallback_status).upper() != "NOT_CREATED":
             st = str(fallback_status).upper()
-            return {"status": st, "sent": st in ("SENT", "DELIVERED", "READ", "COMPLETED"), "wamid": None, "failure_reason": None, "suppression_reason": None, "delivered_at": None, "read_at": None}
+            supp_reason = derived_reason if st in ("SUPPRESSED", "OPTED_OUT", "SKIPPED", "SKIPPED_OPT_OUT", "SKIPPED_HISTORICAL") else None
+            return {"status": st, "sent": st in ("SENT", "DELIVERED", "READ", "COMPLETED"), "wamid": None, "failure_reason": None, "suppression_reason": supp_reason, "delivered_at": None, "read_at": None}
+        if derived_st:
+            return {"status": derived_st, "sent": False, "wamid": None, "failure_reason": None, "suppression_reason": derived_reason, "delivered_at": None, "read_at": None}
         return {"status": "PENDING", "sent": False, "wamid": None, "failure_reason": None, "suppression_reason": None, "delivered_at": None, "read_at": None}
 
     for lead in leads:
         bucket = by_lead.get(lead.id, {})
         lead.outreach_status = {
-            "welcome_whatsapp": _ev_snapshot(bucket.get("wa"), bool(getattr(lead, "welcome_whatsapp_sent", False)), getattr(lead, "whatsapp_status", None)),
-            "welcome_email": _ev_snapshot(bucket.get("email"), bool(getattr(lead, "welcome_email_sent", False)), getattr(lead, "email_status", None)),
-            "crm_notification": _ev_snapshot(bucket.get("crm"), bool(getattr(lead, "notification_sent", False)), None),
+            "welcome_whatsapp": _ev_snapshot(lead, "whatsapp", bucket.get("wa"), bool(getattr(lead, "welcome_whatsapp_sent", False)), getattr(lead, "whatsapp_status", None)),
+            "welcome_email": _ev_snapshot(lead, "email", bucket.get("email"), bool(getattr(lead, "welcome_email_sent", False)), getattr(lead, "email_status", None)),
+            "crm_notification": _ev_snapshot(lead, "crm_group", bucket.get("crm"), bool(getattr(lead, "notification_sent", False)), None),
         }
     return leads
 
@@ -918,7 +976,48 @@ def get_lead_authoritative_outreach_status(db: Session, lead_id: int) -> Dict[st
         except Exception:
             return ev_st
 
-    def _resolve_state(event, fallback_sent_flag, fallback_status):
+    def _resolve_channel_suppression(channel_name: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+        if channel_name not in ("email", "whatsapp"):
+            return None, None
+        if getattr(lead, "opted_out", False):
+            return "OPTED_OUT", "global_opt_out"
+        if getattr(lead, "marketing_opted_out", False):
+            return "OPTED_OUT", "marketing_opt_out"
+        if channel_name == "email" and getattr(lead, "email_opted_out", False):
+            return "OPTED_OUT", "email_unsubscribed"
+        if channel_name == "whatsapp" and getattr(lead, "whatsapp_opted_out", False):
+            return "OPTED_OUT", "whatsapp_opted_out"
+        if getattr(lead, "historical_import", False):
+            return "SKIPPED_HISTORICAL", "historical_import"
+        consent_rows = (
+            db.query(models.LeadConsentRecord)
+            .filter(models.LeadConsentRecord.lead_id == lead.id)
+            .order_by(models.LeadConsentRecord.id.asc())
+            .all()
+        )
+        consent_map = {str(cr.channel or "").lower(): cr for cr in consent_rows}
+        cr = consent_map.get(channel_name)
+        if cr is not None:
+            if cr.revoked_at is not None or not cr.consent_granted:
+                return "SUPPRESSED", "consent_revoked_or_denied"
+            if not (cr.consent_source and str(cr.consent_source).strip()) or cr.consent_timestamp is None:
+                return "SUPPRESSED", "missing_consent_provenance"
+            return None, None
+        ev_ch = (
+            (lead.permission_evidence or {}).get("channels", {}).get(channel_name, {})
+            if isinstance(getattr(lead, "permission_evidence", None), dict)
+            else {}
+        )
+        cls_tag = str(ev_ch.get("classification") or "").upper()
+        if cls_tag == "REVOKED":
+            return "SUPPRESSED", "consent_revoked_or_denied"
+        if cls_tag in ("DENIED", "CONFLICTING"):
+            return "SUPPRESSED", "channel_consent_denied"
+        if cls_tag in ("MISSING", "ENQUIRY_ONLY"):
+            return "SUPPRESSED", "consent_evidence_unavailable_pending_review"
+        return None, None
+
+    def _resolve_state(event, fallback_sent_flag, fallback_status, channel_name: Optional[str] = None):
         if event:
             status = str(event.delivery_status or "QUEUED").upper()
             is_sent = status in ("SENT", "DELIVERED", "READ", "COMPLETED")
@@ -931,6 +1030,9 @@ def get_lead_authoritative_outreach_status(db: Session, lead_id: int) -> Dict[st
                     getattr(event, "provider_error_message", None) or getattr(event, "failure_reason", None) or "",
                 )
                 is_retryable = cls_info.is_retryable
+            supp_reason = getattr(event, "suppression_reason", None)
+            if not supp_reason and status in ("SUPPRESSED", "OPTED_OUT", "SKIPPED", "SKIPPED_OPT_OUT", "SKIPPED_HISTORICAL"):
+                supp_reason = event.failure_reason or _resolve_channel_suppression(channel_name)[1]
             return {
                 "status": status,
                 "queue_state": _resolve_queue_state(event),
@@ -939,7 +1041,7 @@ def get_lead_authoritative_outreach_status(db: Session, lead_id: int) -> Dict[st
                 "meta_message_id": event.wamid if event.channel == "whatsapp" else None,
                 "template_name": getattr(event, "template_name", None),
                 "failure_reason": event.failure_reason,
-                "suppression_reason": getattr(event, "suppression_reason", None),
+                "suppression_reason": supp_reason,
                 "provider_error_code": err_code,
                 "provider_error_title": getattr(event, "provider_error_title", None),
                 "provider_error_message": getattr(event, "provider_error_message", None),
@@ -952,12 +1054,16 @@ def get_lead_authoritative_outreach_status(db: Session, lead_id: int) -> Dict[st
                 "read_at": getattr(event, "read_at", None),
             }
         elif fallback_sent_flag:
-            return {"status": "SENT", "sent": True, "wamid": None, "failure_reason": None, "provider_error_code": None, "retryable": True, "timestamp": None}
-        elif fallback_status and fallback_status != "NOT_CREATED":
+            return {"status": "SENT", "sent": True, "wamid": None, "failure_reason": None, "suppression_reason": None, "provider_error_code": None, "retryable": True, "timestamp": None}
+        elif fallback_status and str(fallback_status).upper() != "NOT_CREATED":
             stat = str(fallback_status).upper()
-            return {"status": stat, "sent": stat in ("SENT", "DELIVERED", "READ", "COMPLETED"), "wamid": None, "failure_reason": None, "provider_error_code": None, "retryable": True, "timestamp": None}
+            supp_reason = _resolve_channel_suppression(channel_name)[1] if stat in ("SUPPRESSED", "OPTED_OUT", "SKIPPED", "SKIPPED_OPT_OUT", "SKIPPED_HISTORICAL") else None
+            return {"status": stat, "sent": stat in ("SENT", "DELIVERED", "READ", "COMPLETED"), "wamid": None, "failure_reason": None, "suppression_reason": supp_reason, "provider_error_code": None, "retryable": True, "timestamp": None}
         else:
-            return {"status": "NOT_SENT", "sent": False, "wamid": None, "failure_reason": None, "provider_error_code": None, "retryable": True, "timestamp": None}
+            derived_st, derived_reason = _resolve_channel_suppression(channel_name)
+            if derived_st:
+                return {"status": derived_st, "sent": False, "wamid": None, "failure_reason": None, "suppression_reason": derived_reason, "provider_error_code": None, "retryable": False, "timestamp": None}
+            return {"status": "NOT_SENT", "sent": False, "wamid": None, "failure_reason": None, "suppression_reason": None, "provider_error_code": None, "retryable": True, "timestamp": None}
 
     from datetime import datetime, timezone
     now_utc = datetime.now(timezone.utc)
@@ -968,7 +1074,7 @@ def get_lead_authoritative_outreach_status(db: Session, lead_id: int) -> Dict[st
         cooldown_active = (now_utc < retry_time)
         next_retry_iso = retry_time.isoformat()
 
-    wa_state = _resolve_state(wa_ev, lead.welcome_whatsapp_sent, lead.whatsapp_status)
+    wa_state = _resolve_state(wa_ev, lead.welcome_whatsapp_sent, lead.whatsapp_status, channel_name="whatsapp")
     wa_state["next_retry_at"] = next_retry_iso
     wa_state["provider_retry_blocked"] = getattr(lead, "provider_retry_blocked", False)
     wa_state["cooldown_active"] = cooldown_active
@@ -976,8 +1082,8 @@ def get_lead_authoritative_outreach_status(db: Session, lead_id: int) -> Dict[st
 
     return {
         "welcome_whatsapp": wa_state,
-        "welcome_email": _resolve_state(email_ev, lead.welcome_email_sent, lead.email_status),
-        "crm_notification": _resolve_state(crm_ev, lead.notification_sent, None),
+        "welcome_email": _resolve_state(email_ev, lead.welcome_email_sent, lead.email_status, channel_name="email"),
+        "crm_notification": _resolve_state(crm_ev, lead.notification_sent, None, channel_name="crm_group"),
     }
 
 
@@ -2649,11 +2755,74 @@ def enqueue_email_pacing_task(
     existing = db.query(models.EmailPacingQueue).filter(
         models.EmailPacingQueue.lead_id == lead_id
     ).first()
-    if existing:
-        return existing
-
     lead = get_lead(db, lead_id)
     now_utc = datetime.now(tz=timezone.utc)
+
+    if existing:
+        # Allow re-scheduling ONLY when a previously SUPPRESSED/CANCELLED/SKIPPED_OPT_OUT
+        # lead is NOT historical/deleted/opted-out/already-sent AND now holds valid email consent.
+        if (
+            existing.status in ("SUPPRESSED", "CANCELLED", "SKIPPED_OPT_OUT")
+            and lead is not None
+            and not getattr(lead, "historical_import", False)
+            and not getattr(lead, "deleted", False)
+            and not getattr(lead, "is_duplicate", False)
+            and not getattr(lead, "opted_out", False)
+            and not getattr(lead, "marketing_opted_out", False)
+            and not getattr(lead, "email_opted_out", False)
+            and not (getattr(lead, "welcome_email_sent", False) or has_sent_email(db, lead_id, "welcome", "2.0"))
+        ):
+            from app.services.consent_service import evaluate_lead_consent
+            if evaluate_lead_consent(db, lead, "email", lead_id=lead_id).allowed:
+                base_time = anchor_time if anchor_time is not None else now_utc
+                if base_time.tzinfo is None:
+                    base_time = base_time.replace(tzinfo=timezone.utc)
+                last_task = (
+                    db.query(models.EmailPacingQueue)
+                    .filter(
+                        models.EmailPacingQueue.id != existing.id,
+                        models.EmailPacingQueue.status.in_(["QUEUED", "SCHEDULED", "PROCESSING"]),
+                    )
+                    .order_by(models.EmailPacingQueue.scheduled_send_at.desc())
+                    .first()
+                )
+                if last_task and last_task.scheduled_send_at:
+                    last_sched = last_task.scheduled_send_at
+                    if last_sched.tzinfo is None:
+                        last_sched = last_sched.replace(tzinfo=timezone.utc)
+                    if last_sched > base_time:
+                        base_time = last_sched
+                target_scheduled_at = base_time + timedelta(minutes=interval_minutes)
+                existing.correlation_id = correlation_id
+                existing.status = "SCHEDULED"
+                existing.scheduled_send_at = target_scheduled_at
+                existing.attempts = 0
+                existing.worker_id = None
+                existing.last_error = None
+                lead.scheduled_email_time = target_scheduled_at
+                lead.email_status = "SCHEDULED"
+                existing_comm = (
+                    db.query(models.CommunicationEvent)
+                    .filter(
+                        models.CommunicationEvent.lead_id == lead_id,
+                        models.CommunicationEvent.channel == "email",
+                        models.CommunicationEvent.message_type == "WELCOME_EMAIL",
+                    )
+                    .order_by(models.CommunicationEvent.id.desc())
+                    .first()
+                )
+                if existing_comm and str(existing_comm.delivery_status or "").upper() in (
+                    "SUPPRESSED", "CANCELLED", "SKIPPED_OPT_OUT", "OPTED_OUT", "SKIPPED",
+                ):
+                    existing_comm.delivery_status = "SCHEDULED"
+                    existing_comm.email_status = "SCHEDULED"
+                    existing_comm.suppression_reason = None
+                    existing_comm.failure_reason = None
+                    existing_comm.scheduled_at = target_scheduled_at
+                db.commit()
+                db.refresh(existing)
+                return existing
+        return existing
 
     # Historical lead protection check
     if lead and getattr(lead, "historical_import", False):

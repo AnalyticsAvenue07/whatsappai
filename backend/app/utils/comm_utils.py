@@ -324,6 +324,13 @@ def _parse_iso_timestamp_safe(val) -> Optional[str]:
         s = val.strip()
         if not s:
             return None
+        if re.fullmatch(r"\d+(?:\.\d+)?", s):
+            try:
+                num = float(s)
+                sec = num / 1000.0 if num > 1e12 else num
+                return datetime.fromtimestamp(sec, tz=timezone.utc).isoformat()
+            except Exception:
+                return None
         try:
             return datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(timezone.utc).isoformat()
         except Exception:
@@ -415,14 +422,22 @@ def extract_field_data_channel_consent(
     form_data = payload.get("form_data") if isinstance(payload.get("form_data"), dict) else {}
     meta_block = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
     fb_block = payload.get("facebook") if isinstance(payload.get("facebook"), dict) else {}
-    containers = [fields, form_data, meta_block, fb_block, payload]
+    custom_fields = fields.get("custom_fields") if isinstance(fields.get("custom_fields"), dict) else (
+        payload.get("custom_fields") if isinstance(payload.get("custom_fields"), dict) else {}
+    )
+    containers = [fields, custom_fields, form_data, meta_block, fb_block, payload]
 
     form_fields_list = (
         payload.get("field_data")
         or fields.get("field_data")
         or form_data.get("field_data")
+        or meta_block.get("field_data")
+        or fb_block.get("field_data")
         or payload.get("form_fields")
         or fields.get("form_fields")
+        or form_data.get("form_fields")
+        or (fields.get("custom_fields") if isinstance(fields.get("custom_fields"), list) else None)
+        or (payload.get("custom_fields") if isinstance(payload.get("custom_fields"), list) else None)
         or []
     )
     if not isinstance(form_fields_list, list) or not form_fields_list:
@@ -454,8 +469,18 @@ def extract_field_data_channel_consent(
         "consent_evidence_reference", "consent_evidence_ref", "evidence_reference", "evidence_ref", "consent_evidence",
     )
 
-    affirmative_tokens = {"true", "yes", "1", "opted_in", "granted", "consented", "approved", "agree", "agreed", "checked"}
-    negative_tokens = {"false", "no", "0", "opted_out", "denied", "unsubscribed", "revoked", "disagree", "declined"}
+    affirmative_tokens = {
+        "true", "yes", "1", "opted_in", "granted", "consented", "approved",
+        "agree", "agreed", "checked", "i agree", "i consent",
+        "yes, i agree", "yes i agree", "yes, i consent", "yes i consent",
+        "yes_i_agree", "yes_i_consent", "yes, please", "yes, send me updates",
+        "yes, contact me", "yes, contact me on whatsapp", "yes, email me",
+    }
+    negative_tokens = {
+        "false", "no", "0", "opted_out", "denied", "unsubscribed", "revoked",
+        "disagree", "declined", "no, thanks", "no thanks", "no, do not contact",
+        "no do not contact", "i disagree", "do not contact", "opt out",
+    }
     explicit_perm_phrases = (
         "consent", "opt_in", "opt-in", "optin", "permission", "agree", "receive",
         "updates", "contact me", "subscribe", "send me", "marketing", "notifications",
@@ -629,8 +654,18 @@ def extract_source_and_permission_metadata(
         or fields.get("form_fields")
         or []
     )
-    affirmative_tokens = {"true", "yes", "1", "opted_in", "granted", "consented", "approved", "agree", "agreed", "checked"}
-    negative_tokens = {"false", "no", "0", "opted_out", "denied", "unsubscribed", "revoked", "disagree", "declined"}
+    affirmative_tokens = {
+        "true", "yes", "1", "opted_in", "granted", "consented", "approved",
+        "agree", "agreed", "checked", "i agree", "i consent",
+        "yes, i agree", "yes i agree", "yes, i consent", "yes i consent",
+        "yes_i_agree", "yes_i_consent", "yes, please", "yes, send me updates",
+        "yes, contact me", "yes, contact me on whatsapp", "yes, email me",
+    }
+    negative_tokens = {
+        "false", "no", "0", "opted_out", "denied", "unsubscribed", "revoked",
+        "disagree", "declined", "no, thanks", "no thanks", "no, do not contact",
+        "no do not contact", "i disagree", "do not contact", "opt out",
+    }
     permission_keywords = (
         "consent", "opt_in", "opt-in", "optin", "permission", "agree", "receive",
         "updates", "contact me", "subscribe", "send me", "marketing", "notifications",
