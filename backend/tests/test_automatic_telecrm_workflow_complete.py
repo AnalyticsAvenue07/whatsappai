@@ -734,3 +734,237 @@ async def test_historical_lead_isolated_from_new_lead_workflow(wf_env):
     assert db.query(models.EmailPacingQueue).filter_by(lead_id=lead.id).first() is None
     assert db.query(models.LeadConsentRecord).filter_by(lead_id=lead.id).count() == 0
     db.close()
+
+
+# 15. Facebook Lead Ads payload with contact fields solely in field_data
+def test_facebook_field_data_contact_extraction_fallback():
+    now_ms = int(datetime.now(tz=timezone.utc).timestamp() * 1000)
+    raw = {
+        "id": "fb_fd_contacts_01",
+        "status": "Fresh Lead",
+        "fields": {
+            "source": "Facebook Lead Ads",
+            "fb_form_id": "form_contacts_01",
+            "created_on": now_ms,
+            "field_data": [
+                {"name": "first_name", "values": ["Rohan"]},
+                {"name": "last_name", "values": ["Kulkarni"]},
+                {"name": "email_address", "values": ["  Rohan.K@Example.COM "]},
+                {"name": "whatsapp_number", "values": ["+91 98123 45678"]},
+            ],
+        },
+    }
+    norm = TeleCRMSyncService()._normalise_lead(raw)
+    assert norm is not None
+    assert norm.name == "Rohan Kulkarni"
+    assert norm.email == "rohan.k@example.com"
+    assert norm.phone == "+91 98123 45678"
+    assert norm.source_normalized == "FACEBOOK"
+    # Contact fields alone must never fabricate consent
+    assert norm.permission_evidence["channels"]["email"]["classification"] == "MISSING"
+    assert norm.permission_evidence["channels"]["whatsapp"]["classification"] == "MISSING"
+
+
+# 16. Manual POST /api/leads/ deduplicates existing lead_id cleanly without 500
+@pytest.mark.asyncio
+async def test_manual_lead_api_duplicate_prevention(wf_env):
+    TestingSession, _ = wf_env
+    from app.api.leads import create_manual_lead
+
+    db = TestingSession()
+    payload = schemas.LeadCreate(
+        lead_id="man_dup_api_01",
+        name="Sneha Iyer",
+        phone="919822334455",
+        email="sneha@example.com",
+        source="MANUAL",
+    )
+    with patch("app.websocket_manager.manager.send_new_lead_event", new_callable=AsyncMock) as m_ws, \
+         patch("app.services.lead_notification_scheduler.get_lead_notification_scheduler") as m_notif:
+        m_notif.return_value.enqueue_notification_in_tx = MagicMock(return_value=MagicMock(id=10))
+        m_notif.return_value.dispatch_for_lead_now = AsyncMock(return_value=True)
+        first = await create_manual_lead(payload, db)
+        second = await create_manual_lead(payload, db)
+
+    assert first.id == second.id
+    assert db.query(models.Lead).filter_by(lead_id="man_dup_api_01").count() == 1
+    m_ws.assert_awaited_once()
+    assert isinstance(m_ws.call_args.args[0], dict)
+    assert m_ws.call_args.args[0]["lead_id"] == "man_dup_api_01"
+    db.close()
+
+
+# 17. Existing fresh lead updated in TeleCRM with email consent auto-enqueues welcome email
+@pytest.mark.asyncio
+async def test_existing_lead_update_with_new_email_consent_enqueues_welcome_email(wf_env):
+    TestingSession, _ = wf_env
+    now = datetime.now(tz=timezone.utc)
+    now_ms = int(now.timestamp() * 1000)
+
+    raw_initial = {
+        "id": "tcrm_upd_em_01",
+        "status": "Fresh Lead",
+        "fields": {
+            "name": "Arjun Menon",
+            "phone": "919833445566",
+            "email": "arjun@example.com",
+            "source": "Manual Entry",
+            "created_on": now_ms,
+        },
+    }
+    raw_updated = {
+        "id": "tcrm_upd_em_01",
+        "status": "Fresh Lead",
+        "fields": {
+            "name": "Arjun Menon",
+            "phone": "919833445566",
+            "email": "arjun@example.com",
+            "source": "Manual Entry",
+            "created_on": now_ms,
+            "email_consent": True,
+            "email_consent_source": "manual_consent_verified",
+            "email_consent_timestamp": now.isoformat(),
+        },
+    }
+    sched = LeadSyncScheduler()
+    with patch("app.services.lead_notification_scheduler.get_lead_notification_scheduler") as m_notif, \
+         patch("app.websocket_manager.manager.send_new_lead_event", new_callable=AsyncMock), \
+         patch("app.websocket_manager.manager.send_lead_update", new_callable=AsyncMock):
+        m_notif.return_value.enqueue_notification_in_tx = MagicMock(return_value=MagicMock(id=11))
+        m_notif.return_value.dispatch_for_lead_now = AsyncMock(return_value=True)
+        await sched._process_lead(TeleCRMSyncService()._normalise_lead(raw_initial), False)
+
+        db = TestingSession()
+        lead = crud.get_lead_by_external_id(db, "tcrm_upd_em_01")
+        assert db.query(models.EmailPacingQueue).filter_by(lead_id=lead.id).first() is None
+        db.close()
+
+        await sched._process_lead(TeleCRMSyncService()._normalise_lead(raw_updated), False)
+
+        db = TestingSession()
+        lead = crud.get_lead_by_external_id(db, "tcrm_upd_em_01")
+        assert evaluate_lead_consent(db, lead, "email").allowed is True
+        assert db.query(models.EmailPacingQueue).filter_by(lead_id=lead.id).count() == 1
+        assert evaluate_lead_consent(db, lead, "whatsapp").allowed is False
+        db.close()
+
+
+# 18. Email-only unsubscribe does NOT flip global status to Replied or block WhatsApp
+@pytest.mark.asyncio
+async def test_email_unsubscribe_preserves_whatsapp_eligibility_and_cancels_email_followups(wf_env):
+    TestingSession, _ = wf_env
+    from app.services.awareness_eligibility import awareness_ineligibility_reason
+    from app.services.awareness_email_scheduler import AwarenessEmailScheduler
+    from app.services.email_conversation_handler import EmailConversationHandler
+
+    db = TestingSession()
+    ts = datetime.now(tz=timezone.utc)
+    lead = crud.create_lead(
+        db,
+        schemas.LeadCreate(
+            lead_id="em_unsub_iso_01",
+            name="Neha Verma",
+            phone="919844556677",
+            email="neha@example.com",
+            status="Fresh Lead",
+            source="Website",
+        ),
+    )
+    ConsentService.record_consent(db, lead.id, "email", True, "web_form", ts, evidence_reference="em_01")
+    ConsentService.record_consent(db, lead.id, "whatsapp", True, "web_form", ts, evidence_reference="wa_01")
+    aw_row = models.LeadEmailFollowup(
+        lead_id=lead.id,
+        stage=0,
+        template_name="stage0_first_awareness",
+        scheduled_at=ts - timedelta(minutes=1),
+        status="pending",
+    )
+    db.add(aw_row)
+    db.commit()
+
+    with patch("app.services.email_conversation_handler.SessionLocal", TestingSession):
+        await EmailConversationHandler.process_inbound_email(
+            sender_email="neha@example.com",
+            sender_name="Neha Verma",
+            subject="Re: Welcome",
+            body="Unsubscribe",
+            message_id="<unsub-msg-1@example.com>",
+        )
+
+    db.refresh(lead)
+    db.refresh(aw_row)
+    assert lead.email_opted_out is True
+    assert lead.whatsapp_opted_out is False
+    assert lead.status == "Fresh Lead"  # Must NOT be rewritten to "Replied"
+    assert aw_row.status == "skipped_opted_out"
+    assert evaluate_lead_consent(db, lead, "email").allowed is False
+    assert evaluate_lead_consent(db, lead, "whatsapp").allowed is True
+    assert awareness_ineligibility_reason(lead, db=None) == "email_unsubscribed"
+
+    # Also verify AwarenessEmailScheduler marks pending rows skipped_opted_out terminally
+    aw_row2 = models.LeadEmailFollowup(
+        lead_id=lead.id,
+        stage=1,
+        template_name="stage1_aw_followup1",
+        scheduled_at=ts - timedelta(minutes=1),
+        status="pending",
+    )
+    db.add(aw_row2)
+    db.commit()
+    db.refresh(aw_row2)
+    with patch("app.services.awareness_email_scheduler.SessionLocal", TestingSession):
+        ok = await AwarenessEmailScheduler()._process_followup(aw_row2)
+    assert ok is False
+    db.refresh(aw_row2)
+    assert aw_row2.status == "skipped_opted_out"
+    db.close()
+
+
+# 19. WhatsApp reply cancels initial, post-conversation, and memory follow-ups
+def test_whatsapp_inbound_reply_and_optout_cancel_all_followups(wf_env):
+    TestingSession, _ = wf_env
+    from app.api.whatsapp_cloud import _dispatch_inbound_message
+
+    db = TestingSession()
+    ts = datetime.now(tz=timezone.utc)
+    lead = crud.create_lead(
+        db,
+        schemas.LeadCreate(
+            lead_id="wa_cancel_fu_01",
+            name="Siddharth Nair",
+            phone="919855667788",
+            email="sid@example.com",
+            status="Fresh Lead",
+            source="Facebook",
+        ),
+    )
+    ConsentService.record_consent(db, lead.id, "whatsapp", True, "fb_form", ts)
+    for idx, ftype in enumerate(["INITIAL_5M", "POST_CONVERSATION_15M", "MEMORY"]):
+        db.add(
+            models.LeadFollowupSchedule(
+                lead_id=lead.id,
+                followup_type=ftype,
+                status="PENDING",
+                scheduled_at=ts + timedelta(minutes=5 * (idx + 1)),
+                idempotency_key=f"fu_cancel_{lead.id}_{ftype}",
+            )
+        )
+    db.commit()
+
+    fake_qm = MagicMock()
+    with patch("app.api.webhooks.get_user_queue_manager", return_value=fake_qm), \
+         patch("app.api.whatsapp_cloud.SessionLocal", TestingSession), \
+         patch("app.services.followup_scheduler.get_followup_scheduler", return_value=MagicMock()), \
+         patch("app.services.followup_scheduler.FollowupScheduler.evaluate_lead_followups", new_callable=AsyncMock):
+        _dispatch_inbound_message(
+            value={"contacts": [{"profile": {"name": "Siddharth"}}]},
+            msg={"id": "wamid.INBOUND_01", "from": "919855667788", "type": "text", "text": {"body": "Tell me about fees"}, "timestamp": str(int(ts.timestamp()))},
+            request_id="req_wa_rep_01",
+            recv_ts=ts.isoformat(),
+        )
+
+    statuses = [
+        r.status for r in db.query(models.LeadFollowupSchedule).filter_by(lead_id=lead.id).all()
+    ]
+    assert statuses and all(s == "CANCELLED" for s in statuses)
+    db.close()

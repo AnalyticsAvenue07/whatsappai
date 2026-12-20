@@ -490,7 +490,8 @@ def _dispatch_inbound_message(
             text_upper = message_text.strip().upper()
 
             # Opt-out keywords
-            if text_upper in ("STOP", "UNSUBSCRIBE", "QUIT", "CANCEL"):
+            opt_out_keywords = {"STOP", "UNSUBSCRIBE", "QUIT", "CANCEL", "OPT OUT", "OPTOUT", "REMOVE ME", "DO NOT MESSAGE", "DO NOT CONTACT", "DONT CONTACT"}
+            if text_upper in opt_out_keywords:
                 lead.opted_out = True
                 lead.opted_out_at = now_utc
                 lead.marketing_opted_out = True
@@ -543,6 +544,8 @@ def _dispatch_inbound_message(
                     from app.services.followup_scheduler import FollowupScheduler
                     from app.services.onboarding_workflow import OnboardingWorkflow
                     FollowupScheduler.cancel_initial_followups(db_win, lead.id, reason="candidate_replied")
+                    FollowupScheduler.cancel_post_conversation_followups(db_win, lead.id, reason="candidate_replied")
+                    FollowupScheduler.cancel_memory_followup(db_win, lead.id, reason="candidate_replied")
                     crud.mark_awareness_replied(db_win, lead.id)
                     OnboardingWorkflow.on_followups_stopped_or_completed(
                         db_win, lead, reason="candidate_replied", channel="whatsapp", request_id=request_id

@@ -279,17 +279,65 @@ class TeleCRMSyncService:
                 fields = lead_data
 
             name = self._extract_field(
-                fields, "name", "customer_name", "customerName", "full_name",
+                fields, "name", "customer_name", "customerName", "full_name", "fullname",
                 default=""
             )
+            if not name:
+                first_name = self._extract_field(fields, "first_name", "firstName", default="")
+                last_name = self._extract_field(fields, "last_name", "lastName", default="")
+                if first_name or last_name:
+                    name = f"{first_name} {last_name}".strip()
+
             phone = self._extract_field(
                 fields, "phone", "mobile", "phoneNumber", "phone_number",
+                "mobile_number", "whatsapp_number", "wa_number", "contact_number",
                 default=""
             )
             email = self._extract_field(
                 fields, "email", "emailAddress", "email_address",
+                "work_email", "user_email",
                 default=""
             )
+
+            # Fallback extraction from Facebook Lead Ads field_data / form_fields arrays
+            form_fields = (
+                fields.get("field_data")
+                or lead_data.get("field_data")
+                or fields.get("form_fields")
+                or lead_data.get("form_fields")
+                or (lead_data.get("form_data", {}).get("field_data") if isinstance(lead_data.get("form_data"), dict) else None)
+                or []
+            )
+            if isinstance(form_fields, list) and (not name or not phone or not email):
+                fd_first = ""
+                fd_last = ""
+                for entry in form_fields:
+                    if not isinstance(entry, dict):
+                        continue
+                    fname = str(entry.get("name") or entry.get("key") or entry.get("label") or "").strip().lower()
+                    vals = entry.get("values")
+                    if isinstance(vals, list):
+                        fval = next((str(v).strip() for v in vals if v is not None and str(v).strip()), "")
+                    else:
+                        raw_v = entry.get("value")
+                        fval = str(raw_v).strip() if raw_v is not None else ""
+                    if not fname or not fval:
+                        continue
+                    if not name and fname in ("full_name", "fullname", "name", "customer_name", "your_name"):
+                        name = fval
+                    elif not name and fname in ("first_name", "firstname"):
+                        fd_first = fval
+                    elif not name and fname in ("last_name", "lastname"):
+                        fd_last = fval
+                    elif not phone and fname in ("phone_number", "phone", "mobile", "mobile_number", "whatsapp_number", "wa_number", "contact_number"):
+                        phone = fval
+                    elif not email and fname in ("email", "email_address", "emailaddress", "work_email", "user_email"):
+                        email = fval
+                if not name and (fd_first or fd_last):
+                    name = f"{fd_first} {fd_last}".strip()
+
+            if email:
+                email = email.strip().lower()
             source = self._extract_field(
                 fields, "source", "leadSource", "lead_source", "campaign",
                 default="telecrm"

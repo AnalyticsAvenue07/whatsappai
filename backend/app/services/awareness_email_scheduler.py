@@ -508,6 +508,31 @@ class AwarenessEmailScheduler:
                     "AWARENESS_SKIP | followup_id=%s | lead_id=%s | reason=%s",
                     row.id, row.lead_id, reason,
                 )
+                terminal_opt_out_reasons = {
+                    "opted_out",
+                    "marketing_opted_out",
+                    "email_unsubscribed",
+                    "consent_suppressed:email_unsubscribed",
+                    "consent_suppressed:global_opt_out",
+                    "consent_suppressed:marketing_opt_out",
+                    "consent_suppressed:consent_revoked",
+                }
+                terminal_cancel_reasons = {
+                    "historical_import",
+                    "duplicate_lead",
+                    "linked_to_canonical_lead",
+                    "lead_deleted",
+                }
+                if reason in terminal_opt_out_reasons:
+                    fresh.status = "skipped_opted_out"
+                    if hasattr(fresh, "error_detail"):
+                        fresh.error_detail = f"Suppressed: {reason}"
+                    db.commit()
+                elif reason in terminal_cancel_reasons:
+                    fresh.status = "cancelled"
+                    if hasattr(fresh, "error_detail"):
+                        fresh.error_detail = f"Suppressed: {reason}"
+                    db.commit()
                 return False
         finally:
             db.close()

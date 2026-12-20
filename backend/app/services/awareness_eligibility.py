@@ -56,6 +56,9 @@ def awareness_ineligibility_reason(lead: Any, db: Optional[Any] = None) -> str |
     if bool(getattr(lead, "marketing_opted_out", False)):
         return "marketing_opted_out"
 
+    if bool(getattr(lead, "email_opted_out", False)):
+        return "email_unsubscribed"
+
     if bool(getattr(lead, "initial_followup_sequence_stopped", False)):
         return "initial_followup_sequence_stopped"
 

@@ -292,6 +292,18 @@ class EmailConversationHandler:
                     )
                 except Exception as opt_exc:
                     logger.warning("[{}] EMAIL_OPTOUT_RECORD_ERROR | lead_id={} | err={!r}".format(request_id, lead.id, opt_exc))
+                try:
+                    crud.cancel_lead_followups(
+                        db,
+                        lead.id,
+                        followup_types=["STATUS_EMAIL", "STATUS_EMAIL_FOLLOWUP"],
+                        reason="candidate_email_unsubscribe",
+                    )
+                    db.commit()
+                except Exception:
+                    pass
+                _finalize_dedup_log(db, message_id, lead.id, thread.thread_id, "opted_out")
+                return
 
             # If this lead has active awareness/status/initial follow-up rows, mark them replied/cancelled.
             try:
@@ -309,22 +321,6 @@ class EmailConversationHandler:
                         request_id, lead.id, aw_exc
                     )
                 )
-
-            if is_email_optout:
-                try:
-                    from app.services.followup_scheduler import FollowupScheduler
-                    from app.services.onboarding_workflow import OnboardingWorkflow
-                    crud.cancel_lead_followups(
-                        db,
-                        lead.id,
-                        followup_types=["STATUS_EMAIL", "STATUS_EMAIL_FOLLOWUP"],
-                        reason="candidate_email_unsubscribe",
-                    )
-                    db.commit()
-                except Exception:
-                    pass
-                _finalize_dedup_log(db, message_id, lead.id, thread.thread_id, "opted_out")
-                return
 
             # Candidate replied by email: pause/stop email-dependent & initial follow-ups cleanly
             try:

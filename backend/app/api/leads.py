@@ -71,8 +71,22 @@ async def create_manual_lead(
     logger.info(f"[{request_id}] LEAD_CLASSIFIED | lead_id={lead.lead_id} | status={lead.status or 'Fresh Lead'} | historical=False")
     logger.info(f"[{request_id}] LEAD_ELIGIBLE | lead_id={lead.lead_id} | eligible_for_onboarding=True")
 
-    # DB-First: Create lead and initial timeline events in one transaction
-    db_lead = crud.create_lead(db, lead)
+    # DB-First: Deduplicate by external lead_id before inserting
+    from sqlalchemy.exc import IntegrityError
+    existing_lead = crud.get_lead_by_external_id(db, lead.lead_id) if lead.lead_id else None
+    if existing_lead:
+        logger.info(f"[{request_id}] MANUAL_LEAD_DUPLICATE_SKIPPED | lead_id={lead.lead_id} | db_id={existing_lead.id}")
+        return existing_lead
+
+    try:
+        db_lead = crud.create_lead(db, lead)
+    except IntegrityError:
+        db.rollback()
+        existing_lead = crud.get_lead_by_external_id(db, lead.lead_id) if lead.lead_id else None
+        if existing_lead:
+            logger.info(f"[{request_id}] MANUAL_LEAD_DUPLICATE_RACE_SKIPPED | lead_id={lead.lead_id} | db_id={existing_lead.id}")
+            return existing_lead
+        raise HTTPException(status_code=409, detail="A lead with this identifier already exists.")
 
     # Prepare self-service consent capture link (crud.create_lead already persisted any documented consent in lead.data)
     try:
@@ -85,7 +99,16 @@ async def create_manual_lead(
 
     # Broadcast WebSocket event
     from app.websocket_manager import manager
-    await manager.send_new_lead_event(db_lead.lead_id)
+    await manager.send_new_lead_event({
+        "id": db_lead.id,
+        "lead_id": db_lead.lead_id,
+        "name": db_lead.name,
+        "phone": db_lead.phone,
+        "email": db_lead.email,
+        "source": db_lead.source,
+        "source_normalized": db_lead.source_normalized,
+        "status": db_lead.status,
+    })
 
     # Also ensure independent WhatsApp eligibility is evaluated via onboarding workflow
     from app.services.onboarding_workflow import OnboardingWorkflow

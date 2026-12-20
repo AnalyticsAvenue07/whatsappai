@@ -534,6 +534,27 @@ class LeadSyncScheduler:
                     try:
                         import uuid
                         exist_req_id = f"lc_ex_{uuid.uuid4().hex[:8]}"
+
+                        # Reconcile Welcome Email for existing fresh leads (e.g. when consent arrives on update)
+                        if (
+                            existing_lead.email
+                            and not getattr(existing_lead, "welcome_email_sent", False)
+                        ):
+                            try:
+                                from app.utils.comm_utils import validate_email
+                                from app.services.consent_service import evaluate_lead_consent
+                                from app.services.onboarding_workflow import OnboardingWorkflow
+                                if (
+                                    validate_email(existing_lead.email)
+                                    and not OnboardingWorkflow.is_closed_or_handoff(existing_lead)
+                                    and not OnboardingWorkflow._has_existing_email_send_or_queue(db, existing_lead)
+                                    and evaluate_lead_consent(db, existing_lead, "email", lead_id=existing_lead.id).allowed
+                                ):
+                                    from app.services.email_pacing_scheduler import get_email_pacing_scheduler
+                                    get_email_pacing_scheduler().enqueue_lead(existing_lead.id, exist_req_id)
+                            except Exception as ex_em_err:
+                                logger.error(f"EXISTING_LEAD_EMAIL_RECONCILE_ERROR | lead_id={existing_lead.id} | error={ex_em_err}")
+
                         from app.services.greeting_service import (
                             ensure_fresh_lead_greeting,
                             enqueue_fresh_lead_greeting,
