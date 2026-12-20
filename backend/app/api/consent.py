@@ -22,7 +22,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from sqlalchemy.orm import Session
 
-from app import crud
+from app import crud, models
 from app.config import settings
 from app.database import get_db
 from app.services.consent_service import ConsentService
@@ -83,8 +83,16 @@ def _trigger_post_consent_queues(db: Session, lead: Any, res: Dict[str, Any]) ->
     if res.get("whatsapp_consent") and getattr(lead, "phone", None):
         if not getattr(lead, "welcome_whatsapp_sent", False):
             try:
+                from app.utils.comm_utils import validate_phone_number
                 from app.services.meta_template_registry import MetaTemplateRegistry
                 from app.services.outbound_queue import QueuePriority, get_outbound_queue
+
+                phone_ok, clean_phone, phone_err = validate_phone_number(lead.phone)
+                if not phone_ok:
+                    logger.warning(f"CONSENT_PORTAL_WA_INVALID_PHONE | lead_id={lead.id} | reason={phone_err}")
+                    lead.whatsapp_status = "SUPPRESSED"
+                    db.commit()
+                    return queued
 
                 tmpl_name = (
                     getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
@@ -117,7 +125,7 @@ def _trigger_post_consent_queues(db: Session, lead: Any, res: Dict[str, Any]) ->
                             lead_id=lead.id,
                             channel="whatsapp",
                             message_type="WELCOME_WHATSAPP",
-                            recipient=lead.phone,
+                            recipient=clean_phone,
                             message=f"Template [{tmpl_name}]: {', '.join(str(p) for p in tmpl_params)}",
                             delivery_status="QUEUED",
                             template_name=tmpl_name,
@@ -131,8 +139,8 @@ def _trigger_post_consent_queues(db: Session, lead: Any, res: Dict[str, Any]) ->
                     payload = {
                         "lead_id": lead.id,
                         "event_id": wa_ev.id if wa_ev else None,
-                        "phone": lead.phone,
-                        "recipient": lead.phone,
+                        "phone": clean_phone,
+                        "recipient": clean_phone,
                         "name": lead.name,
                         "message_type": "template",
                         "original_message_type": "WELCOME_WHATSAPP",

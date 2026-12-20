@@ -3320,6 +3320,7 @@ class OutboundQueue:
                 to=phone,
                 template_name=template_name,
                 template_params=template_params,
+                language_code=resolved_lang,
                 request_id=request_id,
                 lead_id=lead_id,
                 event_id=event_id,

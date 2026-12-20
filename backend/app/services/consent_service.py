@@ -355,11 +355,14 @@ class ConsentService:
             "consent_timestamp",
             "consent_at",
             "opt_in_timestamp",
+            "consent_given_at",
             "revoked_at",
             "consent_evidence_reference",
             "consent_evidence_ref",
+            "consent_evidence",
             "evidence_reference",
             "evidence_ref",
+            "marketing_consent",
             "email_consent",
             "email_opt_in",
             "email_optin",
@@ -371,6 +374,7 @@ class ConsentService:
             "email_consent_source",
             "email_consent_timestamp",
             "email_consent_at",
+            "email_consent_evidence",
             "email_revoked_at",
             "whatsapp_consent",
             "whatsapp_opt_in",
@@ -388,6 +392,8 @@ class ConsentService:
             "whatsapp_consent_at",
             "wa_consent_timestamp",
             "wa_consent_at",
+            "whatsapp_consent_evidence",
+            "wa_consent_evidence",
             "whatsapp_revoked_at",
             "wa_revoked_at",
             "permission_text",
@@ -480,6 +486,7 @@ class ConsentService:
                 "reason": (ev.exclusion_reason or ev.status).lower() if not ev.granted else "consent_granted",
                 "consent_source": ev.consent_source,
                 "consent_timestamp": ev.consent_timestamp,
+                "permission_scope": f"marketing_{channel}" if ev.granted or rec is not None else None,
                 "revoked_at": revoked_at_iso,
                 "evidence_ref": ev.evidence_ref,
                 "recorded_by": rec.recorded_by if rec else None,
@@ -651,6 +658,24 @@ class ConsentService:
                     observed_values.append(True)
 
             if not observed_values:
+                from app.utils.comm_utils import extract_field_data_channel_consent
+                fd_consent = extract_field_data_channel_consent(
+                    raw,
+                    channel,
+                    raw_source=getattr(lead, "source", None),
+                )
+                if fd_consent is not None:
+                    if fd_consent.get("conflict"):
+                        observed_values.extend([True, False])
+                    elif fd_consent.get("ambiguous"):
+                        observed_values.append(None)
+                    elif fd_consent.get("granted") is not None:
+                        observed_values.append(bool(fd_consent.get("granted")))
+                    src_raw = src_raw or fd_consent.get("source")
+                    ts_raw = ts_raw if (ts_raw is not None and str(ts_raw).strip() != "") else fd_consent.get("timestamp")
+                    ev_raw = ev_raw or fd_consent.get("evidence_ref")
+
+            if not observed_values:
                 continue
 
             is_ambiguous = any(v is None for v in observed_values)
@@ -689,9 +714,11 @@ class ConsentService:
                         fields.get("consent_timestamp")
                         or fields.get("consent_at")
                         or fields.get("opt_in_timestamp")
+                        or fields.get("consent_given_at")
                         or raw.get("consent_timestamp")
                         or raw.get("consent_at")
                         or raw.get("opt_in_timestamp")
+                        or raw.get("consent_given_at")
                     )
             ts_iso = _parse_optional_timestamp(ts_raw)
 
@@ -709,10 +736,12 @@ class ConsentService:
                     ev_raw = (
                         fields.get(f"{pfx}_consent_evidence_reference")
                         or fields.get(f"{pfx}_consent_evidence_ref")
+                        or fields.get(f"{pfx}_consent_evidence")
                         or fields.get(f"{pfx}_evidence_reference")
                         or fields.get(f"{pfx}_evidence_ref")
                         or raw.get(f"{pfx}_consent_evidence_reference")
                         or raw.get(f"{pfx}_consent_evidence_ref")
+                        or raw.get(f"{pfx}_consent_evidence")
                         or raw.get(f"{pfx}_evidence_reference")
                         or raw.get(f"{pfx}_evidence_ref")
                     )
@@ -722,10 +751,12 @@ class ConsentService:
                     ev_raw = (
                         fields.get("consent_evidence_reference")
                         or fields.get("consent_evidence_ref")
+                        or fields.get("consent_evidence")
                         or fields.get("evidence_reference")
                         or fields.get("evidence_ref")
                         or raw.get("consent_evidence_reference")
                         or raw.get("consent_evidence_ref")
+                        or raw.get("consent_evidence")
                         or raw.get("evidence_reference")
                         or raw.get("evidence_ref")
                     )

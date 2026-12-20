@@ -992,7 +992,7 @@ class LeadCommunicationQueueService:
                         DBLockManager.release_job_lock(db, lock_key)
                         return True
 
-                    from app.utils.comm_utils import normalize_phone
+                    from app.utils.comm_utils import validate_phone_number
                     from app.services.whatsapp_client import (
                         MetaCloudAPIError,
                         MetaRecipientNotAllowlistedError,
@@ -1000,7 +1000,30 @@ class LeadCommunicationQueueService:
                     )
 
                     from app.schemas import GreetingDispatchPayload
-                    clean_phone = normalize_phone(db_lead.phone) if db_lead.phone else ""
+                    is_phone_valid, clean_phone, phone_err = validate_phone_number(db_lead.phone)
+                    if not is_phone_valid:
+                        supp_reason = f"invalid_phone_number:{phone_err or 'invalid'}"
+                        db_lead.whatsapp_status = "SUPPRESSED"
+                        comm_supp = db.query(models.CommunicationEvent).filter(
+                            models.CommunicationEvent.lead_id == lead_id,
+                            models.CommunicationEvent.channel == "whatsapp",
+                            models.CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "template"]),
+                        ).order_by(models.CommunicationEvent.created_at.desc()).first()
+                        if comm_supp and str(comm_supp.delivery_status or "").upper() not in ("SENT", "DELIVERED", "READ"):
+                            comm_supp.delivery_status = "SUPPRESSED"
+                            comm_supp.whatsapp_status = "SUPPRESSED"
+                            comm_supp.suppression_reason = supp_reason
+                            comm_supp.failure_reason = supp_reason
+                        crud.update_communication_queue_status(
+                            db, item.id, status="COMPLETED", error=f"suppressed:{supp_reason}"
+                        )
+                        db.commit()
+                        logger.info(
+                            f"GREETING_SUPPRESSED_INVALID_PHONE | lead_id={lead_id} | "
+                            f"correlation_id={correlation_id} | reason={supp_reason}"
+                        )
+                        DBLockManager.release_job_lock(db, lock_key)
+                        return True
                     tmpl_name = (
                         getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
                         or "aa_freshlead_welcome_v1"
@@ -1039,6 +1062,11 @@ class LeadCommunicationQueueService:
                                 logger.warning(f"GREETING_DUPLICATE_DISPATCH_BLOCKED | lead_id={lead_id} | event_id={comm_ev.id} | reason=concurrent_in_flight")
                                 DBLockManager.release_job_lock(db, lock_key)
                                 return False
+                            elif str(claim_reason).startswith("terminal_"):
+                                crud.update_communication_queue_status(db, item.id, status="COMPLETED", error=claim_reason)
+                                logger.info(f"GREETING_TERMINAL_EVENT_BLOCKED | lead_id={lead_id} | event_id={comm_ev.id} | reason={claim_reason}")
+                                DBLockManager.release_job_lock(db, lock_key)
+                                return True
 
                     dispatch_payload = GreetingDispatchPayload(
                         lead_id=lead_id,

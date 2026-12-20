@@ -483,13 +483,21 @@ class EmailService:
                 "EMAIL_SKIPPED | reason=smtp_not_configured | "
                 f"recipient_email={mask_email(email or '')}"
             )
-            return {"success": False, "status": "skipped", "reason": "smtp_not_configured", "is_permanent": False, "is_timeout": False}
+            return self._record_last_outcome(
+                lead_id,
+                email,
+                {"success": False, "status": "skipped", "reason": "smtp_not_configured", "is_permanent": False, "is_timeout": False},
+            )
 
         if not validate_email(email):
             logger.warning(
                 f"EMAIL_SKIPPED | reason=invalid_email_address | email={mask_email(email or '')!r}"
             )
-            return {"success": False, "status": "skipped", "reason": "invalid_email_address", "is_permanent": True, "is_timeout": False}
+            return self._record_last_outcome(
+                lead_id,
+                email,
+                {"success": False, "status": "skipped", "reason": "invalid_email_address", "is_permanent": True, "is_timeout": False},
+            )
 
         # Defense in depth for customer-facing welcome emails.
         # Internal admin alerts use lead_id=None and retain their existing path.
@@ -626,6 +634,7 @@ class EmailService:
             lead_id=lead_id,
             retry_on_error=retry_on_error,
             outcome_out=outcome,
+            _consent_verified=bool(lead_id is not None and not historical_authorized),
         )
         outcome["success"] = ok
         outcome.setdefault("subject", subject)
@@ -785,6 +794,7 @@ class EmailService:
         lead_id: Optional[int] = None,
         retry_on_error: bool = True,
         outcome_out: Optional[dict] = None,
+        _consent_verified: bool = False,
     ) -> bool:
         """
         Attempt to send an email, retrying on transient errors.
@@ -826,8 +836,8 @@ class EmailService:
                 outcome_out.update({"status": "blocked", "reason": reason, "is_permanent": True, "is_timeout": False})
             return False
 
-        # Re-enforce centralized email consent right before SMTP dispatch
-        if attempt == 1 and lead_id is not None and not historical_campaign_id and not is_catchup_campaign:
+        # Re-enforce centralized email consent right before SMTP dispatch when not already verified in this call
+        if attempt == 1 and not _consent_verified and lead_id is not None and not historical_campaign_id and not is_catchup_campaign:
             from app.services.consent_service import evaluate_lead_consent
             consent_res = evaluate_lead_consent(None, None, "email", lead_id=lead_id)
             if not consent_res.allowed:

@@ -678,10 +678,9 @@ class LeadSyncScheduler:
                 db.commit()
                 db.refresh(new_lead)
 
-                # Persist explicit documented TeleCRM consent (grant or denial) immediately at intake
+                # Prepare self-service consent capture link (crud.create_lead already persisted explicit TeleCRM consent)
                 if not getattr(new_lead, "historical_import", False):
                     from app.services.consent_service import ConsentService
-                    ConsentService.sync_explicit_consent_from_payload(db, new_lead, lead.raw_payload)
                     try:
                         ConsentService.create_consent_capture_link(db, new_lead.id)
                     except Exception as link_err:

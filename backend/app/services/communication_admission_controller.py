@@ -166,8 +166,9 @@ class CommunicationAdmissionController:
             )
             return AdmissionResult(allowed=False, reason="WELCOME_WHATSAPP_ALREADY_SENT")
 
-        # Rule 5: Channel Health Gate (WhatsApp Bridge Readiness & Stabilization - ONLY for WhatsApp channel)
-        if channel in ("whatsapp", "all"):
+        # Rule 5: Channel Health Gate (Legacy Baileys Bridge Readiness - ONLY when transport == 'baileys')
+        wa_transport = str(getattr(settings, "WHATSAPP_TRANSPORT", "cloud_api") or "cloud_api").strip().lower()
+        if channel in ("whatsapp", "all") and wa_transport == "baileys":
             watcher = get_bridge_readiness_watcher()
             if not watcher.is_ready() or not watcher.is_stabilized():
                 remaining_stab = watcher.remaining_stabilization_seconds()
@@ -182,19 +183,20 @@ class CommunicationAdmissionController:
                     retry_after_seconds=max(10, int(remaining_stab)),
                 )
 
-        # Rule 6: Rate Limit & Warm-up Quota Check (OutboundPacer)
-        allowed, reason, retry_secs = get_outbound_pacer().check_rate_limits(db, lead_id)
-        if not allowed:
-            logger.info(
-                f"LEAD_REJECTED | lead_id={lead_id} | channel={channel} | "
-                f"rejection_reason=pacer_limit_exceeded | pacer_reason={reason} | "
-                f"retry_after={retry_secs}s | trigger_source={trigger_source}"
-            )
-            return AdmissionResult(
-                allowed=False,
-                reason=f"PACER_LIMIT_{reason}",
-                retry_after_seconds=retry_secs,
-            )
+        # Rule 6: WhatsApp Rate Limit & Warm-up Quota Check (must NOT block email channel)
+        if channel in ("whatsapp", "all"):
+            allowed, reason, retry_secs = get_outbound_pacer().check_rate_limits(db, lead_id)
+            if not allowed:
+                logger.info(
+                    f"LEAD_REJECTED | lead_id={lead_id} | channel={channel} | "
+                    f"rejection_reason=pacer_limit_exceeded | pacer_reason={reason} | "
+                    f"retry_after={retry_secs}s | trigger_source={trigger_source}"
+                )
+                return AdmissionResult(
+                    allowed=False,
+                    reason=f"PACER_LIMIT_{reason}",
+                    retry_after_seconds=retry_secs,
+                )
 
         # All admission rules passed!
         logger.info(

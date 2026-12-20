@@ -1550,7 +1550,7 @@ class OnboardingWorkflow:
                         summary["recovered"]["initial_followups"] += 1
                         if not dry_run:
                             from app.services.followup_scheduler import FollowupScheduler
-                            anchor_dt = getattr(lead, "greeting_delivered_at", None) or _utc_now()
+                            anchor_dt = getattr(lead, "greeting_delivered_at", None) or datetime.now(tz=timezone.utc)
                             scheduled_cnt = FollowupScheduler.schedule_initial_followups(
                                 db,
                                 lead.id,

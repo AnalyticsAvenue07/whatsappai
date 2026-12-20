@@ -74,10 +74,9 @@ async def create_manual_lead(
     # DB-First: Create lead and initial timeline events in one transaction
     db_lead = crud.create_lead(db, lead)
 
-    # Persist explicit documented consent (if provided in payload) and prepare self-service capture link
+    # Prepare self-service consent capture link (crud.create_lead already persisted any documented consent in lead.data)
     try:
         from app.services.consent_service import ConsentService
-        ConsentService.sync_explicit_consent_from_payload(db, db_lead, db_lead.data)
         ConsentService.create_consent_capture_link(db, db_lead.id)
     except Exception as consent_err:
         logger.warning(f"[{request_id}] MANUAL_LEAD_CONSENT_INIT_WARN | lead_id={db_lead.id} | error={consent_err}")

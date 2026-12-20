@@ -566,12 +566,25 @@ class HistoricalTeleCRMCampaignService:
                     fields.get("consent_timestamp")
                     or fields.get("consent_at")
                     or fields.get("opt_in_timestamp")
+                    or fields.get("consent_given_at")
                     or raw_data.get("consent_timestamp")
                     or raw_data.get("consent_at")
                     or raw_data.get("opt_in_timestamp")
+                    or raw_data.get("consent_given_at")
                 )
             src_str = str(src).strip() if src is not None and str(src).strip() else None
             return src_str, _parse_optional_timestamp(ts_raw), ts_raw
+
+        def _extract_revoked_at(prefix: str) -> Optional[str]:
+            aliases = [prefix] + (["wa"] if prefix == "whatsapp" else [])
+            rev_val = None
+            for pfx in aliases:
+                rev_val = fields.get(f"{pfx}_revoked_at") or raw_data.get(f"{pfx}_revoked_at")
+                if rev_val is not None and str(rev_val).strip() != "":
+                    break
+            if rev_val is None or str(rev_val).strip() == "":
+                rev_val = fields.get("revoked_at") or raw_data.get("revoked_at")
+            return _parse_optional_timestamp(rev_val)
 
         def _validate_data_grant(
             src_val: Optional[str],
@@ -773,6 +786,17 @@ class HistoricalTeleCRMCampaignService:
                 if key in container and container[key] is not None:
                     parsed = _parse_bool_consent(container[key])
                     src, ts_iso, ts_raw = _extract_meta(channel)
+                    rev_iso = _extract_revoked_at(channel)
+                    if rev_iso is not None:
+                        return ConsentEvaluation(
+                            channel=channel,
+                            status="DENIED",
+                            granted=False,
+                            consent_source=src,
+                            consent_timestamp=rev_iso or ts_iso,
+                            evidence_ref=f"lead.data.{container_name}.{key}:revoked",
+                            exclusion_reason="CONSENT_REVOKED_OR_DENIED",
+                        )
                     if parsed is False:
                         return ConsentEvaluation(
                             channel=channel,
@@ -785,6 +809,20 @@ class HistoricalTeleCRMCampaignService:
                         )
                     if parsed is True:
                         return _validate_data_grant(src, ts_iso, ts_raw, f"lead.data.{container_name}.{key}")
+
+        # 3b-ii. Explicit channel revocation timestamp even when grant key is absent
+        flat_rev_iso = _extract_revoked_at(channel)
+        if flat_rev_iso is not None:
+            src, _, _ = _extract_meta(channel)
+            return ConsentEvaluation(
+                channel=channel,
+                status="DENIED",
+                granted=False,
+                consent_source=src,
+                consent_timestamp=flat_rev_iso,
+                evidence_ref=f"lead.data.{channel}_revoked_at",
+                exclusion_reason="CONSENT_REVOKED_OR_DENIED",
+            )
 
         # 3c. Explicit consented_channels list (must explicitly include this channel)
         consented_channels = fields.get("consented_channels") or raw_data.get("consented_channels")
@@ -802,6 +840,52 @@ class HistoricalTeleCRMCampaignService:
                 evidence_ref="lead.data.consented_channels",
                 exclusion_reason="CHANNEL_NOT_IN_CONSENTED_CHANNELS",
             )
+
+        # 3d. Explicit channel-specific opt-in/denial in Facebook/TeleCRM field_data arrays
+        from app.utils.comm_utils import extract_field_data_channel_consent
+        fd_consent = extract_field_data_channel_consent(
+            raw_data,
+            channel,
+            raw_source=getattr(lead, "source", None),
+        )
+        if fd_consent is not None:
+            if fd_consent.get("conflict"):
+                return ConsentEvaluation(
+                    channel=channel,
+                    status="DENIED",
+                    granted=False,
+                    consent_source=fd_consent.get("source"),
+                    consent_timestamp=fd_consent.get("timestamp"),
+                    evidence_ref=fd_consent.get("evidence_ref"),
+                    exclusion_reason="CONFLICTING_CONSENT_SIGNALS",
+                )
+            if fd_consent.get("ambiguous"):
+                return ConsentEvaluation(
+                    channel=channel,
+                    status="UNAVAILABLE_PENDING_REVIEW",
+                    granted=False,
+                    consent_source=fd_consent.get("source"),
+                    consent_timestamp=fd_consent.get("timestamp"),
+                    evidence_ref=fd_consent.get("evidence_ref"),
+                    exclusion_reason="AMBIGUOUS_CONSENT_VALUE",
+                )
+            if fd_consent.get("granted") is False:
+                return ConsentEvaluation(
+                    channel=channel,
+                    status="DENIED",
+                    granted=False,
+                    consent_source=fd_consent.get("source"),
+                    consent_timestamp=fd_consent.get("timestamp"),
+                    evidence_ref=fd_consent.get("evidence_ref"),
+                    exclusion_reason="CHANNEL_CONSENT_DENIED",
+                )
+            if fd_consent.get("granted") is True:
+                return _validate_data_grant(
+                    fd_consent.get("source"),
+                    fd_consent.get("timestamp"),
+                    fd_consent.get("timestamp_raw"),
+                    fd_consent.get("evidence_ref") or f"field_data.{channel}",
+                )
 
         # 4. Unavailable -> fail closed, leave suppressed pending review
         return ConsentEvaluation(

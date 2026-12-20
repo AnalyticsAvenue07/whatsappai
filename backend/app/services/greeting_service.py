@@ -179,10 +179,23 @@ def ensure_fresh_lead_greeting(
         delivered_ev = next((e for e in events if e.delivery_status in ("DELIVERED", "READ")), None)
         return GreetingDecision.ALREADY_DELIVERED, delivered_ev, "lead_greeting_delivered_at_present"
 
-    # Check for active queued / processing tasks
+    # Check for active queued / processing tasks (both CommunicationEvent and durable LeadCommunicationQueue)
     for ev in events:
         if ev.delivery_status in ("QUEUED", "PROCESSING"):
             return GreetingDecision.QUEUED_ALREADY, ev, "greeting_currently_queued_or_processing"
+
+    active_comm_q = (
+        db.query(models.LeadCommunicationQueue)
+        .filter(
+            models.LeadCommunicationQueue.lead_id == lead.id,
+            models.LeadCommunicationQueue.status.in_(["PENDING", "PROCESSING", "UNCERTAIN_TIMEOUT"]),
+        )
+        .first()
+    )
+    if active_comm_q is not None:
+        if active_comm_q.status == "UNCERTAIN_TIMEOUT":
+            return GreetingDecision.TERMINAL, None, "greeting_uncertain_timeout_requires_reconciliation"
+        return GreetingDecision.QUEUED_ALREADY, None, f"greeting_queued_in_comm_queue_{active_comm_q.status.lower()}"
 
     # Check for sent (awaiting webhook status)
     for ev in events:
