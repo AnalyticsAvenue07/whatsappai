@@ -611,7 +611,10 @@ def extract_source_and_permission_metadata(
     form_data = payload.get("form_data") if isinstance(payload.get("form_data"), dict) else {}
     meta_block = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
     fb_block = payload.get("facebook") if isinstance(payload.get("facebook"), dict) else {}
-    containers = [fields, form_data, meta_block, fb_block, payload]
+    custom_fields = fields.get("custom_fields") if isinstance(fields.get("custom_fields"), dict) else (
+        payload.get("custom_fields") if isinstance(payload.get("custom_fields"), dict) else {}
+    )
+    containers = [fields, custom_fields, form_data, meta_block, fb_block, payload]
 
     source_norm = normalize_lead_source(raw_source, payload)
 
@@ -645,13 +648,18 @@ def extract_source_and_permission_metadata(
         "enquiry_submitted": False,
     }
 
-    # Inspect FB/IG field_data / form_fields arrays for exact question text & selection
+    # Inspect FB/IG field_data / form_fields / custom_fields arrays for exact question text & selection
     form_fields_list = (
         payload.get("field_data")
         or fields.get("field_data")
         or form_data.get("field_data")
+        or meta_block.get("field_data")
+        or fb_block.get("field_data")
         or payload.get("form_fields")
         or fields.get("form_fields")
+        or form_data.get("form_fields")
+        or (fields.get("custom_fields") if isinstance(fields.get("custom_fields"), list) else None)
+        or (payload.get("custom_fields") if isinstance(payload.get("custom_fields"), list) else None)
         or []
     )
     affirmative_tokens = {
@@ -728,12 +736,17 @@ def extract_source_and_permission_metadata(
         ch_ts = None
         ch_ref = None
         ch_rev = None
+        ch_scope = None
         if isinstance(ch_nested, dict):
-            ch_granted_raw = ch_nested.get("granted", ch_nested.get("opt_in", ch_nested.get("status")))
+            ch_granted_raw = ch_nested.get(
+                "granted",
+                ch_nested.get("opt_in", ch_nested.get("selection", ch_nested.get("status"))),
+            )
             ch_text = ch_nested.get("permission_text") or ch_nested.get("consent_text") or ch_nested.get("disclaimer_text")
             ch_src = ch_nested.get("source") or ch_nested.get("consent_source")
             ch_ts = ch_nested.get("timestamp") or ch_nested.get("at") or ch_nested.get("consent_timestamp")
             ch_rev = ch_nested.get("revoked_at")
+            ch_scope = ch_nested.get("scope") or ch_nested.get("permission_scope")
             ch_ref = (
                 ch_nested.get("evidence_reference")
                 or ch_nested.get("evidence_ref")
@@ -747,9 +760,22 @@ def extract_source_and_permission_metadata(
 
         if ch_granted_raw is None:
             key_names = (
-                ("email_consent", "email_opt_in", "email_optin", "opt_in_email", "marketing_email_consent", "consent_email", "email_marketing_consent", "newsletter_consent")
+                (
+                    "email_consent", "email_opt_in", "email_optin", "opt_in_email",
+                    "marketing_email_consent", "consent_email", "email_marketing_consent",
+                    "newsletter_consent", "email_permission", "email_consent_status",
+                    "email_opt_in_status", "receive_email_updates",
+                    "Email Consent", "Email Opt-In", "Email Opt-in", "Email Permission",
+                )
                 if ch == "email"
-                else ("whatsapp_consent", "whatsapp_opt_in", "whatsapp_optin", "opt_in_whatsapp", "wa_consent", "wa_opt_in", "wa_optin", "marketing_whatsapp_consent", "consent_whatsapp", "whatsapp_marketing_consent")
+                else (
+                    "whatsapp_consent", "whatsapp_opt_in", "whatsapp_optin", "opt_in_whatsapp",
+                    "wa_consent", "wa_opt_in", "wa_optin", "marketing_whatsapp_consent",
+                    "consent_whatsapp", "whatsapp_marketing_consent", "whatsapp_permission",
+                    "wa_permission", "whatsapp_consent_status", "wa_consent_status",
+                    "whatsapp_opt_in_status", "wa_opt_in_status", "receive_whatsapp_updates",
+                    "WhatsApp Consent", "WhatsApp Opt-In", "WhatsApp Opt-in", "WhatsApp Permission",
+                )
             )
             ch_granted_raw = _extract_nested_value(containers, *key_names)
         if not ch_text:
@@ -764,6 +790,8 @@ def extract_source_and_permission_metadata(
                 *(f"{p}_consent_source" for p in ch_aliases),
                 "consent_source", "opt_in_source",
             )
+            if not ch_src and fb_form_id and source_norm in ("FACEBOOK", "INSTAGRAM") and ch_granted_raw is not None:
+                ch_src = f"facebook_lead_form:{str(fb_form_id).strip()}"
         if not ch_ts:
             ch_ts = _extract_nested_value(
                 containers,
@@ -825,7 +853,11 @@ def extract_source_and_permission_metadata(
         else:
             classification = "MISSING"
 
-        scope_val = f"marketing_{ch}" if classification in ("EXPLICIT_AGREEMENT", "DENIED", "REVOKED", "INCOMPLETE_PROVENANCE") else None
+        scope_val = (
+            str(ch_scope).strip()
+            if ch_scope and str(ch_scope).strip()
+            else (f"marketing_{ch}" if classification in ("EXPLICIT_AGREEMENT", "DENIED", "REVOKED", "INCOMPLETE_PROVENANCE") else None)
+        )
         evidence["channels"][ch] = {
             "selection": ch_granted_raw if ch_granted_raw is None or isinstance(ch_granted_raw, (bool, int, float, str)) else str(ch_granted_raw),
             "permission_text": str(ch_text).strip() if ch_text else None,

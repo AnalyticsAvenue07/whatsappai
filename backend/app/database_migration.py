@@ -249,6 +249,9 @@ def apply_migrations(engine: Engine) -> None:
             """))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_lead_consent_records_lead_id ON lead_consent_records(lead_id);"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_lead_consent_records_channel ON lead_consent_records(channel);"))
+            conn.execute(text("ALTER TABLE lead_consent_records ADD COLUMN IF NOT EXISTS selection VARCHAR(128);"))
+            conn.execute(text("ALTER TABLE lead_consent_records ADD COLUMN IF NOT EXISTS permission_text TEXT;"))
+            conn.execute(text("ALTER TABLE lead_consent_records ADD COLUMN IF NOT EXISTS permission_scope VARCHAR(128);"))
 
             conn.execute(text("""
                 CREATE TABLE IF NOT EXISTS consent_capture_tokens (

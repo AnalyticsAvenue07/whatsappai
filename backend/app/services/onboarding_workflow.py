@@ -1133,6 +1133,23 @@ class OnboardingWorkflow:
             return {"scheduled": False, "reason": preflight_reason}
 
         now_utc = datetime.now(tz=timezone.utc)
+        # Preserve any historical SUPPRESSED/OPTED_OUT/SKIPPED v1.0 event untouched;
+        # allocate a new message_version when scheduling after valid permission is granted.
+        prior_wa_v1 = (
+            db.query(models.CommunicationEvent)
+            .filter(
+                models.CommunicationEvent.lead_id == lead.id,
+                models.CommunicationEvent.channel == "whatsapp",
+                models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
+                models.CommunicationEvent.message_version == "1.0",
+            )
+            .first()
+        )
+        wa_msg_ver = (
+            f"perm_{int(now_utc.timestamp())}"
+            if (prior_wa_v1 is not None and str(prior_wa_v1.delivery_status or "").upper() in ("SUPPRESSED", "OPTED_OUT", "SKIPPED", "FAILED"))
+            else "1.0"
+        )
         ev = crud.create_initial_communication_event(
             db,
             lead_id=lead.id,
@@ -1143,7 +1160,7 @@ class OnboardingWorkflow:
             delivery_status="QUEUED",
             template_name=tmpl_name,
             template_params=tmpl_params,
-            message_version="1.0",
+            message_version=wa_msg_ver,
             priority=1,
             queue_lane="CUSTOMER_WHATSAPP_META",
         )

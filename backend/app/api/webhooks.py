@@ -1047,6 +1047,12 @@ async def telecrm_webhook(
                 email=lead.email or None,
                 status=lead.status or "new",
                 source=lead.source or "telecrm",
+                source_normalized=getattr(lead, "source_normalized", None),
+                fb_campaign_id=getattr(lead, "fb_campaign_id", None),
+                fb_ad_id=getattr(lead, "fb_ad_id", None),
+                fb_form_id=getattr(lead, "fb_form_id", None),
+                source_timestamp=getattr(lead, "source_timestamp", None),
+                permission_evidence=getattr(lead, "permission_evidence", None),
                 data=lead.to_dict(),
             )
             try:
@@ -1068,12 +1074,21 @@ async def telecrm_webhook(
                         consent_payload = dict(lead.raw_payload) if isinstance(lead.raw_payload, dict) else {}
                         if isinstance(payload, dict):
                             for ck in (
-                                "email_consent", "whatsapp_consent", "marketing_consent", "consent",
+                                "email_consent", "email_opt_in", "email_optin", "opt_in_email",
+                                "whatsapp_consent", "whatsapp_opt_in", "whatsapp_optin", "opt_in_whatsapp",
+                                "wa_consent", "wa_opt_in", "wa_optin",
+                                "marketing_consent", "consent", "consented_channels",
+                                "opted_out", "marketing_opted_out",
                                 "email_consent_source", "email_consent_timestamp", "email_consent_at",
+                                "email_revoked_at", "email_permission_text",
                                 "whatsapp_consent_source", "whatsapp_consent_timestamp", "whatsapp_consent_at",
                                 "wa_consent_source", "wa_consent_timestamp", "wa_consent_at",
-                                "consent_source", "consent_timestamp", "consent_given_at",
+                                "whatsapp_revoked_at", "wa_revoked_at", "whatsapp_permission_text",
+                                "consent_source", "consent_timestamp", "consent_given_at", "revoked_at",
                                 "email_consent_evidence", "whatsapp_consent_evidence", "consent_evidence",
+                                "field_data", "form_fields", "custom_fields", "form_data",
+                                "fb_campaign_id", "fb_ad_id", "fb_form_id", "leadgen_form_id", "form_id",
+                                "leadgen_created_time", "form_submitted_at", "source_timestamp",
                             ):
                                 if ck in payload and ck not in consent_payload:
                                     consent_payload[ck] = payload[ck]
@@ -1115,7 +1130,56 @@ async def telecrm_webhook(
                     f"db_id={db_lead.id} | lead_id={lead.lead_id} | request_id={request_id}"
                 )
         else:
-            # --- Update existing lead (prevents duplicate creation & duplicate onboarding) ---
+            # --- Update existing lead (preserves prior explicit consent evidence & revocations) ---
+            from app.services.consent_service import ConsentService
+            from app.utils.comm_utils import extract_source_and_permission_metadata
+
+            incoming_raw = dict(lead.raw_payload) if isinstance(lead.raw_payload, dict) else {}
+            if isinstance(payload, dict):
+                for ck in (
+                    "email_consent", "email_opt_in", "email_optin", "opt_in_email",
+                    "whatsapp_consent", "whatsapp_opt_in", "whatsapp_optin", "opt_in_whatsapp",
+                    "wa_consent", "wa_opt_in", "wa_optin",
+                    "marketing_consent", "consent", "consented_channels",
+                    "opted_out", "marketing_opted_out",
+                    "email_consent_source", "email_consent_timestamp", "email_consent_at",
+                    "email_revoked_at", "email_permission_text",
+                    "whatsapp_consent_source", "whatsapp_consent_timestamp", "whatsapp_consent_at",
+                    "wa_consent_source", "wa_consent_timestamp", "wa_consent_at",
+                    "whatsapp_revoked_at", "wa_revoked_at", "whatsapp_permission_text",
+                    "consent_source", "consent_timestamp", "consent_given_at", "revoked_at",
+                    "email_consent_evidence", "whatsapp_consent_evidence", "consent_evidence",
+                    "field_data", "form_fields", "custom_fields", "form_data",
+                    "fb_campaign_id", "fb_ad_id", "fb_form_id", "leadgen_form_id", "form_id",
+                    "leadgen_created_time", "form_submitted_at", "source_timestamp",
+                ):
+                    if ck in payload and ck not in incoming_raw:
+                        incoming_raw[ck] = payload[ck]
+
+            existing_inner = existing_lead.data if isinstance(existing_lead.data, dict) else None
+            if (
+                isinstance(existing_inner, dict)
+                and isinstance(existing_inner.get("raw_payload"), dict)
+                and "fields" not in existing_inner
+                and "consent" not in existing_inner
+            ):
+                existing_inner = existing_inner["raw_payload"]
+
+            merged_raw = ConsentService.merge_preserving_consent_data(existing_inner, incoming_raw)
+            src_meta = extract_source_and_permission_metadata(
+                lead.source or existing_lead.source,
+                merged_raw if isinstance(merged_raw, dict) else incoming_raw,
+            )
+            src_ts_val = getattr(lead, "source_timestamp", None)
+            if src_ts_val is None and src_meta.get("source_timestamp"):
+                try:
+                    src_ts_val = datetime.fromisoformat(str(src_meta["source_timestamp"]).replace("Z", "+00:00"))
+                except Exception:
+                    src_ts_val = None
+
+            lead_dict_merged = lead.to_dict()
+            lead_dict_merged["raw_payload"] = merged_raw if isinstance(merged_raw, dict) else incoming_raw
+
             update_fields: Dict[str, Any] = {}
             if lead.name:
                 update_fields["name"] = lead.name
@@ -1125,25 +1189,22 @@ async def telecrm_webhook(
                 update_fields["email"] = lead.email
             if lead.status:
                 update_fields["status"] = lead.status
-            update_fields["data"] = lead.to_dict()
+            if lead.source:
+                update_fields["source"] = lead.source
+            update_fields["source_normalized"] = getattr(lead, "source_normalized", None) or src_meta.get("source_normalized") or existing_lead.source_normalized
+            update_fields["fb_campaign_id"] = getattr(lead, "fb_campaign_id", None) or src_meta.get("fb_campaign_id") or existing_lead.fb_campaign_id
+            update_fields["fb_ad_id"] = getattr(lead, "fb_ad_id", None) or src_meta.get("fb_ad_id") or existing_lead.fb_ad_id
+            update_fields["fb_form_id"] = getattr(lead, "fb_form_id", None) or src_meta.get("fb_form_id") or existing_lead.fb_form_id
+            update_fields["source_timestamp"] = existing_lead.source_timestamp or src_ts_val
+            update_fields["permission_evidence"] = src_meta.get("permission_evidence") or existing_lead.permission_evidence
+            update_fields["data"] = lead_dict_merged
 
             db_lead = crud.update_lead(db, existing_lead.id, update_fields)
             db_action = "updated"
             if not getattr(db_lead, "historical_import", False):
-                from app.services.consent_service import ConsentService
-                consent_payload = dict(lead.raw_payload) if isinstance(lead.raw_payload, dict) else {}
-                if isinstance(payload, dict):
-                    for ck in (
-                        "email_consent", "whatsapp_consent", "marketing_consent", "consent",
-                        "email_consent_source", "email_consent_timestamp", "email_consent_at",
-                        "whatsapp_consent_source", "whatsapp_consent_timestamp", "whatsapp_consent_at",
-                        "wa_consent_source", "wa_consent_timestamp", "wa_consent_at",
-                        "consent_source", "consent_timestamp", "consent_given_at",
-                        "email_consent_evidence", "whatsapp_consent_evidence", "consent_evidence",
-                    ):
-                        if ck in payload and ck not in consent_payload:
-                            consent_payload[ck] = payload[ck]
-                ConsentService.sync_explicit_consent_from_payload(db, db_lead, consent_payload)
+                ConsentService.sync_explicit_consent_from_payload(
+                    db, db_lead, merged_raw if isinstance(merged_raw, dict) else incoming_raw
+                )
             logger.info(
                 "LEAD_UPDATED_DB | "
                 f"db_id={existing_lead.id} | "

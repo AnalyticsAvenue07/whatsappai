@@ -282,9 +282,18 @@ class TeleCRMSyncService:
                 fields, "name", "customer_name", "customerName", "full_name", "fullname",
                 default=""
             )
+            if not name and fields is not lead_data:
+                name = self._extract_field(
+                    lead_data, "name", "customer_name", "customerName", "full_name", "fullname",
+                    default=""
+                )
             if not name:
                 first_name = self._extract_field(fields, "first_name", "firstName", default="")
                 last_name = self._extract_field(fields, "last_name", "lastName", default="")
+                if not first_name and fields is not lead_data:
+                    first_name = self._extract_field(lead_data, "first_name", "firstName", default="")
+                if not last_name and fields is not lead_data:
+                    last_name = self._extract_field(lead_data, "last_name", "lastName", default="")
                 if first_name or last_name:
                     name = f"{first_name} {last_name}".strip()
 
@@ -293,11 +302,23 @@ class TeleCRMSyncService:
                 "mobile_number", "whatsapp_number", "wa_number", "contact_number",
                 default=""
             )
+            if not phone and fields is not lead_data:
+                phone = self._extract_field(
+                    lead_data, "phone", "mobile", "phoneNumber", "phone_number",
+                    "mobile_number", "whatsapp_number", "wa_number", "contact_number",
+                    default=""
+                )
             email = self._extract_field(
                 fields, "email", "emailAddress", "email_address",
                 "work_email", "user_email",
                 default=""
             )
+            if not email and fields is not lead_data:
+                email = self._extract_field(
+                    lead_data, "email", "emailAddress", "email_address",
+                    "work_email", "user_email",
+                    default=""
+                )
 
             # Fallback extraction from Facebook Lead Ads field_data / form_fields arrays
             form_fields = (

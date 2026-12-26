@@ -129,8 +129,18 @@ ACTIVE_OR_SENT_COMM_STATUSES = {
     "UNCERTAIN_TIMEOUT",
 }
 
-_AFFIRMATIVE_VALUES = {"true", "yes", "1", "opted_in", "granted", "consented", "approved"}
-_NEGATIVE_VALUES = {"false", "no", "0", "opted_out", "denied", "unsubscribed", "revoked"}
+_AFFIRMATIVE_VALUES = {
+    "true", "yes", "1", "opted_in", "granted", "consented", "approved",
+    "agree", "agreed", "checked", "i agree", "i consent",
+    "yes, i agree", "yes i agree", "yes, i consent", "yes i consent",
+    "yes_i_agree", "yes_i_consent", "yes, please", "yes, send me updates",
+    "yes, contact me", "yes, contact me on whatsapp", "yes, email me",
+}
+_NEGATIVE_VALUES = {
+    "false", "no", "0", "opted_out", "denied", "unsubscribed", "revoked",
+    "disagree", "declined", "no, thanks", "no thanks", "no, do not contact",
+    "no do not contact", "i disagree", "do not contact", "opt out",
+}
 
 
 def _to_utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -712,7 +722,7 @@ class HistoricalTeleCRMCampaignService:
         cn_val = nested_consent.get(channel)
         if cn_val is not None:
             if isinstance(cn_val, dict):
-                raw_cn = cn_val.get("granted", cn_val.get("opt_in", cn_val.get("status")))
+                raw_cn = cn_val.get("granted", cn_val.get("opt_in", cn_val.get("selection", cn_val.get("status"))))
                 observed_parsed.append(_parse_bool_consent(raw_cn) if raw_cn is not None else None)
             else:
                 observed_parsed.append(_parse_bool_consent(cn_val))
@@ -741,7 +751,10 @@ class HistoricalTeleCRMCampaignService:
         channel_nested = nested_consent.get(channel)
         if isinstance(channel_nested, dict):
             parsed = _parse_bool_consent(
-                channel_nested.get("granted", channel_nested.get("opt_in", channel_nested.get("status")))
+                channel_nested.get(
+                    "granted",
+                    channel_nested.get("opt_in", channel_nested.get("selection", channel_nested.get("status"))),
+                )
             )
             src_raw = channel_nested.get("source") or channel_nested.get("consent_source")
             src = str(src_raw).strip() if src_raw is not None and str(src_raw).strip() else None
@@ -978,6 +991,9 @@ class HistoricalTeleCRMCampaignService:
         evidence_reference: Optional[str] = None,
         recorded_by: Optional[str] = None,
         revoked_at: Optional[datetime] = None,
+        selection: Optional[str] = None,
+        permission_text: Optional[str] = None,
+        permission_scope: Optional[str] = None,
     ) -> models.LeadConsentRecord:
         """
         Persist explicit, provenance-backed recipient consent evidence.
@@ -998,6 +1014,13 @@ class HistoricalTeleCRMCampaignService:
         ts_utc = _to_utc(consent_timestamp)
         src_clean = consent_source.strip()
         ev_clean = str(evidence_reference).strip() if evidence_reference and str(evidence_reference).strip() else None
+        sel_clean = str(selection).strip() if selection is not None and str(selection).strip() else None
+        text_clean = str(permission_text).strip() if permission_text and str(permission_text).strip() else None
+        scope_clean = (
+            str(permission_scope).strip()
+            if permission_scope and str(permission_scope).strip()
+            else f"marketing_{channel}"
+        )
         granted_bool = bool(consent_granted)
         target_revoked_at = None if granted_bool else (_to_utc(revoked_at) or ts_utc)
 
@@ -1021,6 +1044,9 @@ class HistoricalTeleCRMCampaignService:
                 and (existing.consent_source or "") == src_clean
                 and prev_ts == ts_utc
                 and (existing.evidence_reference or None) == ev_clean
+                and (getattr(existing, "selection", None) or None) == (sel_clean or getattr(existing, "selection", None))
+                and (getattr(existing, "permission_text", None) or None) == (text_clean or getattr(existing, "permission_text", None))
+                and (getattr(existing, "permission_scope", None) or f"marketing_{channel}") == scope_clean
                 and same_rev_state
             ):
                 return existing
@@ -1029,6 +1055,9 @@ class HistoricalTeleCRMCampaignService:
                 "consent_granted": bool(existing.consent_granted),
                 "consent_source": existing.consent_source,
                 "consent_timestamp": prev_ts.isoformat() if prev_ts else None,
+                "selection": getattr(existing, "selection", None),
+                "permission_text": getattr(existing, "permission_text", None),
+                "permission_scope": getattr(existing, "permission_scope", None),
                 "evidence_reference": existing.evidence_reference,
                 "revoked_at": prev_rev.isoformat() if prev_rev else None,
             }
@@ -1041,6 +1070,11 @@ class HistoricalTeleCRMCampaignService:
             existing.consent_source = src_clean
             existing.consent_timestamp = ts_utc
             existing.evidence_reference = ev_clean
+            if sel_clean is not None:
+                existing.selection = sel_clean
+            if text_clean is not None:
+                existing.permission_text = text_clean
+            existing.permission_scope = scope_clean
             existing.recorded_by = recorded_by
             existing.revoked_at = None if granted_bool else target_revoked_at
             rec = existing
@@ -1053,6 +1087,9 @@ class HistoricalTeleCRMCampaignService:
                 consent_granted=granted_bool,
                 consent_source=src_clean,
                 consent_timestamp=ts_utc,
+                selection=sel_clean,
+                permission_text=text_clean,
+                permission_scope=scope_clean,
                 evidence_reference=ev_clean,
                 recorded_by=recorded_by,
                 revoked_at=target_revoked_at,
@@ -1071,6 +1108,9 @@ class HistoricalTeleCRMCampaignService:
                         "consent_granted": granted_bool,
                         "consent_source": src_clean,
                         "consent_timestamp": ts_utc.isoformat() if ts_utc else None,
+                        "selection": rec.selection,
+                        "permission_text": rec.permission_text,
+                        "permission_scope": rec.permission_scope,
                         "evidence_reference": ev_clean,
                         "recorded_by": recorded_by,
                         "revoked_at": rec.revoked_at.isoformat() if rec.revoked_at else None,

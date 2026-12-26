@@ -11,6 +11,11 @@ import {
   Button,
   Chip,
   Tooltip,
+  Dialog,
+  DialogTitle,
+  DialogContent,
+  DialogActions,
+  Alert,
 } from '@mui/material';
 import SearchIcon from '@mui/icons-material/Search';
 import ClearIcon from '@mui/icons-material/Clear';
@@ -18,7 +23,8 @@ import VisibilityIcon from '@mui/icons-material/Visibility';
 import ChatIcon from '@mui/icons-material/Chat';
 import RefreshIcon from '@mui/icons-material/Refresh';
 import PeopleIcon from '@mui/icons-material/People';
-import { getLeads } from '../services/api';
+import AddIcon from '@mui/icons-material/Add';
+import { getLeads, createLead } from '../services/api';
 import { websocketService } from '../services/websocket';
 import { useNavigate } from 'react-router-dom';
 import { colors } from '../theme/colors';
@@ -38,7 +44,57 @@ export default function LeadList() {
   const [statusTab, setStatusTab] = useState('ALL');
   const [page, setPage] = useState(0);
   const [rowsPerPage, setRowsPerPage] = useState(10);
+  const [addOpen, setAddOpen] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState('');
+  const [newLeadForm, setNewLeadForm] = useState({
+    lead_id: '',
+    name: '',
+    phone: '',
+    email: '',
+    status: 'Fresh Lead',
+  });
   const navigate = useNavigate();
+
+  const resetNewLeadForm = () => {
+    setNewLeadForm({
+      lead_id: '',
+      name: '',
+      phone: '',
+      email: '',
+      status: 'Fresh Lead',
+    });
+    setCreateError('');
+  };
+
+  const handleCreateManualLead = async () => {
+    setCreateError('');
+    const externalId = newLeadForm.lead_id.trim() || `manual_${Date.now()}`;
+    if (!newLeadForm.name.trim()) {
+      setCreateError('Lead name is required.');
+      return;
+    }
+    const payload = {
+      lead_id: externalId,
+      name: newLeadForm.name.trim(),
+      phone: newLeadForm.phone.trim() || undefined,
+      email: newLeadForm.email.trim() || undefined,
+      status: newLeadForm.status.trim() || 'Fresh Lead',
+      source: 'MANUAL',
+    };
+    setCreating(true);
+    try {
+      await createLead(payload);
+      setAddOpen(false);
+      resetNewLeadForm();
+      await loadLeads();
+    } catch (err) {
+      const detail = err?.response?.data?.detail || err?.message || 'Failed to create lead.';
+      setCreateError(typeof detail === 'string' ? detail : JSON.stringify(detail));
+    } finally {
+      setCreating(false);
+    }
+  };
 
   const loadLeads = useCallback(async (isSilent = false) => {
     if (!isSilent) setRefreshing(true);
@@ -395,6 +451,26 @@ export default function LeadList() {
           />
 
           <Button
+            variant="contained"
+            size="small"
+            startIcon={<AddIcon sx={{ fontSize: 18 }} />}
+            onClick={() => {
+              resetNewLeadForm();
+              setAddOpen(true);
+            }}
+            sx={{
+              bgcolor: colors.primary.main,
+              borderRadius: 2,
+              px: 2,
+              py: 0.8,
+              fontWeight: 700,
+              '&:hover': { bgcolor: colors.primary.dark },
+            }}
+          >
+            Add Lead
+          </Button>
+
+          <Button
             variant="outlined"
             size="small"
             startIcon={
@@ -472,6 +548,66 @@ export default function LeadList() {
         }}
         onRowClick={(row) => navigate(`/leads/${row.id}/conversations`)}
       />
+
+      {/* Manual Lead Creation Dialog (Eligibility Evaluated Automatically) */}
+      <Dialog
+        open={addOpen}
+        onClose={() => !creating && setAddOpen(false)}
+        maxWidth="sm"
+        fullWidth
+      >
+        <DialogTitle sx={{ fontWeight: 800 }}>Add Manual Lead</DialogTitle>
+        <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 1 }}>
+          <Alert severity="info" sx={{ fontSize: '0.78rem' }}>
+            Channel eligibility for email and WhatsApp is evaluated automatically from available
+            source information and permission evidence. Opt-out, revocation, and suppression
+            protections are preserved.
+          </Alert>
+          {createError && (
+            <Alert severity="error" sx={{ fontSize: '0.78rem' }}>
+              {createError}
+            </Alert>
+          )}
+          <TextField
+            label="External Lead ID (optional)"
+            size="small"
+            value={newLeadForm.lead_id}
+            onChange={(e) => setNewLeadForm({ ...newLeadForm, lead_id: e.target.value })}
+            placeholder="Auto-generated if blank"
+          />
+          <TextField
+            label="Name"
+            size="small"
+            required
+            value={newLeadForm.name}
+            onChange={(e) => setNewLeadForm({ ...newLeadForm, name: e.target.value })}
+          />
+          <Box sx={{ display: 'flex', gap: 1.5 }}>
+            <TextField
+              label="Phone"
+              size="small"
+              fullWidth
+              value={newLeadForm.phone}
+              onChange={(e) => setNewLeadForm({ ...newLeadForm, phone: e.target.value })}
+              placeholder="+919876543210"
+            />
+            <TextField
+              label="Email"
+              size="small"
+              fullWidth
+              value={newLeadForm.email}
+              onChange={(e) => setNewLeadForm({ ...newLeadForm, email: e.target.value })}
+              placeholder="name@example.com"
+            />
+          </Box>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setAddOpen(false)} disabled={creating}>Cancel</Button>
+          <Button variant="contained" onClick={handleCreateManualLead} disabled={creating}>
+            {creating ? 'Creating...' : 'Create Lead'}
+          </Button>
+        </DialogActions>
+      </Dialog>
     </Box>
   );
 }

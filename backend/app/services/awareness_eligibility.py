@@ -60,7 +60,19 @@ def awareness_ineligibility_reason(lead: Any, db: Optional[Any] = None) -> str |
         return "email_unsubscribed"
 
     if bool(getattr(lead, "initial_followup_sequence_stopped", False)):
-        return "initial_followup_sequence_stopped"
+        stop_reason = str(getattr(lead, "sequence_stop_reason", "") or "").strip().lower()
+        # Keep email and WhatsApp follow-up states independent:
+        # WhatsApp-only provider failures or WhatsApp-only opt-outs must NOT stop email awareness follow-ups.
+        whatsapp_only_stop = (
+            stop_reason.startswith("provider_")
+            or stop_reason.startswith("greeting_")
+            or stop_reason.startswith("whatsapp_")
+            or stop_reason.startswith("wa_")
+            or stop_reason.startswith("invalid_phone")
+            or stop_reason in ("131049", "131026", "130472", "outbound_failure", "dead_letter")
+        )
+        if not whatsapp_only_stop:
+            return "initial_followup_sequence_stopped"
 
     if bool(getattr(lead, "post_conversation_followup_stopped", False)):
         return "post_conversation_followup_stopped"

@@ -1122,7 +1122,6 @@ class LeadSyncScheduler:
                     )
 
             return result
-            return None
         except Exception as audit_err:
             logger.error(f"CUSTOMER_INTAKE_AUDIT_ERROR | error={audit_err}")
             return None

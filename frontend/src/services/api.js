@@ -39,6 +39,12 @@ export const getLead = async (leadId) => {
   return response.data;
 };
 
+export const createLead = async (payload) => {
+  const response = await api.post('/leads/', payload);
+  return response.data;
+};
+
+
 export const updateLeadStatus = async (leadId, status, reason = null) => {
   const response = await api.patch(`/leads/${leadId}/status`, { status, reason });
   return response.data;

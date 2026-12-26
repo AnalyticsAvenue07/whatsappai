@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from typing import List, Optional
-from app import crud, schemas
+from app import crud, models, schemas
 from app.database import get_db
 
 router = APIRouter(prefix="/leads", tags=["leads"])
@@ -57,25 +57,92 @@ async def create_manual_lead(
             )
         lead.phone = clean_phone
 
-    # Enforce MANUAL normalized source while preserving any admin-supplied permission evidence
-    # (never auto-grants permission just because an administrator entered contact details).
+    if lead.email:
+        lead.email = lead.email.strip().lower()
+
+    # Enforce MANUAL normalized source and strictly validate any supplied permission evidence.
+    # Never auto-grant permission from email/phone presence, MANUAL source, or absence of opt-out.
+    # Reject fabricated or incomplete permission evidence with HTTP 422.
     if not lead.source:
         lead.source = "MANUAL"
     lead.source_normalized = "MANUAL"
     from app.utils.comm_utils import mask_phone, mask_email, extract_source_and_permission_metadata
-    src_meta = extract_source_and_permission_metadata(lead.source, lead.data if isinstance(lead.data, dict) else {})
-    if not lead.permission_evidence:
-        lead.permission_evidence = src_meta.get("permission_evidence")
+    from app.services.consent_service import ConsentService
+
+    try:
+        validated_perms = {
+            "email": ConsentService.validate_explicit_permission_input("email", lead.email_permission),
+            "whatsapp": ConsentService.validate_explicit_permission_input("whatsapp", lead.whatsapp_permission),
+        }
+        raw_data_dict = dict(lead.data) if isinstance(lead.data, dict) else {}
+        ConsentService.reject_unverified_permission_evidence(
+            lead.permission_evidence,
+            validated_permissions=validated_perms,
+            raw_data=raw_data_dict,
+        )
+    except ValueError as perm_err:
+        raise HTTPException(status_code=422, detail=str(perm_err))
+
+    # Build factual normalized permission_evidence reflecting any validated inputs
+    evidence_input_data = dict(raw_data_dict)
+    if any(v is not None for v in validated_perms.values()):
+        consent_block = dict(evidence_input_data.get("consent")) if isinstance(evidence_input_data.get("consent"), dict) else {}
+        for ch, p_val in validated_perms.items():
+            if p_val is not None:
+                consent_block[ch] = {
+                    "granted": p_val["granted"],
+                    "selection": p_val["selection"],
+                    "permission_text": p_val["permission_text"],
+                    "source": p_val["source"],
+                    "timestamp": p_val["timestamp"],
+                    "scope": p_val["scope"],
+                    "evidence_ref": p_val["evidence_ref"],
+                    "recorded_by": p_val["recorded_by"],
+                    **({"revoked_at": p_val["revoked_at"]} if p_val.get("revoked_at") else {}),
+                }
+        evidence_input_data["consent"] = consent_block
+        lead.data = evidence_input_data
+    src_meta = extract_source_and_permission_metadata(lead.source, evidence_input_data)
+    lead.permission_evidence = src_meta.get("permission_evidence")
     logger.info(f"[{request_id}] LEAD_RECEIVED | source=MANUAL | original_source={lead.source} | name={lead.name} | phone={mask_phone(lead.phone)} | email={mask_email(lead.email)}")
     logger.info(f"[{request_id}] LEAD_VALIDATED | lead_id={lead.lead_id} | is_valid=True")
     logger.info(f"[{request_id}] LEAD_CLASSIFIED | lead_id={lead.lead_id} | status={lead.status or 'Fresh Lead'} | historical=False")
     logger.info(f"[{request_id}] LEAD_ELIGIBLE | lead_id={lead.lead_id} | eligible_for_onboarding=True")
 
-    # DB-First: Deduplicate by external lead_id before inserting
+    # DB-First: Deduplicate by external lead_id, normalized phone, or email (when phone absent) before inserting
     from sqlalchemy.exc import IntegrityError
     existing_lead = crud.get_lead_by_external_id(db, lead.lead_id) if lead.lead_id else None
+    if not existing_lead and lead.phone:
+        existing_lead = (
+            db.query(models.Lead)
+            .filter(
+                models.Lead.phone == lead.phone,
+                models.Lead.is_duplicate.is_(False),
+            )
+            .order_by(models.Lead.id.asc())
+            .first()
+        )
+        if existing_lead and getattr(existing_lead, "deleted", False):
+            existing_lead = None
+    if not existing_lead and not lead.phone and lead.email:
+        from sqlalchemy import func
+        norm_email = lead.email.strip().lower()
+        existing_lead = (
+            db.query(models.Lead)
+            .filter(
+                func.lower(models.Lead.email) == norm_email,
+                models.Lead.is_duplicate.is_(False),
+            )
+            .order_by(models.Lead.id.asc())
+            .first()
+        )
+        if existing_lead and getattr(existing_lead, "deleted", False):
+            existing_lead = None
     if existing_lead:
-        logger.info(f"[{request_id}] MANUAL_LEAD_DUPLICATE_SKIPPED | lead_id={lead.lead_id} | db_id={existing_lead.id}")
+        logger.info(
+            f"[{request_id}] MANUAL_LEAD_DUPLICATE_SKIPPED | lead_id={lead.lead_id} | "
+            f"existing_db_id={existing_lead.id} | existing_lead_id={existing_lead.lead_id}"
+        )
         return existing_lead
 
     try:
@@ -128,6 +195,158 @@ async def create_manual_lead(
 
     db.refresh(db_lead)
     return db_lead
+
+
+@router.post("/{lead_id}/permissions", summary="Record Explicit Channel-Specific Permission Evidence")
+async def record_lead_permissions(
+    lead_id: int,
+    payload: schemas.LeadPermissionUpdate,
+    db: Session = Depends(get_db),
+):
+    """
+    POST /leads/{lead_id}/permissions
+
+    Record explicit, validated, independent email and/or WhatsApp permission evidence
+    for an existing lead. Preserves existing evidence and revocations (older/stale grants
+    cannot overwrite a newer revocation). Automatically schedules only validly permitted,
+    non-opted-out channels without affecting the other channel.
+    """
+    import uuid
+    from datetime import datetime, timezone
+    from app.services.consent_service import ConsentService
+    from app.services.onboarding_workflow import OnboardingWorkflow
+    from app.utils.comm_utils import extract_source_and_permission_metadata, validate_email
+
+    lead = crud.get_lead(db, lead_id)
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+
+    if getattr(lead, "historical_import", False):
+        raise HTTPException(status_code=400, detail="Historical leads cannot receive manual marketing grants via this endpoint.")
+
+    try:
+        validated = {
+            "email": ConsentService.validate_explicit_permission_input("email", payload.email_permission),
+            "whatsapp": ConsentService.validate_explicit_permission_input("whatsapp", payload.whatsapp_permission),
+        }
+    except ValueError as err:
+        raise HTTPException(status_code=422, detail=str(err))
+
+    if not any(v is not None for v in validated.values()):
+        raise HTTPException(
+            status_code=422,
+            detail="Provide explicit email_permission and/or whatsapp_permission with complete evidence fields.",
+        )
+
+    existing_data = dict(lead.data) if isinstance(lead.data, dict) else {}
+    consent_block = dict(existing_data.get("consent")) if isinstance(existing_data.get("consent"), dict) else {}
+    recorded_channels = {}
+    preserved_revocations = []
+
+    for ch, p_val in validated.items():
+        if p_val is None:
+            continue
+        ts_dt = datetime.fromisoformat(p_val["timestamp"])
+        rev_dt = datetime.fromisoformat(p_val["revoked_at"]) if p_val.get("revoked_at") else None
+
+        existing_rec = (
+            db.query(models.LeadConsentRecord)
+            .filter(
+                models.LeadConsentRecord.lead_id == lead.id,
+                models.LeadConsentRecord.channel == ch,
+            )
+            .order_by(models.LeadConsentRecord.id.desc())
+            .first()
+        )
+        if existing_rec is not None and (existing_rec.revoked_at is not None or not existing_rec.consent_granted):
+            prev_ref = existing_rec.revoked_at or existing_rec.consent_timestamp
+            if prev_ref and prev_ref.tzinfo is None:
+                prev_ref = prev_ref.replace(tzinfo=timezone.utc)
+            if p_val["granted"] and prev_ref is not None and ts_dt <= prev_ref:
+                preserved_revocations.append(ch)
+                continue
+
+        # Never silently grant over active opt-out flags
+        is_ch_opted_out = bool(
+            getattr(lead, "opted_out", False)
+            or getattr(lead, "marketing_opted_out", False)
+            or (ch == "email" and getattr(lead, "email_opted_out", False))
+            or (ch == "whatsapp" and getattr(lead, "whatsapp_opted_out", False))
+        )
+        effective_grant = bool(p_val["granted"] and not is_ch_opted_out)
+        effective_rev = rev_dt if not effective_grant else None
+        if not effective_grant and effective_rev is None:
+            effective_rev = ts_dt
+
+        rec = ConsentService.record_consent(
+            db=db,
+            lead_id=lead.id,
+            channel=ch,
+            consent_granted=effective_grant,
+            consent_source=p_val["source"],
+            consent_timestamp=ts_dt,
+            evidence_reference=p_val["evidence_ref"],
+            recorded_by=p_val["recorded_by"],
+            revoked_at=effective_rev,
+            selection=p_val["selection"],
+            permission_text=p_val["permission_text"],
+            permission_scope=p_val["scope"],
+        )
+        if not effective_grant:
+            ConsentService._suppress_channel_queues(db, lead.id, ch, reason="explicit_permission_denied_or_revoked")
+            if not is_ch_opted_out:
+                if ch == "email" and str(getattr(lead, "email_status", "") or "").upper() not in ("SENT", "DELIVERED", "READ", "COMPLETED"):
+                    lead.email_status = "SUPPRESSED"
+                elif ch == "whatsapp" and str(getattr(lead, "whatsapp_status", "") or "").upper() not in ("SENT", "DELIVERED", "READ", "COMPLETED"):
+                    lead.whatsapp_status = "SUPPRESSED"
+            db.commit()
+        recorded_channels[ch] = rec.id
+        consent_block[ch] = {
+            "granted": effective_grant,
+            "selection": p_val["selection"],
+            "permission_text": p_val["permission_text"],
+            "source": p_val["source"],
+            "timestamp": p_val["timestamp"],
+            "scope": p_val["scope"],
+            "evidence_ref": p_val["evidence_ref"],
+            "recorded_by": p_val["recorded_by"],
+            **({"revoked_at": effective_rev.isoformat()} if effective_rev else {}),
+        }
+
+    if consent_block:
+        existing_data["consent"] = consent_block
+        lead.data = existing_data
+        meta = extract_source_and_permission_metadata(lead.source, existing_data)
+        lead.permission_evidence = meta.get("permission_evidence")
+        db.commit()
+        db.refresh(lead)
+
+    # Automatically schedule any newly granted, eligible channel (respects OUTBOUND_AUTOMATION_ENABLED)
+    req_id = f"perm_{uuid.uuid4().hex[:10]}"
+    queued = {"email_scheduled": False, "whatsapp_scheduled": False}
+    from app.config import settings
+    if getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False) and not OnboardingWorkflow.is_closed_or_handoff(lead):
+        if "email" in recorded_channels and validated["email"] and validated["email"]["granted"]:
+            if lead.email and validate_email(lead.email) and not OnboardingWorkflow._has_existing_email_send_or_queue(db, lead):
+                from app.services.email_pacing_scheduler import get_email_pacing_scheduler
+                ep = get_email_pacing_scheduler().enqueue_lead(lead.id, req_id)
+                queued["email_scheduled"] = ep is not None and getattr(ep, "status", None) in ("QUEUED", "SCHEDULED", "COMPLETED")
+                if queued["email_scheduled"]:
+                    lead.email_status = "SCHEDULED"
+                    db.commit()
+        if "whatsapp" in recorded_channels and validated["whatsapp"] and validated["whatsapp"]["granted"]:
+            wa_res = OnboardingWorkflow.schedule_welcome_whatsapp_for_lead(
+                db, lead, request_id=req_id, trigger_source="explicit_permission_recorded", advance_stage=False
+            )
+            queued["whatsapp_scheduled"] = bool(wa_res.get("scheduled"))
+
+    return {
+        "lead_id": lead.id,
+        "recorded_channels": recorded_channels,
+        "preserved_revocations": preserved_revocations,
+        "queued": queued,
+        "consent_summary": ConsentService.get_lead_consent_summary(db, lead),
+    }
 
 
 @router.get("/{lead_id}", response_model=schemas.LeadResponse)

@@ -423,6 +423,7 @@ class ConsentService:
             "wa_permission_text",
             "field_data",
             "form_fields",
+            "custom_fields",
             "fb_campaign_id",
             "fb_ad_id",
             "fb_form_id",
@@ -458,7 +459,198 @@ class ConsentService:
                     merged_nested[ch] = existing_nested[ch]
             merged["consent"] = merged_nested
 
+        # Also preserve nested custom_fields/form_data/meta/facebook blocks on partial updates
+        for block_key in ("custom_fields", "form_data", "meta", "facebook"):
+            ex_blk = existing_data.get(block_key)
+            in_blk = merged.get(block_key)
+            if isinstance(ex_blk, dict):
+                merged_blk = dict(in_blk) if isinstance(in_blk, dict) else {}
+                for k in consent_top_keys:
+                    if k in ex_blk and (k not in merged_blk or merged_blk.get(k) is None):
+                        merged_blk[k] = ex_blk[k]
+                if merged_blk:
+                    merged[block_key] = merged_blk
+            elif isinstance(ex_blk, list) and not in_blk:
+                merged[block_key] = ex_blk
+
         return merged
+
+    _DISALLOWED_FABRICATED_MARKERS = frozenset({
+        "n/a", "na", "none", "null", "nil", "unknown", "tbd", "todo", "-", ".",
+        "auto", "auto_granted", "auto-granted", "inferred", "assumed", "implicit",
+        "default", "system_default", "manual_default", "phone_present",
+        "email_present", "no_opt_out", "absence_of_opt_out", "lead_source",
+        "test_fake", "placeholder",
+    })
+
+    @classmethod
+    def _is_placeholder_value(cls, val: Optional[str]) -> bool:
+        if val is None:
+            return True
+        clean = str(val).strip()
+        if not clean:
+            return True
+        return clean.lower() in cls._DISALLOWED_FABRICATED_MARKERS
+
+    @classmethod
+    def validate_explicit_permission_input(
+        cls,
+        channel: str,
+        perm_input: Any,
+        *,
+        require_complete_for_grant: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Strictly validate an explicit per-channel permission payload (e.g. from manual lead
+        creation or permission update API). Never infers, defaults, or fabricates fields.
+
+        Raises ValueError on incomplete, ambiguous, cross-channel, or fabricated evidence.
+        """
+        norm_ch = str(channel or "").strip().lower()
+        if norm_ch not in ("email", "whatsapp"):
+            raise ValueError(f"Unsupported permission channel: {channel}")
+        if perm_input is None:
+            return None
+
+        if hasattr(perm_input, "model_dump"):
+            raw = perm_input.model_dump()
+        elif hasattr(perm_input, "dict"):
+            raw = perm_input.dict()
+        elif isinstance(perm_input, dict):
+            raw = dict(perm_input)
+        else:
+            raise ValueError(f"{norm_ch}_permission must be an object with explicit evidence fields")
+
+        # Treat completely empty object as omitted
+        if all(raw.get(k) is None or (isinstance(raw.get(k), str) and not raw.get(k).strip()) for k in raw.keys()):
+            return None
+
+        sel_raw = raw.get("selection")
+        if sel_raw is None:
+            raise ValueError(f"{norm_ch}_permission.selection is required (explicit affirmative or negative selection)")
+        parsed_sel = _parse_bool_consent(sel_raw)
+        if parsed_sel is None:
+            raise ValueError(
+                f"{norm_ch}_permission.selection '{sel_raw}' is ambiguous; use an explicit affirmative "
+                "(e.g. true, 'Yes, I agree') or negative (e.g. false, 'No') value"
+            )
+        selection_str = str(sel_raw).strip() if not isinstance(sel_raw, bool) else ("true" if sel_raw else "false")
+
+        perm_text = str(raw.get("permission_text") or "").strip()
+        src = str(raw.get("source") or "").strip()
+        ts_raw = raw.get("timestamp")
+        ts_iso = _parse_optional_timestamp(ts_raw)
+        scope = str(raw.get("scope") or "").strip()
+        ev_ref = str(raw.get("evidence_ref") or raw.get("evidence_reference") or "").strip()
+        recorded_by = str(raw.get("recorded_by") or "manual_admin").strip() or "manual_admin"
+        rev_raw = raw.get("revoked_at")
+        rev_iso = _parse_optional_timestamp(rev_raw) if rev_raw is not None and str(rev_raw).strip() != "" else None
+        if rev_raw is not None and str(rev_raw).strip() != "" and rev_iso is None:
+            raise ValueError(f"{norm_ch}_permission.revoked_at is not a valid ISO-8601 timestamp")
+
+        if require_complete_for_grant or parsed_sel is True:
+            missing = []
+            if cls._is_placeholder_value(perm_text) or len(perm_text) < 5:
+                missing.append("permission_text (non-empty actual wording, min 5 chars)")
+            if cls._is_placeholder_value(src):
+                missing.append("source (genuine capture source; placeholder/inferred sources rejected)")
+            if not ts_iso:
+                missing.append("timestamp (valid ISO-8601 timestamp; never fabricated)")
+            if cls._is_placeholder_value(scope):
+                missing.append(f"scope (e.g. marketing_{norm_ch})")
+            if cls._is_placeholder_value(ev_ref):
+                missing.append("evidence_ref (verifiable artifact/form/call/portal reference)")
+            if missing:
+                raise ValueError(
+                    f"Incomplete or fabricated {norm_ch} permission evidence; missing/invalid: {', '.join(missing)}"
+                )
+
+            # Enforce strict independent channel scoping (email scope cannot grant whatsapp or vice versa)
+            other_ch = "whatsapp" if norm_ch == "email" else "email"
+            scope_low = scope.lower()
+            if other_ch in scope_low and norm_ch not in scope_low:
+                raise ValueError(
+                    f"Cross-channel scope rejected: {norm_ch}_permission.scope='{scope}' cannot authorize {norm_ch}"
+                )
+            if norm_ch == "whatsapp" and "wa" not in scope_low and "whatsapp" not in scope_low:
+                raise ValueError(
+                    f"Invalid whatsapp_permission.scope='{scope}'; scope must explicitly reference 'whatsapp'"
+                )
+            if norm_ch == "email" and "email" not in scope_low and "e-mail" not in scope_low:
+                raise ValueError(
+                    f"Invalid email_permission.scope='{scope}'; scope must explicitly reference 'email'"
+                )
+
+        # Reject future timestamps (> 5 minutes ahead of UTC now) to block fabricated future dates
+        if ts_iso:
+            ts_dt = datetime.fromisoformat(ts_iso)
+            if ts_dt > datetime.now(tz=timezone.utc) + timedelta(minutes=5):
+                raise ValueError(f"{norm_ch}_permission.timestamp cannot be in the future")
+
+        effective_granted = bool(parsed_sel is True and rev_iso is None)
+        return {
+            "channel": norm_ch,
+            "granted": effective_granted,
+            "selection": selection_str,
+            "permission_text": perm_text or None,
+            "source": src or None,
+            "timestamp": ts_iso,
+            "scope": scope or f"marketing_{norm_ch}",
+            "evidence_ref": ev_ref or None,
+            "recorded_by": recorded_by,
+            "revoked_at": rev_iso,
+        }
+
+    @classmethod
+    def reject_unverified_permission_evidence(
+        cls,
+        permission_evidence: Optional[Dict[str, Any]],
+        *,
+        validated_permissions: Dict[str, Optional[Dict[str, Any]]],
+        raw_data: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """
+        Reject raw caller-supplied `permission_evidence` that claims EXPLICIT_AGREEMENT
+        for a channel without matching verified `email_permission`/`whatsapp_permission`
+        or complete provenance inside `raw_data`.
+        """
+        if not isinstance(permission_evidence, dict):
+            return
+        channels = permission_evidence.get("channels")
+        if not isinstance(channels, dict):
+            return
+
+        from app.utils.comm_utils import extract_source_and_permission_metadata
+        extracted = extract_source_and_permission_metadata(
+            permission_evidence.get("original_source") or permission_evidence.get("lead_source"),
+            raw_data if isinstance(raw_data, dict) else {},
+        )
+        extracted_channels = (extracted.get("permission_evidence") or {}).get("channels") or {}
+
+        for ch in ("email", "whatsapp"):
+            ch_ev = channels.get(ch)
+            if not isinstance(ch_ev, dict):
+                continue
+            cls_tag = str(ch_ev.get("classification") or "").strip().upper()
+            if cls_tag != "EXPLICIT_AGREEMENT":
+                continue
+            if validated_permissions.get(ch) and validated_permissions[ch]["granted"]:
+                continue
+            ext_ch = extracted_channels.get(ch) or {}
+            if str(ext_ch.get("classification") or "").upper() == "EXPLICIT_AGREEMENT":
+                continue
+            # Also validate claimed fields aren't missing/placeholder
+            src = ch_ev.get("source")
+            ts_iso = _parse_optional_timestamp(ch_ev.get("timestamp"))
+            if cls._is_placeholder_value(src) or not ts_iso:
+                raise ValueError(
+                    f"Unverified or incomplete permission_evidence for channel '{ch}': "
+                    "EXPLICIT_AGREEMENT requires valid source, timestamp, and matching permission payload"
+                )
+            raise ValueError(
+                f"Rejected raw permission_evidence claiming EXPLICIT_AGREEMENT for '{ch}' "
+                f"without matching {ch}_permission or verified source data"
+            )
 
     @classmethod
     def get_lead_consent_summary(cls, db: Session, lead: models.Lead) -> Dict[str, Any]:
@@ -503,17 +695,35 @@ class ConsentService:
                     and (has_revoke_audit or (consent_ts is not None and rev_ts > consent_ts))
                 )
                 state_detail = "REVOKED" if is_revoked_after_grant else "DENIED"
+            pe_ch = (
+                ((getattr(lead, "permission_evidence", None) or {}).get("channels") or {}).get(channel, {})
+                if isinstance(getattr(lead, "permission_evidence", None), dict)
+                else {}
+            )
             return {
                 "channel": channel,
                 "granted": bool(ev.granted),
                 "status": state_detail,
                 "policy_status": ev.status,
                 "reason": (ev.exclusion_reason or ev.status).lower() if not ev.granted else "consent_granted",
-                "consent_source": ev.consent_source,
-                "consent_timestamp": ev.consent_timestamp,
-                "permission_scope": f"marketing_{channel}" if ev.granted or rec is not None else None,
-                "revoked_at": revoked_at_iso,
-                "evidence_ref": ev.evidence_ref,
+                "selection": (
+                    (getattr(rec, "selection", None) if rec else None)
+                    or pe_ch.get("selection")
+                ),
+                "permission_text": (
+                    (getattr(rec, "permission_text", None) if rec else None)
+                    or pe_ch.get("permission_text")
+                ),
+                "consent_source": ev.consent_source or pe_ch.get("source"),
+                "consent_timestamp": ev.consent_timestamp or pe_ch.get("timestamp"),
+                "permission_scope": (
+                    (getattr(rec, "permission_scope", None) if rec else None)
+                    or pe_ch.get("scope")
+                    or (f"marketing_{channel}" if ev.granted or rec is not None else None)
+                ),
+                "revoked_at": revoked_at_iso or pe_ch.get("revoked_at"),
+                "evidence_ref": ev.evidence_ref or pe_ch.get("evidence_ref"),
+                "classification": pe_ch.get("classification"),
                 "recorded_by": rec.recorded_by if rec else None,
             }
 
@@ -585,6 +795,12 @@ class ConsentService:
         ):
             raw = raw["raw_payload"]
         fields = raw.get("fields", {}) if isinstance(raw.get("fields"), dict) else {}
+        custom_fields = fields.get("custom_fields") if isinstance(fields.get("custom_fields"), dict) else (
+            raw.get("custom_fields") if isinstance(raw.get("custom_fields"), dict) else {}
+        )
+        form_data = raw.get("form_data") if isinstance(raw.get("form_data"), dict) else {}
+        meta_block = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
+        fb_block = raw.get("facebook") if isinstance(raw.get("facebook"), dict) else {}
         nested = raw.get("consent", {}) if isinstance(raw.get("consent"), dict) else {}
         recorded: Dict[str, Any] = {}
 
@@ -670,16 +886,32 @@ class ConsentService:
             ts_raw: Any = None
             rev_raw: Any = None
             ev_raw: Any = None
+            sel_raw_captured: Optional[str] = None
+            perm_text_raw: Optional[str] = None
+            scope_raw: Optional[str] = None
+            recorded_by_val: str = "telecrm_intake"
 
             if isinstance(ch_nested, dict):
-                raw_val = ch_nested.get("granted", ch_nested.get("opt_in", ch_nested.get("status")))
+                raw_val = ch_nested.get(
+                    "granted",
+                    ch_nested.get("opt_in", ch_nested.get("selection", ch_nested.get("status"))),
+                )
                 if raw_val is not None:
                     observed_values.append(_parse_bool_consent(raw_val))
                 elif ch_nested:
                     observed_values.append(None)
+                explicit_sel = ch_nested.get("selection")
+                if explicit_sel is not None and str(explicit_sel).strip() != "":
+                    sel_raw_captured = str(explicit_sel).strip() if not isinstance(explicit_sel, bool) else ("true" if explicit_sel else "false")
+                elif raw_val is not None:
+                    sel_raw_captured = str(raw_val).strip() if not isinstance(raw_val, bool) else ("true" if raw_val else "false")
                 src_raw = ch_nested.get("source") or ch_nested.get("consent_source")
                 ts_raw = ch_nested.get("timestamp") or ch_nested.get("at") or ch_nested.get("consent_timestamp")
                 rev_raw = ch_nested.get("revoked_at")
+                perm_text_raw = ch_nested.get("permission_text") or ch_nested.get("consent_text") or ch_nested.get("disclaimer_text")
+                scope_raw = ch_nested.get("scope") or ch_nested.get("permission_scope")
+                if ch_nested.get("recorded_by"):
+                    recorded_by_val = str(ch_nested.get("recorded_by")).strip() or "telecrm_intake"
                 ev_raw = (
                     ch_nested.get("evidence_reference")
                     or ch_nested.get("evidence_ref")
@@ -690,16 +922,21 @@ class ConsentService:
                 )
             elif ch_nested is not None:
                 observed_values.append(_parse_bool_consent(ch_nested))
+                sel_raw_captured = str(ch_nested).strip() if not isinstance(ch_nested, bool) else ("true" if ch_nested else "false")
 
-            for container in (fields, raw):
+            for container in (fields, custom_fields, form_data, meta_block, fb_block, raw):
                 for key in keys:
                     if key in container and container[key] is not None:
                         observed_values.append(_parse_bool_consent(container[key]))
+                        if sel_raw_captured is None:
+                            v_raw = container[key]
+                            sel_raw_captured = str(v_raw).strip() if not isinstance(v_raw, bool) else ("true" if v_raw else "false")
 
             if not observed_values and isinstance(consented_channels, (list, tuple, set)):
                 normalized_channels = {str(c).strip().lower() for c in consented_channels}
                 if channel in normalized_channels:
                     observed_values.append(True)
+                    sel_raw_captured = channel
 
             if not observed_values:
                 from app.utils.comm_utils import extract_field_data_channel_consent
@@ -715,6 +952,8 @@ class ConsentService:
                         observed_values.append(None)
                     elif fd_consent.get("granted") is not None:
                         observed_values.append(bool(fd_consent.get("granted")))
+                    sel_raw_captured = sel_raw_captured or fd_consent.get("raw_selection")
+                    perm_text_raw = perm_text_raw or fd_consent.get("permission_text")
                     src_raw = src_raw or fd_consent.get("source")
                     ts_raw = ts_raw if (ts_raw is not None and str(ts_raw).strip() != "") else fd_consent.get("timestamp")
                     ev_raw = ev_raw or fd_consent.get("evidence_ref")
@@ -869,8 +1108,11 @@ class ConsentService:
                         consent_source=src_val,
                         consent_timestamp=ts_dt,
                         evidence_reference=ev_val,
-                        recorded_by="telecrm_intake",
+                        recorded_by=recorded_by_val,
                         revoked_at=rev_dt,
+                        selection=sel_raw_captured,
+                        permission_text=perm_text_raw,
+                        permission_scope=scope_raw or f"marketing_{channel}",
                     )
                     if prev_state is True:
                         cls._suppress_channel_queues(db, lead.id, channel, reason="telecrm_consent_revoked")
@@ -931,7 +1173,10 @@ class ConsentService:
                 consent_source=src_val,
                 consent_timestamp=ts_dt,
                 evidence_reference=ev_val,
-                recorded_by="telecrm_intake",
+                recorded_by=recorded_by_val,
+                selection=sel_raw_captured,
+                permission_text=perm_text_raw,
+                permission_scope=scope_raw or f"marketing_{channel}",
             )
             recorded[channel] = rec.id
 
@@ -1067,6 +1312,9 @@ class ConsentService:
         evidence_reference: Optional[str] = None,
         recorded_by: Optional[str] = None,
         revoked_at: Optional[datetime] = None,
+        selection: Optional[str] = None,
+        permission_text: Optional[str] = None,
+        permission_scope: Optional[str] = None,
     ) -> models.LeadConsentRecord:
         """Delegate provenance-backed consent persistence to HistoricalTeleCRMCampaignService."""
         return HistoricalTeleCRMCampaignService.record_consent(
@@ -1079,6 +1327,9 @@ class ConsentService:
             evidence_reference=evidence_reference,
             recorded_by=recorded_by,
             revoked_at=revoked_at,
+            selection=selection,
+            permission_text=permission_text,
+            permission_scope=permission_scope,
         )
 
     # ── Standalone Consent Capture Links, Verification & Dry-Run Audit ────────
@@ -1305,6 +1556,10 @@ class ConsentService:
         }
         record_ids: Dict[str, int] = {}
 
+        portal_texts = {
+            "email": "I explicitly consent to receive program information, consultation details, and follow-up emails from Analytics Avenue.",
+            "whatsapp": "I explicitly consent to receive WhatsApp program messages and consultation notifications from Analytics Avenue.",
+        }
         for ch, granted in decisions.items():
             # Opt-out overrides cannot be silently flipped to granted if lead globally opted out
             effective_grant = bool(granted) and not getattr(lead, "opted_out", False)
@@ -1318,6 +1573,9 @@ class ConsentService:
                 evidence_reference=ev_ref,
                 recorded_by="lead_self_service",
                 revoked_at=None if effective_grant else now_utc,
+                selection="checked" if granted else "unchecked",
+                permission_text=portal_texts[ch],
+                permission_scope=f"marketing_{ch}",
             )
             record_ids[ch] = rec.id
             if not effective_grant:

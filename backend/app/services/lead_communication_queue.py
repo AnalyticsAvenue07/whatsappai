@@ -1048,7 +1048,7 @@ class LeadCommunicationQueueService:
                         models.CommunicationEvent.lead_id == lead_id,
                         models.CommunicationEvent.channel == "whatsapp",
                         models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
-                    ).order_by(models.CommunicationEvent.created_at.desc()).first()
+                    ).order_by(models.CommunicationEvent.created_at.desc(), models.CommunicationEvent.id.desc()).first()
 
                     if comm_ev:
                         claimed, comm_ev, claim_reason = crud.claim_communication_event_for_send(db, comm_ev.id, worker_id=correlation_id)
@@ -1170,7 +1170,22 @@ class LeadCommunicationQueueService:
                             models.CommunicationEvent.lead_id == lead_id,
                             models.CommunicationEvent.channel == "whatsapp",
                             models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
-                        ).order_by(models.CommunicationEvent.created_at.desc()).first()
+                        ).order_by(models.CommunicationEvent.created_at.desc(), models.CommunicationEvent.id.desc()).first()
+                        if not comm_ev:
+                            comm_ev = crud.create_initial_communication_event(
+                                db,
+                                lead_id=lead_id,
+                                channel="whatsapp",
+                                message_type="WELCOME_WHATSAPP",
+                                recipient=clean_phone,
+                                message=f"Template [{tmpl_name}]: {', '.join(str(p) for p in dispatch_payload.template_params)}",
+                                delivery_status="SENT",
+                                template_name=tmpl_name,
+                                template_params=dispatch_payload.template_params,
+                                message_version="1.0",
+                                priority=1,
+                                queue_lane="CUSTOMER_WHATSAPP_META",
+                            )
                         if comm_ev:
                             comm_ev.delivery_status = "SENT"
                             comm_ev.whatsapp_status = "SENT"

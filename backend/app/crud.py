@@ -10,7 +10,41 @@ logger = logging.getLogger(__name__)
 
 def create_lead(db: Session, lead: schemas.LeadCreate):
     from app.utils.comm_utils import normalize_phone, extract_source_and_permission_metadata
+    from app.services.consent_service import ConsentService
     lead_dict = lead.dict()
+    raw_email_perm = lead_dict.pop("email_permission", None)
+    raw_wa_perm = lead_dict.pop("whatsapp_permission", None)
+
+    validated_perms: Dict[str, Optional[Dict[str, Any]]] = {
+        "email": ConsentService.validate_explicit_permission_input("email", raw_email_perm),
+        "whatsapp": ConsentService.validate_explicit_permission_input("whatsapp", raw_wa_perm),
+    }
+
+    data_payload = dict(lead_dict.get("data")) if isinstance(lead_dict.get("data"), dict) else {}
+    if any(v is not None for v in validated_perms.values()):
+        consent_block = dict(data_payload.get("consent")) if isinstance(data_payload.get("consent"), dict) else {}
+        for ch, p_val in validated_perms.items():
+            if p_val is not None:
+                consent_block[ch] = {
+                    "granted": p_val["granted"],
+                    "selection": p_val["selection"],
+                    "permission_text": p_val["permission_text"],
+                    "source": p_val["source"],
+                    "timestamp": p_val["timestamp"],
+                    "scope": p_val["scope"],
+                    "evidence_ref": p_val["evidence_ref"],
+                    "recorded_by": p_val["recorded_by"],
+                    **({"revoked_at": p_val["revoked_at"]} if p_val.get("revoked_at") else {}),
+                }
+        data_payload["consent"] = consent_block
+        lead_dict["data"] = data_payload
+
+    ConsentService.reject_unverified_permission_evidence(
+        lead_dict.get("permission_evidence"),
+        validated_permissions=validated_perms,
+        raw_data=data_payload,
+    )
+
     now = datetime.now(timezone.utc)
     if not lead_dict.get("first_seen_at"):
         lead_dict["first_seen_at"] = now
@@ -24,7 +58,7 @@ def create_lead(db: Session, lead: schemas.LeadCreate):
         lead_dict["whatsapp_status"] = "NOT_CREATED"
     src_meta = extract_source_and_permission_metadata(
         lead_dict.get("source"),
-        lead_dict.get("data") if isinstance(lead_dict.get("data"), dict) else {},
+        data_payload,
     )
     if not lead_dict.get("source_normalized"):
         lead_dict["source_normalized"] = src_meta.get("source_normalized") or "UNKNOWN"
@@ -39,7 +73,7 @@ def create_lead(db: Session, lead: schemas.LeadCreate):
             lead_dict["source_timestamp"] = datetime.fromisoformat(str(src_meta["source_timestamp"]).replace("Z", "+00:00"))
         except Exception:
             pass
-    if not lead_dict.get("permission_evidence"):
+    if any(v is not None for v in validated_perms.values()) or not lead_dict.get("permission_evidence"):
         lead_dict["permission_evidence"] = src_meta.get("permission_evidence")
     db_lead = models.Lead(**lead_dict)
     db.add(db_lead)
@@ -47,8 +81,24 @@ def create_lead(db: Session, lead: schemas.LeadCreate):
     db.refresh(db_lead)
 
     if not getattr(db_lead, "historical_import", False):
+        if any(v is not None for v in validated_perms.values()):
+            for ch, p_val in validated_perms.items():
+                if p_val is not None:
+                    ConsentService.record_consent(
+                        db=db,
+                        lead_id=db_lead.id,
+                        channel=ch,
+                        consent_granted=p_val["granted"],
+                        consent_source=p_val["source"],
+                        consent_timestamp=datetime.fromisoformat(p_val["timestamp"]),
+                        evidence_reference=p_val["evidence_ref"],
+                        recorded_by=p_val["recorded_by"],
+                        revoked_at=datetime.fromisoformat(p_val["revoked_at"]) if p_val.get("revoked_at") else None,
+                        selection=p_val["selection"],
+                        permission_text=p_val["permission_text"],
+                        permission_scope=p_val["scope"],
+                    )
         if isinstance(getattr(db_lead, "data", None), dict):
-            from app.services.consent_service import ConsentService
             ConsentService.sync_explicit_consent_from_payload(db, db_lead, db_lead.data)
         create_initial_communication_events_transaction(db, db_lead.id)
         db.refresh(db_lead)
@@ -64,6 +114,8 @@ def create_historical_lead(db: Session, lead: schemas.LeadCreate):
     """
     from app.utils.comm_utils import normalize_phone, extract_source_and_permission_metadata
     lead_dict = lead.dict()
+    lead_dict.pop("email_permission", None)
+    lead_dict.pop("whatsapp_permission", None)
     now = datetime.now(timezone.utc)
     if not lead_dict.get("first_seen_at"):
         lead_dict["first_seen_at"] = now
@@ -214,6 +266,10 @@ def attach_outreach_statuses_batch(db: Session, leads: List[models.Lead]) -> Lis
             return "SUPPRESSED", "consent_revoked_or_denied"
         if cls_tag in ("DENIED", "CONFLICTING"):
             return "SUPPRESSED", "channel_consent_denied"
+        if cls_tag == "INCOMPLETE_PROVENANCE":
+            return "SUPPRESSED", "missing_consent_provenance"
+        if cls_tag == "AMBIGUOUS":
+            return "SUPPRESSED", "ambiguous_consent_value"
         if cls_tag in ("MISSING", "ENQUIRY_ONLY"):
             return "SUPPRESSED", "consent_evidence_unavailable_pending_review"
         return None, None
@@ -1013,6 +1069,10 @@ def get_lead_authoritative_outreach_status(db: Session, lead_id: int) -> Dict[st
             return "SUPPRESSED", "consent_revoked_or_denied"
         if cls_tag in ("DENIED", "CONFLICTING"):
             return "SUPPRESSED", "channel_consent_denied"
+        if cls_tag == "INCOMPLETE_PROVENANCE":
+            return "SUPPRESSED", "missing_consent_provenance"
+        if cls_tag == "AMBIGUOUS":
+            return "SUPPRESSED", "ambiguous_consent_value"
         if cls_tag in ("MISSING", "ENQUIRY_ONLY"):
             return "SUPPRESSED", "consent_evidence_unavailable_pending_review"
         return None, None
@@ -2397,6 +2457,36 @@ def enqueue_lead_communication(
         models.LeadCommunicationQueue.lead_id == lead_id
     ).first()
     if existing:
+        if (
+            existing.status in ("SUPPRESSED", "CANCELLED", "SKIPPED_OPT_OUT")
+            and correlation_id.startswith("notif_greeting_")
+        ):
+            lead_obj = get_lead(db, lead_id)
+            if (
+                lead_obj is not None
+                and not getattr(lead_obj, "historical_import", False)
+                and not getattr(lead_obj, "deleted", False)
+                and not getattr(lead_obj, "is_duplicate", False)
+                and not getattr(lead_obj, "opted_out", False)
+                and not getattr(lead_obj, "marketing_opted_out", False)
+                and not getattr(lead_obj, "whatsapp_opted_out", False)
+                and not getattr(lead_obj, "welcome_whatsapp_sent", False)
+                and not getattr(lead_obj, "greeting_delivered_at", None)
+            ):
+                from app.services.consent_service import evaluate_lead_consent
+                if evaluate_lead_consent(db, lead_obj, "whatsapp", lead_id=lead_id).allowed:
+                    existing.correlation_id = correlation_id
+                    existing.status = "PENDING"
+                    existing.priority = priority
+                    existing.attempts = 0
+                    existing.last_error = None
+                    existing.next_eligible_send_at = next_eligible_send_at
+                    existing.expires_at = datetime.now(tz=timezone.utc) + timedelta(hours=ttl_hours)
+                    existing.task_category = "GREETING"
+                    existing.transport = "cloud_api"
+                    db.commit()
+                    db.refresh(existing)
+                    return existing
         if priority < getattr(existing, "priority", 1):
             existing.priority = priority
             db.commit()

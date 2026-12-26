@@ -17,8 +17,31 @@ class LeadBase(BaseModel):
     permission_evidence: Optional[Dict[str, Any]] = None
     data: Optional[Dict[str, Any]] = None
 
+class ChannelPermissionInput(BaseModel):
+    """
+    Explicit, auditable channel-specific permission capture payload.
+    All required fields must be genuinely supplied — never inferred or fabricated.
+    """
+    selection: Optional[Any] = None             # Actual selection (e.g. True/"Yes, I agree"/False/"No")
+    permission_text: Optional[str] = None       # Exact permission wording shown/confirmed
+    source: Optional[str] = None                # Genuine capture source (e.g. manual_signed_form, web_consent_portal)
+    timestamp: Optional[str] = None             # ISO-8601 UTC/tz-aware timestamp of permission
+    scope: Optional[str] = None                 # e.g. marketing_email | marketing_whatsapp
+    evidence_ref: Optional[str] = None          # Reference ID/URL/artifact proving permission
+    recorded_by: Optional[str] = None           # Operator/system recording the evidence
+    revoked_at: Optional[str] = None            # Optional ISO-8601 revocation timestamp
+
+
+class LeadPermissionUpdate(BaseModel):
+    """Explicit per-channel permission update request (never infers or grants missing channels)."""
+    email_permission: Optional[ChannelPermissionInput] = None
+    whatsapp_permission: Optional[ChannelPermissionInput] = None
+
+
 class LeadCreate(LeadBase):
-    pass
+    email_permission: Optional[ChannelPermissionInput] = None
+    whatsapp_permission: Optional[ChannelPermissionInput] = None
+
 
 class LeadResponse(LeadBase):
     id: int
@@ -29,6 +52,11 @@ class LeadResponse(LeadBase):
     welcome_email_sent: bool = False
     welcome_whatsapp_sent: bool = False
     notification_sent: bool = False
+    historical_import: bool = False
+    opted_out: bool = False
+    marketing_opted_out: bool = False
+    email_opted_out: bool = False
+    whatsapp_opted_out: bool = False
     # Admissions AI Agent — reply-gate state
     awaiting_response: bool = False
     conversation_state: str = "NEW"

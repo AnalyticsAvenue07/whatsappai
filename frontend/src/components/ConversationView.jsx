@@ -1605,6 +1605,14 @@ function ConversationViewContent() {
                 const stateText = granted ? 'ELIGIBLE' : (info.status || 'SUPPRESSED');
                 const badgeColor = granted ? colors.success.main : colors.warning.main;
                 const evMeta = consentStatus?.permission_evidence?.channels?.[ch] || {};
+                const classification = info.classification || evMeta.classification;
+                const selection = info.selection ?? evMeta.selection;
+                const permText = info.permission_text || evMeta.permission_text;
+                const scope = info.permission_scope || evMeta.scope;
+                const source = info.consent_source || evMeta.source;
+                const timestamp = info.consent_timestamp || evMeta.timestamp;
+                const evidenceRef = info.evidence_ref || evMeta.evidence_ref;
+                const revokedAt = info.revoked_at || evMeta.revoked_at;
                 return (
                   <Box key={ch} sx={{ mb: 1.2, p: 1, borderRadius: 1.5, bgcolor: 'rgba(255,255,255,0.03)', border: `1px solid ${colors.borderGlow}` }}>
                     <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -1622,14 +1630,44 @@ function ConversationViewContent() {
                         Suppression Reason: {info.reason}
                       </Typography>
                     )}
-                    {(info.consent_source || evMeta.source) && (
-                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.64rem', color: colors.textMuted, mt: 0.2 }}>
-                        Evidence Source: {info.consent_source || evMeta.source}
+                    {classification && (
+                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.textMuted, mt: 0.2 }}>
+                        Classification: {classification}
                       </Typography>
                     )}
-                    {evMeta.classification && (
+                    {selection !== null && selection !== undefined && selection !== '' && (
                       <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.textMuted, mt: 0.2 }}>
-                        Classification: {evMeta.classification}
+                        Selection: {String(selection)}
+                      </Typography>
+                    )}
+                    {permText && (
+                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.textMuted, mt: 0.2 }}>
+                        Permission Text: {permText}
+                      </Typography>
+                    )}
+                    {scope && (
+                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.textMuted, mt: 0.2 }}>
+                        Scope: {scope}
+                      </Typography>
+                    )}
+                    {source && (
+                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.64rem', color: colors.textMuted, mt: 0.2 }}>
+                        Evidence Source: {source}
+                      </Typography>
+                    )}
+                    {timestamp && (
+                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.textMuted, mt: 0.2 }}>
+                        Timestamp: {fmtDateTime(timestamp)}
+                      </Typography>
+                    )}
+                    {evidenceRef && (
+                      <Typography variant="caption" sx={{ display: 'block', fontFamily: 'monospace', fontSize: '0.62rem', color: colors.textMuted, mt: 0.2 }}>
+                        Evidence Ref: {evidenceRef}
+                      </Typography>
+                    )}
+                    {revokedAt && (
+                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.error.light, mt: 0.2 }}>
+                        Revoked At: {fmtDateTime(revokedAt)}
                       </Typography>
                     )}
                   </Box>
