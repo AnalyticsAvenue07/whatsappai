@@ -328,6 +328,100 @@ class ConsentService:
                 synchronize_session=False,
             )
 
+    CONSENT_METADATA_KEYS = frozenset({
+        "consent",
+        "consented_channels",
+        "opted_out",
+        "marketing_opted_out",
+        "consent_source",
+        "opt_in_source",
+        "consent_timestamp",
+        "consent_at",
+        "opt_in_timestamp",
+        "consent_given_at",
+        "revoked_at",
+        "consent_evidence_reference",
+        "consent_evidence_ref",
+        "consent_evidence",
+        "evidence_reference",
+        "evidence_ref",
+        "marketing_consent",
+        "email_consent",
+        "email_opt_in",
+        "email_optin",
+        "opt_in_email",
+        "marketing_email_consent",
+        "consent_email",
+        "email_marketing_consent",
+        "newsletter_consent",
+        "email_permission",
+        "email_consent_status",
+        "email_opt_in_status",
+        "receive_email_updates",
+        "Email Consent",
+        "Email Opt-In",
+        "Email Opt-in",
+        "Email Permission",
+        "email_consent_source",
+        "email_consent_timestamp",
+        "email_consent_at",
+        "email_consent_evidence",
+        "email_revoked_at",
+        "whatsapp_consent",
+        "whatsapp_opt_in",
+        "whatsapp_optin",
+        "opt_in_whatsapp",
+        "wa_consent",
+        "wa_opt_in",
+        "wa_optin",
+        "marketing_whatsapp_consent",
+        "consent_whatsapp",
+        "whatsapp_marketing_consent",
+        "whatsapp_permission",
+        "wa_permission",
+        "whatsapp_consent_status",
+        "wa_consent_status",
+        "whatsapp_opt_in_status",
+        "wa_opt_in_status",
+        "receive_whatsapp_updates",
+        "WhatsApp Consent",
+        "WhatsApp Opt-In",
+        "WhatsApp Opt-in",
+        "WhatsApp Permission",
+        "whatsapp_consent_source",
+        "wa_consent_source",
+        "whatsapp_consent_timestamp",
+        "whatsapp_consent_at",
+        "wa_consent_timestamp",
+        "wa_consent_at",
+        "whatsapp_consent_evidence",
+        "wa_consent_evidence",
+        "whatsapp_revoked_at",
+        "wa_revoked_at",
+        "permission_text",
+        "consent_text",
+        "disclaimer_text",
+        "email_permission_text",
+        "whatsapp_permission_text",
+        "wa_permission_text",
+        "field_data",
+        "form_fields",
+        "form_data",
+        "custom_fields",
+        "meta",
+        "facebook",
+        "fb_campaign_id",
+        "fb_ad_id",
+        "fb_form_id",
+        "facebook_form_id",
+        "meta_form_id",
+        "leadgen_form_id",
+        "form_id",
+        "leadgen_created_time",
+        "form_submitted_at",
+        "source_timestamp",
+    })
+
     @staticmethod
     def merge_preserving_consent_data(
         existing_data: Optional[Dict[str, Any]],
@@ -345,96 +439,7 @@ class ConsentService:
             return dict(incoming_data)
 
         merged = dict(incoming_data)
-        consent_top_keys = {
-            "consent",
-            "consented_channels",
-            "opted_out",
-            "marketing_opted_out",
-            "consent_source",
-            "opt_in_source",
-            "consent_timestamp",
-            "consent_at",
-            "opt_in_timestamp",
-            "consent_given_at",
-            "revoked_at",
-            "consent_evidence_reference",
-            "consent_evidence_ref",
-            "consent_evidence",
-            "evidence_reference",
-            "evidence_ref",
-            "marketing_consent",
-            "email_consent",
-            "email_opt_in",
-            "email_optin",
-            "opt_in_email",
-            "marketing_email_consent",
-            "consent_email",
-            "email_marketing_consent",
-            "newsletter_consent",
-            "email_permission",
-            "email_consent_status",
-            "email_opt_in_status",
-            "receive_email_updates",
-            "Email Consent",
-            "Email Opt-In",
-            "Email Opt-in",
-            "Email Permission",
-            "email_consent_source",
-            "email_consent_timestamp",
-            "email_consent_at",
-            "email_consent_evidence",
-            "email_revoked_at",
-            "whatsapp_consent",
-            "whatsapp_opt_in",
-            "whatsapp_optin",
-            "opt_in_whatsapp",
-            "wa_consent",
-            "wa_opt_in",
-            "wa_optin",
-            "marketing_whatsapp_consent",
-            "consent_whatsapp",
-            "whatsapp_marketing_consent",
-            "whatsapp_permission",
-            "wa_permission",
-            "whatsapp_consent_status",
-            "wa_consent_status",
-            "whatsapp_opt_in_status",
-            "wa_opt_in_status",
-            "receive_whatsapp_updates",
-            "WhatsApp Consent",
-            "WhatsApp Opt-In",
-            "WhatsApp Opt-in",
-            "WhatsApp Permission",
-            "whatsapp_consent_source",
-            "wa_consent_source",
-            "whatsapp_consent_timestamp",
-            "whatsapp_consent_at",
-            "wa_consent_timestamp",
-            "wa_consent_at",
-            "whatsapp_consent_evidence",
-            "wa_consent_evidence",
-            "whatsapp_revoked_at",
-            "wa_revoked_at",
-            "permission_text",
-            "consent_text",
-            "disclaimer_text",
-            "email_permission_text",
-            "whatsapp_permission_text",
-            "wa_permission_text",
-            "field_data",
-            "form_fields",
-            "custom_fields",
-            "fb_campaign_id",
-            "fb_ad_id",
-            "fb_form_id",
-            "facebook_form_id",
-            "meta_form_id",
-            "leadgen_form_id",
-            "form_id",
-            "leadgen_created_time",
-            "form_submitted_at",
-            "source_timestamp",
-        }
+        consent_top_keys = ConsentService.CONSENT_METADATA_KEYS
 
         for k in consent_top_keys:
             if k in existing_data and (k not in merged or merged.get(k) is None):
@@ -981,18 +986,15 @@ class ConsentService:
                         or raw.get("opt_in_source")
                     )
                 if src_raw is None or not str(src_raw).strip():
-                    fb_fid = (
-                        fields.get("fb_form_id")
-                        or raw.get("fb_form_id")
-                        or fields.get("facebook_form_id")
-                        or raw.get("facebook_form_id")
-                        or fields.get("meta_form_id")
-                        or raw.get("meta_form_id")
-                        or fields.get("leadgen_form_id")
-                        or raw.get("leadgen_form_id")
-                        or fields.get("form_id")
-                        or raw.get("form_id")
-                    )
+                    fb_fid = None
+                    for _c in (fields, custom_fields, form_data, meta_block, fb_block, raw):
+                        if isinstance(_c, dict):
+                            for _fk in ("fb_form_id", "facebook_form_id", "meta_form_id", "leadgen_form_id", "form_id"):
+                                if _c.get(_fk) and str(_c.get(_fk)).strip():
+                                    fb_fid = _c.get(_fk)
+                                    break
+                        if fb_fid:
+                            break
                     if fb_fid and str(fb_fid).strip():
                         from app.utils.comm_utils import normalize_lead_source
                         if normalize_lead_source(getattr(lead, "source", None), raw) in ("FACEBOOK", "INSTAGRAM"):

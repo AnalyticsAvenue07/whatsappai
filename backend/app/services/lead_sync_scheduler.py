@@ -1359,6 +1359,15 @@ class LeadSyncScheduler:
                                 db.commit()
                             except Exception:
                                 pass
+                elif (
+                    not new_lead.phone
+                    and not onb_res.get("whatsapp_scheduled")
+                    and not getattr(new_lead, "historical_import", False)
+                    and getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False)
+                    and str(getattr(new_lead, "whatsapp_status", "") or "").upper() in ("", "NOT_CREATED")
+                ):
+                    new_lead.whatsapp_status = "SKIPPED"
+                    db.commit()
 
                 # Broadcast WebSocket NEW_LEAD_RECEIVED event
                 await manager.send_new_lead_event(lead.to_dict())

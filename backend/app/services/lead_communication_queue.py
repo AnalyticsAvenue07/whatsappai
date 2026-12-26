@@ -970,9 +970,12 @@ class LeadCommunicationQueueService:
                         crud.update_communication_queue_status(
                             db, item.id, status="COMPLETED", error=f"suppressed:{consent_res.reason}"
                         )
-                        OnboardingWorkflow.on_followups_stopped_or_completed(
-                            db, db_lead, reason=consent_res.reason, channel="whatsapp", request_id=correlation_id
-                        )
+                        if consent_res.status == "OPTED_OUT" and (
+                            getattr(db_lead, "opted_out", False) or getattr(db_lead, "marketing_opted_out", False)
+                        ):
+                            OnboardingWorkflow.on_followups_stopped_or_completed(
+                                db, db_lead, reason=consent_res.reason, channel="whatsapp", request_id=correlation_id
+                            )
                         db.commit()
                         logger.info(
                             f"GREETING_SUPPRESSED_BY_CONSENT | lead_id={lead_id} | "

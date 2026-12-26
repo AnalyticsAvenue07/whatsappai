@@ -569,18 +569,21 @@ class HistoricalTeleCRMCampaignService:
                     or raw_data.get("opt_in_source")
                 )
             if src is None or not str(src).strip():
-                fb_fid = (
-                    fields.get("fb_form_id")
-                    or raw_data.get("fb_form_id")
-                    or fields.get("facebook_form_id")
-                    or raw_data.get("facebook_form_id")
-                    or fields.get("meta_form_id")
-                    or raw_data.get("meta_form_id")
-                    or fields.get("leadgen_form_id")
-                    or raw_data.get("leadgen_form_id")
-                    or fields.get("form_id")
-                    or raw_data.get("form_id")
-                )
+                fb_fid = None
+                for _c in (
+                    fields,
+                    raw_data.get("form_data") if isinstance(raw_data.get("form_data"), dict) else None,
+                    raw_data.get("meta") if isinstance(raw_data.get("meta"), dict) else None,
+                    raw_data.get("facebook") if isinstance(raw_data.get("facebook"), dict) else None,
+                    raw_data,
+                ):
+                    if isinstance(_c, dict):
+                        for _fk in ("fb_form_id", "facebook_form_id", "meta_form_id", "leadgen_form_id", "form_id"):
+                            if _c.get(_fk) and str(_c.get(_fk)).strip():
+                                fb_fid = _c.get(_fk)
+                                break
+                    if fb_fid:
+                        break
                 if fb_fid and str(fb_fid).strip():
                     from app.utils.comm_utils import normalize_lead_source
                     if normalize_lead_source(getattr(lead, "source", None), raw_data) in ("FACEBOOK", "INSTAGRAM"):

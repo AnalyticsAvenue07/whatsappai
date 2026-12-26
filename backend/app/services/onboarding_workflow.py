@@ -781,6 +781,8 @@ class OnboardingWorkflow:
                     email_entry = get_email_pacing_scheduler().enqueue_lead(lead.id, req_id)
                     if email_entry is not None and not hasattr(email_entry, "_mock_name"):
                         email_scheduled = getattr(email_entry, "status", None) in ("QUEUED", "SCHEDULED", "COMPLETED")
+                        if email_scheduled and str(getattr(lead, "email_status", "") or "").upper() in ("", "NOT_CREATED", "SUPPRESSED"):
+                            lead.email_status = "SCHEDULED"
                         sched_dt = getattr(email_entry, "scheduled_send_at", None)
                         att_cnt = getattr(email_entry, "attempts", 0) or 0
                         ev_st = getattr(email_entry, "status", "SCHEDULED")
@@ -869,39 +871,12 @@ class OnboardingWorkflow:
             request_id=request_id,
         )
 
-        # Reconcile actual communication history (including delivered/sent email & WA events, replies, queues)
-        reconcile_res = cls.reconcile_lead_workflow_state(db, lead, commit=False, request_id=request_id)
-        ev = reconcile_res.get("evidence", {})
-
-        ep = db.query(models.EmailPacingQueue).filter(models.EmailPacingQueue.lead_id == lead.id).first()
-        cq = (
-            db.query(models.LeadCommunicationQueue)
-            .filter(
-                models.LeadCommunicationQueue.lead_id == lead.id,
-                models.LeadCommunicationQueue.status.in_(["PENDING", "PROCESSING"]),
-            )
-            .first()
-        )
-        if ep and ep.status in ("FAILED", "DEAD_LETTER", "UNCERTAIN_TIMEOUT"):
-            # Keep stage at INTERNAL_NOTIFICATION_SENT when email failed or is uncertain
-            pass
-        elif (
-            getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False)
-            and not ev.get("email_accepted")
-            and not ev.get("wa_accepted")
-            and not (ep and ep.status in ("QUEUED", "SCHEDULED", "PROCESSING"))
-            and cq is None
-            and not cls._is_email_stage_blocking_whatsapp(db, lead)[0]
-        ):
-            cls.transition_stage(
-                db,
-                lead,
-                WorkflowStage.COMPLETED,
-                commit=False,
-                channel="workflow",
-                delivery_status="COMPLETED",
-                request_id=request_id,
-            )
+        # Reconcile actual communication history (including delivered/sent email & WA events, replies, queues).
+        # Never mark a lead COMPLETED here solely because email/WhatsApp are not yet queued,
+        # suppressed pending permission evidence, failed, or waiting in the in-memory OutboundQueue.
+        # True terminal outcomes (closed/handoff, global/marketing opt-out, reply) are handled
+        # exclusively inside reconcile_lead_workflow_state().
+        cls.reconcile_lead_workflow_state(db, lead, commit=False, request_id=request_id)
 
         db.commit()
         db.refresh(lead)
@@ -1079,8 +1054,10 @@ class OnboardingWorkflow:
                     models.LeadEmailFollowup.lead_id == lead.id,
                     models.LeadEmailFollowup.status == "pending",
                 ).first() is not None
-                next_st = WorkflowStage.FOLLOWUP_ACTIVE if has_aw else WorkflowStage.COMPLETED
-                cls.transition_stage(db, lead, next_st, commit=False, channel="whatsapp", delivery_status=lead.whatsapp_status, failure_reason=wa_consent.reason, request_id=req_id)
+                if has_aw:
+                    cls.transition_stage(db, lead, WorkflowStage.FOLLOWUP_ACTIVE, commit=False, channel="whatsapp", delivery_status=lead.whatsapp_status, failure_reason=wa_consent.reason, request_id=req_id)
+                elif bool(getattr(lead, "opted_out", False) or getattr(lead, "marketing_opted_out", False)):
+                    cls.transition_stage(db, lead, WorkflowStage.COMPLETED, commit=False, channel="whatsapp", delivery_status=lead.whatsapp_status, failure_reason=wa_consent.reason, request_id=req_id)
             return {"scheduled": False, "reason": wa_consent.reason}
 
         # Phone validation
@@ -1101,8 +1078,8 @@ class OnboardingWorkflow:
                     models.LeadEmailFollowup.lead_id == lead.id,
                     models.LeadEmailFollowup.status == "pending",
                 ).first() is not None
-                next_st = WorkflowStage.FOLLOWUP_ACTIVE if has_aw else WorkflowStage.COMPLETED
-                cls.transition_stage(db, lead, next_st, commit=False, channel="whatsapp", delivery_status="SKIPPED", failure_reason=phone_err or "missing_phone", request_id=req_id)
+                if has_aw:
+                    cls.transition_stage(db, lead, WorkflowStage.FOLLOWUP_ACTIVE, commit=False, channel="whatsapp", delivery_status="SKIPPED", failure_reason=phone_err or "missing_phone", request_id=req_id)
             return {"scheduled": False, "reason": phone_err or "missing_phone"}
 
         # Template contract validation via MetaTemplateRegistry (MARKETING category preserved)
@@ -1340,14 +1317,18 @@ class OnboardingWorkflow:
                 "provider_acceptance_status": ev.provider_status if ev else None,
                 "delivery_status": (ev.delivery_status if ev else fallback_delivery) or "NOT_CREATED",
                 "failure_reason": (ev.failure_reason if ev and ev.failure_reason else fallback_err),
+                "suppression_reason": (ev.suppression_reason if ev and getattr(ev, "suppression_reason", None) else None),
                 "sent_at": _utc_iso(ev.sent_at) if ev else None,
                 "delivered_at": _utc_iso(ev.delivered_at) if ev else None,
+                "read_at": _utc_iso(ev.read_at) if ev else None,
             }
 
         return {
             "lead_id": lead.id,
             "external_lead_id": lead.lead_id,
             "historical_import": bool(getattr(lead, "historical_import", False)),
+            "email_status": getattr(lead, "email_status", "NOT_CREATED"),
+            "whatsapp_status": getattr(lead, "whatsapp_status", "NOT_CREATED"),
             "workflow_stage": getattr(lead, "workflow_stage", WorkflowStage.CRM_RECEIVED.value),
             "workflow_stage_updated_at": _utc_iso(getattr(lead, "workflow_stage_updated_at", None)),
             "workflow_attempts": getattr(lead, "workflow_attempts", 0) or 0,

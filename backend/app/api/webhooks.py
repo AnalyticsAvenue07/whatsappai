@@ -1073,23 +1073,7 @@ async def telecrm_webhook(
                         from app.services.consent_service import ConsentService
                         consent_payload = dict(lead.raw_payload) if isinstance(lead.raw_payload, dict) else {}
                         if isinstance(payload, dict):
-                            for ck in (
-                                "email_consent", "email_opt_in", "email_optin", "opt_in_email",
-                                "whatsapp_consent", "whatsapp_opt_in", "whatsapp_optin", "opt_in_whatsapp",
-                                "wa_consent", "wa_opt_in", "wa_optin",
-                                "marketing_consent", "consent", "consented_channels",
-                                "opted_out", "marketing_opted_out",
-                                "email_consent_source", "email_consent_timestamp", "email_consent_at",
-                                "email_revoked_at", "email_permission_text",
-                                "whatsapp_consent_source", "whatsapp_consent_timestamp", "whatsapp_consent_at",
-                                "wa_consent_source", "wa_consent_timestamp", "wa_consent_at",
-                                "whatsapp_revoked_at", "wa_revoked_at", "whatsapp_permission_text",
-                                "consent_source", "consent_timestamp", "consent_given_at", "revoked_at",
-                                "email_consent_evidence", "whatsapp_consent_evidence", "consent_evidence",
-                                "field_data", "form_fields", "custom_fields", "form_data",
-                                "fb_campaign_id", "fb_ad_id", "fb_form_id", "leadgen_form_id", "form_id",
-                                "leadgen_created_time", "form_submitted_at", "source_timestamp",
-                            ):
+                            for ck in ConsentService.CONSENT_METADATA_KEYS:
                                 if ck in payload and ck not in consent_payload:
                                     consent_payload[ck] = payload[ck]
                         ConsentService.sync_explicit_consent_from_payload(db, db_lead, consent_payload)
@@ -1136,23 +1120,7 @@ async def telecrm_webhook(
 
             incoming_raw = dict(lead.raw_payload) if isinstance(lead.raw_payload, dict) else {}
             if isinstance(payload, dict):
-                for ck in (
-                    "email_consent", "email_opt_in", "email_optin", "opt_in_email",
-                    "whatsapp_consent", "whatsapp_opt_in", "whatsapp_optin", "opt_in_whatsapp",
-                    "wa_consent", "wa_opt_in", "wa_optin",
-                    "marketing_consent", "consent", "consented_channels",
-                    "opted_out", "marketing_opted_out",
-                    "email_consent_source", "email_consent_timestamp", "email_consent_at",
-                    "email_revoked_at", "email_permission_text",
-                    "whatsapp_consent_source", "whatsapp_consent_timestamp", "whatsapp_consent_at",
-                    "wa_consent_source", "wa_consent_timestamp", "wa_consent_at",
-                    "whatsapp_revoked_at", "wa_revoked_at", "whatsapp_permission_text",
-                    "consent_source", "consent_timestamp", "consent_given_at", "revoked_at",
-                    "email_consent_evidence", "whatsapp_consent_evidence", "consent_evidence",
-                    "field_data", "form_fields", "custom_fields", "form_data",
-                    "fb_campaign_id", "fb_ad_id", "fb_form_id", "leadgen_form_id", "form_id",
-                    "leadgen_created_time", "form_submitted_at", "source_timestamp",
-                ):
+                for ck in ConsentService.CONSENT_METADATA_KEYS:
                     if ck in payload and ck not in incoming_raw:
                         incoming_raw[ck] = payload[ck]
 

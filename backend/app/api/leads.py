@@ -325,6 +325,7 @@ async def record_lead_permissions(
     req_id = f"perm_{uuid.uuid4().hex[:10]}"
     queued = {"email_scheduled": False, "whatsapp_scheduled": False}
     from app.config import settings
+    from app.services.onboarding_workflow import WorkflowStage
     if getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False) and not OnboardingWorkflow.is_closed_or_handoff(lead):
         if "email" in recorded_channels and validated["email"] and validated["email"]["granted"]:
             if lead.email and validate_email(lead.email) and not OnboardingWorkflow._has_existing_email_send_or_queue(db, lead):
@@ -333,12 +334,31 @@ async def record_lead_permissions(
                 queued["email_scheduled"] = ep is not None and getattr(ep, "status", None) in ("QUEUED", "SCHEDULED", "COMPLETED")
                 if queued["email_scheduled"]:
                     lead.email_status = "SCHEDULED"
+                    OnboardingWorkflow.transition_stage(
+                        db,
+                        lead,
+                        WorkflowStage.WELCOME_EMAIL_SCHEDULED,
+                        commit=False,
+                        channel="email",
+                        delivery_status="SCHEDULED",
+                        request_id=req_id,
+                    )
                     db.commit()
         if "whatsapp" in recorded_channels and validated["whatsapp"] and validated["whatsapp"]["granted"]:
             wa_res = OnboardingWorkflow.schedule_welcome_whatsapp_for_lead(
                 db, lead, request_id=req_id, trigger_source="explicit_permission_recorded", advance_stage=False
             )
             queued["whatsapp_scheduled"] = bool(wa_res.get("scheduled"))
+            if queued["whatsapp_scheduled"]:
+                OnboardingWorkflow.transition_stage(
+                    db,
+                    lead,
+                    WorkflowStage.WELCOME_WHATSAPP_SCHEDULED,
+                    commit=True,
+                    channel="whatsapp",
+                    delivery_status="QUEUED",
+                    request_id=req_id,
+                )
 
     return {
         "lead_id": lead.id,
