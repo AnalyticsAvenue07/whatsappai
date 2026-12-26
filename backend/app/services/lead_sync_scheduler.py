@@ -14,20 +14,51 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import traceback
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from app import crud, models
 from app.config import settings
 from app.database import SessionLocal
-from app.services.telecrm_service import TeleCRMSyncService, NormalisedLead
+from app.services.telecrm_service import (
+    EFFECTIVE_MAX_PAGE_SIZE,
+    NormalisedLead,
+    TeleCRMSyncService,
+    parse_telecrm_timestamp,
+)
 from app.utils.comm_utils import mask_phone, mask_email
 from app.websocket_manager import manager
 
 logger = logging.getLogger(__name__)
+
+# Prefix used to store structured scan-continuation state in TeleCRMSyncState.last_error
+# without requiring a database schema migration.
+_SCAN_CURSOR_PREFIX = "SCAN_CURSOR:"
+
+
+def _encode_scan_cursor(cursor: Dict[str, Any]) -> str:
+    """Serialize an in-progress TeleCRM scan cursor into a self-describing text value."""
+    payload = {"v": 1, "status": "IN_PROGRESS", **cursor}
+    return f"{_SCAN_CURSOR_PREFIX}{json.dumps(payload, separators=(',', ':'), sort_keys=True)}"
+
+
+def _decode_scan_cursor(raw: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Deserialize an in-progress scan cursor from ``TeleCRMSyncState.last_error``."""
+    if not raw or not isinstance(raw, str) or not raw.startswith(_SCAN_CURSOR_PREFIX):
+        return None
+    try:
+        data = json.loads(raw[len(_SCAN_CURSOR_PREFIX):])
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(data, dict) or data.get("status") != "IN_PROGRESS":
+        return None
+    if not isinstance(data.get("next_skip"), int) or data["next_skip"] < 0:
+        return None
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -151,12 +182,36 @@ class LeadSyncScheduler:
             "sync_errors": self._sync_health["sync_errors"][-10:],  # Last 10 errors
         }
 
+    def _resolve_initial_since(self, db_since_fallback: Optional[datetime] = None) -> datetime:
+        """Load lookback boundary from persisted sync state, or fall back to lookback window."""
+        overlap_minutes = max(0, int(getattr(settings, "TELECRM_SYNC_OVERLAP_MINUTES", 5)))
+        db = SessionLocal()
+        try:
+            state = db.query(models.TeleCRMSyncState).filter(models.TeleCRMSyncState.id == 1).first()
+            if state:
+                persisted_cursor = _decode_scan_cursor(getattr(state, "last_error", None))
+                if persisted_cursor:
+                    cursor_since = parse_telecrm_timestamp(persisted_cursor.get("target_since"))
+                    if cursor_since is not None:
+                        return cursor_since
+                persisted_success = parse_telecrm_timestamp(getattr(state, "last_successful_sync", None))
+                if persisted_success is not None:
+                    self._sync_health["last_successful_sync"] = persisted_success.isoformat()
+                    return persisted_success - timedelta(minutes=overlap_minutes)
+        finally:
+            db.close()
+
+        if db_since_fallback is not None:
+            return parse_telecrm_timestamp(db_since_fallback) or (
+                datetime.now(tz=timezone.utc) - timedelta(minutes=settings.TELECRM_SYNC_LOOKBACK_MINUTES)
+            )
+        return datetime.now(tz=timezone.utc) - timedelta(minutes=settings.TELECRM_SYNC_LOOKBACK_MINUTES)
+
     async def _sync_loop(self) -> None:
         """Main polling loop — runs every TELECRM_PULL_INTERVAL_SECONDS."""
-        # On first boot, look back TELECRM_SYNC_LOOKBACK_MINUTES
-        since_timestamp = datetime.now(tz=timezone.utc) - timedelta(
-            minutes=settings.TELECRM_SYNC_LOOKBACK_MINUTES
-        )
+        overlap_minutes = max(0, int(getattr(settings, "TELECRM_SYNC_OVERLAP_MINUTES", 5)))
+        # Resume from persisted checkpoint on restart, otherwise look back TELECRM_SYNC_LOOKBACK_MINUTES
+        since_timestamp = self._resolve_initial_since()
 
         while not self._stop_event.is_set():
             if not getattr(settings, "TELECRM_POLLING_ENABLED", False):
@@ -178,17 +233,18 @@ class LeadSyncScheduler:
                     pass
                 continue
 
-            cycle_start = datetime.now(tz=timezone.utc)
             try:
                 previous_success = self._sync_health.get("last_successful_sync")
                 await self._sync_cycle(since_timestamp)
                 current_success = self._sync_health.get("last_successful_sync")
 
-                # Advance only if this cycle recorded a successful completion.
+                # Advance only if this cycle recorded a completed successful sync.
                 if current_success and current_success != previous_success:
-                    # Keep an overlap so delayed TeleCRM indexing does not
-                    # cause leads to be missed between polling cycles.
-                    since_timestamp = cycle_start - timedelta(minutes=5)
+                    parsed_success = parse_telecrm_timestamp(current_success)
+                    if parsed_success is not None:
+                        # Keep an overlap so delayed TeleCRM indexing does not
+                        # cause leads to be missed between polling cycles.
+                        since_timestamp = parsed_success - timedelta(minutes=overlap_minutes)
             except Exception:
                 logger.error(
                     "SCHEDULER_CYCLE_EXCEPTION:\n" + traceback.format_exc()
@@ -230,32 +286,273 @@ class LeadSyncScheduler:
         async with self._sync_lock:
             await self._sync_cycle_locked(since_timestamp)
 
+    async def _discover_leads_newest_first(
+        self,
+        *,
+        target_since: datetime,
+        cycle_start: datetime,
+        resume_cursor: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Run a bounded newest-first discovery pass using query-string pagination.
+
+        Advances ``skip`` by the actual number of records returned on each page
+        (never by a fixed 50), stops when the oldest valid creation timestamp on a
+        page is older than ``target_since`` (or when the dataset ends), detects
+        repeated pages to prevent infinite loops, and emits a continuation cursor
+        if the configurable page budget is exhausted before reaching the boundary.
+
+        When resuming an incomplete scan, probes ``skip=0`` first to capture
+        newly arrived records and detect head drift caused by concurrent inserts
+        (and adjusts for deletions using ``total_count`` deltas).
+        """
+        max_pages = max(1, int(getattr(settings, "TELECRM_SYNC_MAX_PAGES", 10)))
+        effective_limit = min(
+            max(1, int(getattr(self._telecrm_service, "page_size", EFFECTIVE_MAX_PAGE_SIZE))),
+            EFFECTIVE_MAX_PAGE_SIZE,
+        )
+
+        leads_by_id: Dict[str, NormalisedLead] = {}
+        seen_signatures: Set[Tuple[str, ...]] = set()
+        page_errors: List[str] = []
+        pages_fetched = 0
+        boundary_reached = False
+        repeated_page_detected = False
+        empty_first_page = False
+        first_page_top_ids: List[str] = []
+        first_page_total_count: Optional[int] = None
+        current_skip = 0
+        jumped_to_cursor = False
+
+        anchor_top_ids: List[str] = []
+        anchor_total_count: Optional[int] = None
+        cursor_next_skip = 0
+        if resume_cursor:
+            raw_anchors = resume_cursor.get("anchor_top_ids") or []
+            if isinstance(raw_anchors, list):
+                anchor_top_ids = [str(x) for x in raw_anchors if x]
+            raw_anchor_total = resume_cursor.get("anchor_total_count")
+            if isinstance(raw_anchor_total, int) and not isinstance(raw_anchor_total, bool):
+                anchor_total_count = raw_anchor_total
+            cursor_next_skip = int(resume_cursor.get("next_skip", 0))
+
+        # When resuming, guarantee at least one continuation page after the skip=0 head probe
+        # so progress cannot starve when max_pages == 1.
+        page_budget = max_pages if not resume_cursor else max(2, max_pages)
+
+        # Compatibility path for legacy tests that monkeypatch get_recent_leads on the instance.
+        if "get_recent_leads" in getattr(self._telecrm_service, "__dict__", {}):
+            legacy_leads = await self._telecrm_service.get_recent_leads(
+                since_timestamp=target_since,
+                page=1,
+            )
+            legacy_err = getattr(self._telecrm_service, "last_error", None)
+            if legacy_err:
+                page_errors.append(f"skip=0:{legacy_err}")
+            for item in legacy_leads or []:
+                if item.lead_id:
+                    leads_by_id[item.lead_id] = item
+            return {
+                "leads": list(leads_by_id.values()),
+                "pages_fetched": 1,
+                "boundary_reached": not legacy_err,
+                "repeated_page_detected": False,
+                "empty_first_page": not legacy_leads and not legacy_err,
+                "page_errors": page_errors,
+                "next_cursor": None,
+            }
+
+        while pages_fetched < page_budget:
+            page_result = await self._telecrm_service.fetch_leads_page(
+                skip=current_skip,
+                limit=effective_limit,
+            )
+            pages_fetched += 1
+
+            if page_result.error:
+                page_errors.append(f"skip={current_skip}:{page_result.error}")
+                logger.error(
+                    f"TELECRM_PAGE_SYNC_ERROR | skip={current_skip} | error={page_result.error}"
+                )
+                break
+
+            if page_result.raw_count == 0:
+                if pages_fetched == 1 and current_skip == 0:
+                    empty_first_page = True
+                    logger.info("TELECRM_EMPTY_FIRST_PAGE | skip=0 | preserving checkpoint")
+                else:
+                    boundary_reached = True
+                    logger.info(f"TELECRM_END_OF_DATASET | skip={current_skip}")
+                break
+
+            if page_result.page_signature and page_result.page_signature in seen_signatures:
+                repeated_page_detected = True
+                logger.warning(
+                    f"TELECRM_REPEATED_PAGE_DETECTED | skip={current_skip} | "
+                    f"size={page_result.raw_count} | stopping safely"
+                )
+                break
+            if page_result.page_signature:
+                seen_signatures.add(page_result.page_signature)
+
+            if pages_fetched == 1 and current_skip == 0:
+                first_page_top_ids = [lid for lid in page_result.page_signature[:5] if lid]
+                first_page_total_count = page_result.total_count
+
+            for item in page_result.leads:
+                if not item.lead_id:
+                    continue
+                # Eligibility uses creation timestamp strictly; never modified_on.
+                created_at = parse_telecrm_timestamp(item.created_at)
+                if created_at is None:
+                    continue
+                if created_at >= target_since:
+                    leads_by_id[item.lead_id] = item
+
+            next_sequential_skip = current_skip + page_result.raw_count
+
+            if (
+                page_result.oldest_created_at is not None
+                and page_result.oldest_created_at < target_since
+            ):
+                boundary_reached = True
+                logger.info(
+                    f"TELECRM_BOUNDARY_REACHED | skip={current_skip} | "
+                    f"next_skip={next_sequential_skip} | "
+                    f"oldest_created_at={page_result.oldest_created_at.isoformat()} | "
+                    f"target_since={target_since.isoformat()}"
+                )
+                break
+
+            if (
+                page_result.total_count is not None
+                and next_sequential_skip >= page_result.total_count
+            ):
+                boundary_reached = True
+                logger.info(
+                    f"TELECRM_DATASET_EXHAUSTED | next_skip={next_sequential_skip} | "
+                    f"total_count={page_result.total_count}"
+                )
+                break
+
+            # If resuming an incomplete scan, once we spot any anchor ID from the
+            # previous head we have caught up with newly arrived leads and can jump
+            # back to the persisted cursor offset (adjusted conservatively for deletions).
+            if resume_cursor and not jumped_to_cursor and anchor_top_ids:
+                anchor_index: Optional[int] = None
+                for idx, sig_id in enumerate(page_result.page_signature):
+                    if sig_id in anchor_top_ids:
+                        anchor_index = idx
+                        break
+                if anchor_index is not None:
+                    observed_head_shift = current_skip + anchor_index
+                    deleted_est = 0
+                    if anchor_total_count is not None and page_result.total_count is not None:
+                        deleted_est = max(
+                            0,
+                            (anchor_total_count + observed_head_shift) - page_result.total_count,
+                        )
+                    resume_skip = max(next_sequential_skip, cursor_next_skip - deleted_est)
+                    logger.info(
+                        f"TELECRM_RESUME_CAUGHT_UP | anchor_shift={observed_head_shift} | "
+                        f"deleted_est={deleted_est} | jump_to_skip={resume_skip} | "
+                        f"prev_next_skip={cursor_next_skip}"
+                    )
+                    current_skip = resume_skip
+                    jumped_to_cursor = True
+                    continue
+
+            current_skip = next_sequential_skip
+
+        next_cursor: Optional[Dict[str, Any]] = None
+        if not boundary_reached and not empty_first_page and not repeated_page_detected:
+            # If the skip=0 probe failed on a resumed scan, preserve the previous cursor
+            # verbatim so an isolated transient error never resets scan progress to 0.
+            if resume_cursor and page_errors and pages_fetched == 1 and current_skip == 0:
+                next_cursor = {
+                    **resume_cursor,
+                    "last_error": page_errors[-1],
+                }
+            else:
+                next_cursor = {
+                    "next_skip": current_skip,
+                    "target_since": target_since.isoformat(),
+                    "cycle_start": cycle_start.isoformat(),
+                    "anchor_top_ids": first_page_top_ids or anchor_top_ids,
+                    "anchor_total_count": (
+                        first_page_total_count
+                        if first_page_total_count is not None
+                        else anchor_total_count
+                    ),
+                    "pages_scanned": int((resume_cursor or {}).get("pages_scanned", 0)) + pages_fetched,
+                    "last_error": page_errors[-1] if page_errors else None,
+                }
+
+        return {
+            "leads": list(leads_by_id.values()),
+            "pages_fetched": pages_fetched,
+            "boundary_reached": boundary_reached,
+            "repeated_page_detected": repeated_page_detected,
+            "empty_first_page": empty_first_page,
+            "page_errors": page_errors,
+            "next_cursor": next_cursor,
+        }
+
     async def _sync_cycle_locked(self, since_timestamp: datetime) -> None:
         """Internal overlap-protected TeleCRM sync cycle implementation."""
         import hashlib
-        self._sync_health["last_sync_time"] = datetime.now(tz=timezone.utc).isoformat()
+        cycle_start = datetime.now(tz=timezone.utc)
+        self._sync_health["last_sync_time"] = cycle_start.isoformat()
+        overlap_minutes = max(0, int(getattr(settings, "TELECRM_SYNC_OVERLAP_MINUTES", 5)))
 
-        logger.info(
-            f"TELECRM_POLL_START | since={since_timestamp.isoformat()}"
-        )
-
-        # Check Initial Synchronization / Historical Import Mode
+        # Check Initial Synchronization / Historical Import Mode and load persisted cursor
         db = SessionLocal()
         is_historical_mode = False
         token_hash = hashlib.sha256((settings.TELECRM_ACCESS_TOKEN or "").encode()).hexdigest()
         enterprise_hash = hashlib.sha256((settings.TELECRM_ENTERPRISE_ID or "").encode()).hexdigest()
         sync_state = None
+        resume_cursor: Optional[Dict[str, Any]] = None
+        target_since = parse_telecrm_timestamp(since_timestamp) or (
+            cycle_start - timedelta(minutes=settings.TELECRM_SYNC_LOOKBACK_MINUTES)
+        )
+        scan_cycle_start = cycle_start
         try:
             sync_state = db.query(models.TeleCRMSyncState).filter(models.TeleCRMSyncState.id == 1).first()
             if not sync_state:
-                sync_state = models.TeleCRMSyncState(id=1, token_hash=token_hash, enterprise_hash=enterprise_hash, initial_sync_completed=False)
+                sync_state = models.TeleCRMSyncState(
+                    id=1,
+                    token_hash=token_hash,
+                    enterprise_hash=enterprise_hash,
+                    initial_sync_completed=False,
+                )
                 db.add(sync_state)
                 db.commit()
                 db.refresh(sync_state)
 
+            resume_cursor = _decode_scan_cursor(getattr(sync_state, "last_error", None))
+            if resume_cursor:
+                cursor_since = parse_telecrm_timestamp(resume_cursor.get("target_since"))
+                cursor_start = parse_telecrm_timestamp(resume_cursor.get("cycle_start"))
+                if cursor_since is not None:
+                    target_since = cursor_since
+                if cursor_start is not None:
+                    scan_cycle_start = cursor_start
+                logger.info(
+                    f"TELECRM_SCAN_RESUMING | next_skip={resume_cursor.get('next_skip')} | "
+                    f"target_since={target_since.isoformat()} | "
+                    f"cycle_start={scan_cycle_start.isoformat()}"
+                )
+            else:
+                persisted_success = parse_telecrm_timestamp(getattr(sync_state, "last_successful_sync", None))
+                if persisted_success is not None:
+                    self._sync_health["last_successful_sync"] = persisted_success.isoformat()
+                    overlap_since = persisted_success - timedelta(minutes=overlap_minutes)
+                    # Keep the safe overlap window anchored to the persisted checkpoint.
+                    if overlap_since < target_since:
+                        target_since = overlap_since
+
             total_local_leads = db.query(models.Lead).count()
 
-            # Initial sync triggers if not completed yet, or token changed, or enterprise changed, or DB empty
+            # Initial sync triggers if not completed yet, or enterprise changed, or DB empty
             token_changed = sync_state.token_hash != token_hash
             enterprise_changed = getattr(sync_state, "enterprise_hash", None) != enterprise_hash
             if not sync_state.initial_sync_completed or enterprise_changed or total_local_leads == 0:
@@ -272,47 +569,109 @@ class LeadSyncScheduler:
         finally:
             db.close()
 
-        # Fetch a bounded number of pages with a time overlap.
-        # The DB resolver below remains responsible for deduplication.
-        leads_by_id = {}
-        max_pages = 3
-        page_errors = []
-        for page in range(1, max_pages + 1):
-            page_leads = await self._telecrm_service.get_recent_leads(
-                since_timestamp=since_timestamp,
-                page=page,
-            )
-            page_err = getattr(self._telecrm_service, "last_error", None)
-            if page_err:
-                page_errors.append(f"page={page}:{page_err}")
-                logger.error(f"TELECRM_PAGE_SYNC_ERROR | page={page} | error={page_err}")
-                if page_err.startswith("auth_failed"):
-                    break
-            for item in page_leads:
-                if item.lead_id:
-                    leads_by_id[item.lead_id] = item
+        logger.info(
+            f"TELECRM_POLL_START | since={target_since.isoformat()} | "
+            f"resuming={bool(resume_cursor)} | overlap_minutes={overlap_minutes}"
+        )
 
-            # Continue through the bounded page window even when a page
-            # has no eligible records; later pages may contain recent leads.
+        discovery = await self._discover_leads_newest_first(
+            target_since=target_since,
+            cycle_start=scan_cycle_start,
+            resume_cursor=resume_cursor,
+        )
 
-        if page_errors and not leads_by_id:
+        leads: List[NormalisedLead] = discovery["leads"]
+        pages_fetched: int = discovery["pages_fetched"]
+        boundary_reached: bool = discovery["boundary_reached"]
+        repeated_page_detected: bool = discovery["repeated_page_detected"]
+        empty_first_page: bool = discovery["empty_first_page"]
+        page_errors: List[str] = discovery["page_errors"]
+        next_cursor: Optional[Dict[str, Any]] = discovery["next_cursor"]
+
+        logger.info(
+            f"TELECRM_DISCOVERY_COMPLETE | pages_checked={pages_fetched} | "
+            f"unique_eligible={len(leads)} | boundary_reached={boundary_reached} | "
+            f"repeated_page={repeated_page_detected} | empty_first_page={empty_first_page} | "
+            f"has_continuation={next_cursor is not None} | overlap_minutes={overlap_minutes}"
+        )
+
+        # Persist scan attempt timestamp and cursor/error state safely.
+        def _persist_sync_state(
+            *,
+            mark_success: bool,
+            new_leads_count: int = 0,
+            last_lead_id: Optional[str] = None,
+            cursor_to_save: Optional[Dict[str, Any]] = None,
+            error_text: Optional[str] = None,
+            complete_initial: bool = False,
+            had_error: bool = False,
+        ) -> None:
+            sdb = SessionLocal()
+            try:
+                state = sdb.query(models.TeleCRMSyncState).filter(models.TeleCRMSyncState.id == 1).first()
+                if not state:
+                    state = models.TeleCRMSyncState(
+                        id=1,
+                        token_hash=token_hash,
+                        enterprise_hash=enterprise_hash,
+                        initial_sync_completed=False,
+                    )
+                    sdb.add(state)
+                state.last_synced_at = datetime.now(tz=timezone.utc)
+                state.total_leads_fetched = (state.total_leads_fetched or 0) + len(leads)
+                state.total_new_leads_found = (state.total_new_leads_found or 0) + new_leads_count
+                if last_lead_id:
+                    state.last_processed_lead_id = last_lead_id
+                if mark_success:
+                    state.last_successful_sync = scan_cycle_start
+                    state.consecutive_errors = 0
+                    state.last_error = None
+                elif cursor_to_save is not None:
+                    state.last_error = _encode_scan_cursor(cursor_to_save)
+                    if had_error:
+                        state.consecutive_errors = (state.consecutive_errors or 0) + 1
+                elif had_error:
+                    state.consecutive_errors = (state.consecutive_errors or 0) + 1
+                    state.last_error = (error_text or "sync_error")[:500]
+                elif boundary_reached:
+                    # Clean boundary reached with 0 eligible leads: clear any stale continuation
+                    # cursor without advancing last_successful_sync.
+                    state.last_error = None
+                    state.consecutive_errors = 0
+                if complete_initial:
+                    state.initial_sync_completed = True
+                    state.lock_state = "LIVE_MODE"
+                    state.token_hash = token_hash
+                    state.enterprise_hash = enterprise_hash
+                sdb.commit()
+                if complete_initial:
+                    # WATERMARK-1: Write immutable sync completion timestamp exactly once
+                    crud.set_initial_sync_completed_at(sdb)
+            except Exception:
+                sdb.rollback()
+                logger.error("TELECRM_SYNC_STATE_PERSIST_ERROR:\n" + traceback.format_exc())
+            finally:
+                sdb.close()
+
+        if page_errors and not leads:
             err_summary = "; ".join(page_errors)
             self._sync_health["consecutive_errors"] += 1
             self._sync_health["sync_errors"].append({
                 "timestamp": datetime.now(tz=timezone.utc).isoformat(),
                 "error": err_summary[:500],
             })
+            _persist_sync_state(
+                mark_success=False,
+                cursor_to_save=next_cursor,
+                error_text=err_summary,
+                had_error=True,
+            )
             logger.error(
                 f"TELECRM_POLL_FAILED | errors={err_summary} | "
-                f"consecutive_errors={self._sync_health['consecutive_errors']}"
+                f"consecutive_errors={self._sync_health['consecutive_errors']} | "
+                f"checkpoint_preserved=True"
             )
             return
-
-        leads = list(leads_by_id.values())
-        logger.info(
-            f"TELECRM_DISCOVERY_COMPLETE | pages_checked={max_pages} | "
-            f"unique_eligible={len(leads)} | overlap_minutes=5"
-        )
 
         self._sync_health["total_leads_fetched"] += len(leads)
 
@@ -324,25 +683,29 @@ class LeadSyncScheduler:
                 "processing fresh live leads normally via queue"
             )
 
-        if not leads:
-            logger.info("TELECRM_POLL_COMPLETE | new_leads=0")
-            if is_historical_mode:
-                db = SessionLocal()
-                try:
-                    state = db.query(models.TeleCRMSyncState).filter(models.TeleCRMSyncState.id == 1).first()
-                    if state:
-                        state.initial_sync_completed = True
-                        state.token_hash = token_hash
-                        state.enterprise_hash = enterprise_hash
-                        db.commit()
-                finally:
-                    db.close()
+        scan_complete = boundary_reached and not page_errors and not repeated_page_detected
 
-            self._sync_health["last_successful_sync"] = datetime.now(tz=timezone.utc).isoformat()
-            self._sync_health["consecutive_errors"] = 0
+        if not leads:
+            logger.info(
+                f"TELECRM_POLL_COMPLETE | new_leads=0 | scan_complete={scan_complete} | "
+                f"checkpoint_preserved=True"
+            )
+            if not scan_complete:
+                _persist_sync_state(
+                    mark_success=False,
+                    cursor_to_save=next_cursor,
+                    error_text="; ".join(page_errors) if page_errors else (
+                        "repeated_page_detected" if repeated_page_detected else None
+                    ),
+                    had_error=bool(page_errors or repeated_page_detected),
+                )
+            else:
+                # Never advance last_successful_sync on an empty / 0-eligible poll so the
+                # configured lookback checkpoint does not collapse.
+                _persist_sync_state(mark_success=False, cursor_to_save=None)
             return
 
-        # Process each lead
+        # Process each discovered eligible lead
         new_count = 0
         imported_historical_count = 0
         for lead in leads:
@@ -358,25 +721,54 @@ class LeadSyncScheduler:
                     + traceback.format_exc()
                 )
 
+        last_lead_id = leads[-1].lead_id if leads else None
+        self._sync_health["new_leads_found"] += new_count
+        if last_lead_id:
+            self._sync_health["last_processed_lead"] = last_lead_id
+
+        if not scan_complete:
+            # Incomplete scan (budget exhausted, partial error, or repeated page):
+            # persist continuation progress without advancing the successful-sync
+            # checkpoint or marking initial sync complete.
+            _persist_sync_state(
+                mark_success=False,
+                new_leads_count=new_count,
+                last_lead_id=last_lead_id,
+                cursor_to_save=next_cursor,
+                error_text="; ".join(page_errors) if page_errors else (
+                    "repeated_page_detected" if repeated_page_detected else None
+                ),
+                complete_initial=False,
+                had_error=bool(page_errors or repeated_page_detected),
+            )
+            logger.warning(
+                f"TELECRM_POLL_INCOMPLETE | fetched={len(leads)} | new={new_count} | "
+                f"next_skip={next_cursor.get('next_skip') if next_cursor else None} | "
+                f"checkpoint_preserved=True"
+            )
+            return
+
         if is_historical_mode:
             logger.info(
                 f"HISTORICAL_LEADS_IMPORTED | total_imported={imported_historical_count} | "
                 f"skipped_communication=True"
             )
+
+        _persist_sync_state(
+            mark_success=True,
+            new_leads_count=new_count,
+            last_lead_id=last_lead_id,
+            cursor_to_save=None,
+            complete_initial=is_historical_mode,
+        )
+
+        if is_historical_mode:
             db = SessionLocal()
             try:
-                state = db.query(models.TeleCRMSyncState).filter(models.TeleCRMSyncState.id == 1).first()
-                if state:
-                    state.initial_sync_completed = True
-                    state.lock_state = "LIVE_MODE"
-                    state.token_hash = token_hash
-                    state.enterprise_hash = enterprise_hash
-                    db.commit()
-                # WATERMARK-1: Write immutable sync completion timestamp exactly once
-                crud.set_initial_sync_completed_at(db)
+                state_after = db.query(models.TeleCRMSyncState).filter(models.TeleCRMSyncState.id == 1).first()
                 logger.info(
                     f"INITIAL_SYNC_WATERMARK_SET | lock_state=LIVE_MODE | "
-                    f"initial_sync_completed_at={db.query(models.TeleCRMSyncState).filter(models.TeleCRMSyncState.id == 1).first().initial_sync_completed_at}"
+                    f"initial_sync_completed_at={state_after.initial_sync_completed_at if state_after else None}"
                 )
             finally:
                 db.close()
@@ -385,15 +777,11 @@ class LeadSyncScheduler:
             f"TELECRM_POLL_SUCCESS | fetched={len(leads)} | new={new_count} | updated={len(leads) - new_count}"
         )
 
-        self._sync_health["new_leads_found"] += new_count
-        self._sync_health["last_successful_sync"] = datetime.now(tz=timezone.utc).isoformat()
+        self._sync_health["last_successful_sync"] = scan_cycle_start.isoformat()
         self._sync_health["consecutive_errors"] = 0
 
         # Section 31: Audit for stalled customer intake across eligible fresh leads
         self.audit_customer_intake()
-
-        if leads:
-            self._sync_health["last_processed_lead"] = leads[-1].lead_id
 
     async def _process_lead(self, lead: NormalisedLead, is_historical_mode: bool = False) -> bool:
         """

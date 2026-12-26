@@ -56,8 +56,16 @@ class Settings:
         os.getenv("TELECRM_PULL_INTERVAL_SECONDS", "30")
     )
 
-    # Number of leads to fetch per API page
-    TELECRM_SYNC_PAGE_SIZE: int = int(os.getenv("TELECRM_SYNC_PAGE_SIZE", "50"))
+    # Number of leads to fetch per API page (confirmed TeleCRM Sync API max is 10)
+    TELECRM_SYNC_PAGE_SIZE: int = int(os.getenv("TELECRM_SYNC_PAGE_SIZE", "10"))
+
+    # Maximum pages fetched per polling cycle during newest-first discovery
+    TELECRM_SYNC_MAX_PAGES: int = int(os.getenv("TELECRM_SYNC_MAX_PAGES", "10"))
+
+    # Safe overlap window (minutes) subtracted from the sync checkpoint
+    TELECRM_SYNC_OVERLAP_MINUTES: int = int(
+        os.getenv("TELECRM_SYNC_OVERLAP_MINUTES", "5")
+    )
 
     # On first boot, look back this many minutes to catch any missed leads
     TELECRM_SYNC_LOOKBACK_MINUTES: int = int(
@@ -567,6 +575,8 @@ class Settings:
                 f"url={self.telecrm_sync_url} | "
                 f"interval={self.TELECRM_PULL_INTERVAL_SECONDS}s | "
                 f"page_size={self.TELECRM_SYNC_PAGE_SIZE} | "
+                f"max_pages={self.TELECRM_SYNC_MAX_PAGES} | "
+                f"overlap_minutes={self.TELECRM_SYNC_OVERLAP_MINUTES} | "
                 f"token_masked={mask_secret(self.TELECRM_ACCESS_TOKEN)}"
             )
 

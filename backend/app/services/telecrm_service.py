@@ -1,11 +1,16 @@
 """
 TeleCRM Sync API Client — Polling / Sync Architecture.
 
-Confirmed working endpoint (discovered 2026-06-18):
-  POST https://next.telecrm.in/autoupdate/v2/enterprise/{EID}/lead/search
+Confirmed working endpoint (discovered 2026-06-18, pagination verified 2026-12):
+  POST https://next.telecrm.in/autoupdate/v2/enterprise/{EID}/lead/search?skip=0&limit=10
   Authorization: Bearer <token>
-  Body: {"fields": {}, "skip": 0, "limit": 50}
-  Response: {"data": [...leads...], "total_count": N, "skip": 0, "limit": 50}
+  Body: {"fields": {}}
+  Response: {"data": [...leads...], "total_count": N, "skip": 0, "limit": 10}
+
+Pagination notes (confirmed by production probe):
+  - TeleCRM returns at most 10 records per request even when limit=50 is requested.
+  - Query-string pagination (`skip` & `limit`) works; JSON-body pagination is ignored.
+  - Records are ordered newest-first.
 
 The /api/b1/ endpoints on app.telecrm.in are the PUSH API (write-only).
 The /autoupdate/v2/ endpoint on next.telecrm.in is the SYNC API (read/search).
@@ -15,9 +20,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import re
 import traceback
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -29,6 +37,11 @@ logger = logging.getLogger(__name__)
 MAX_RETRIES = 3
 RETRY_DELAYS = [5, 10, 20]
 REQUEST_TIMEOUT = 30.0
+# Confirmed production TeleCRM Sync API maximum records returned per request.
+EFFECTIVE_MAX_PAGE_SIZE = 10
+# Numeric threshold distinguishing Unix milliseconds (>= 1e11) from Unix seconds (< 1e11).
+_UNIX_MS_THRESHOLD = 1e11
+_NUMERIC_STR_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
 
 # ── Correct Sync API URL ───────────────────────────────────────────────────────
 # Discovered: POST https://next.telecrm.in/autoupdate/v2/enterprise/{EID}/lead/search
@@ -44,6 +57,79 @@ EVENT_NAME_ALIASES = {
 def _build_sync_url(enterprise_id: str) -> str:
     """Return the canonical Sync API search URL."""
     return f"{TELECRM_SYNC_BASE}/enterprise/{enterprise_id}/lead/search"
+
+
+def parse_telecrm_timestamp(
+    value: Any,
+    *,
+    default_tz: timezone = timezone.utc,
+) -> Optional[datetime]:
+    """Normalize a TeleCRM timestamp into a timezone-aware UTC ``datetime``.
+
+    Supported formats:
+      - ``datetime`` objects (naive values assume ``default_tz``, which defaults to UTC)
+      - Unix timestamps in milliseconds (numeric values >= 1e11)
+      - Unix timestamps in seconds (numeric values < 1e11)
+      - Numeric timestamp strings representing either seconds or milliseconds
+      - ISO-8601 strings ending in ``Z``/``z``
+      - ISO-8601 strings with explicit timezone offsets (converted to UTC)
+      - Naive ISO-8601 strings (explicitly assumed to be in ``default_tz``, UTC by default)
+
+    Returns ``None`` for missing, boolean, non-finite, non-positive, or unparseable values.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=default_tz)
+        return dt.astimezone(timezone.utc)
+
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if not math.isfinite(num) or num <= 0:
+            return None
+        seconds = num / 1000.0 if abs(num) >= _UNIX_MS_THRESHOLD else num
+        try:
+            return datetime.fromtimestamp(seconds, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        if _NUMERIC_STR_RE.match(raw):
+            try:
+                num = float(raw)
+            except ValueError:
+                return None
+            return parse_telecrm_timestamp(num, default_tz=default_tz)
+        try:
+            iso_norm = f"{raw[:-1]}+00:00" if raw[-1] in ("Z", "z") else raw
+            dt = datetime.fromisoformat(iso_norm)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=default_tz)
+        return dt.astimezone(timezone.utc)
+
+    return None
+
+
+@dataclass
+class TeleCRMPageResult:
+    """Structured result from a single TeleCRM Sync API page fetch."""
+
+    leads: List["NormalisedLead"]
+    raw_count: int
+    skip: int
+    limit: int
+    total_count: Optional[int] = None
+    oldest_created_at: Optional[datetime] = None
+    newest_created_at: Optional[datetime] = None
+    page_signature: Tuple[str, ...] = ()
+    error: Optional[str] = None
+    skipped_missing_timestamp: int = 0
 
 
 class NormalisedLead:
@@ -111,21 +197,29 @@ class TeleCRMSyncService:
     HTTP client for TeleCRM Sync API.
 
     Confirmed working:
-      POST https://next.telecrm.in/autoupdate/v2/enterprise/{EID}/lead/search
+      POST https://next.telecrm.in/autoupdate/v2/enterprise/{EID}/lead/search?skip=0&limit=10
       Authorization: Bearer <token>
       Content-Type: application/json
-      Body: {"fields": {}, "skip": 0, "limit": 50}
+      Body: {"fields": {}}
     """
 
     def __init__(self) -> None:
         self.access_token: str = settings.TELECRM_ACCESS_TOKEN
         self.enterprise_id: str = settings.TELECRM_ENTERPRISE_ID
-        self.page_size: int = settings.TELECRM_SYNC_PAGE_SIZE
+        configured_size = max(1, int(settings.TELECRM_SYNC_PAGE_SIZE))
+        self.page_size: int = min(configured_size, EFFECTIVE_MAX_PAGE_SIZE)
         self.timeout: float = REQUEST_TIMEOUT
         # Always use the confirmed sync URL
         self.sync_url: str = _build_sync_url(self.enterprise_id)
         self.last_error: Optional[str] = None
         self.last_status_code: Optional[int] = None
+
+    def _effective_limit(self, limit: Optional[int] = None) -> int:
+        """Clamp requested page limit to the confirmed TeleCRM API maximum (10)."""
+        raw_limit = self.page_size if limit is None else int(limit)
+        if raw_limit < 1:
+            return 0
+        return min(raw_limit, EFFECTIVE_MAX_PAGE_SIZE)
 
     def _headers(self) -> Dict[str, str]:
         """Return auth headers.
@@ -370,42 +464,33 @@ class TeleCRMSyncService:
                 or self._extract_field(fields, "status", "leadStatus", "lead_status", "stage", default="")
             )
 
-            # Timestamps — Unix milliseconds in Sync API
+            # Timestamps — normalized to timezone-aware UTC.
+            # created_at is authoritative for new-lead eligibility; updated_at is
+            # never substituted for created_at.
             created_at: Optional[datetime] = None
             updated_at: Optional[datetime] = None
 
             for ts_key in ("created_on", "createdAt", "created_at", "createDate"):
-                val = fields.get(ts_key) or lead_data.get(ts_key)
-                if val:
-                    try:
-                        if isinstance(val, (int, float)):
-                            created_at = datetime.fromtimestamp(val / 1000, tz=timezone.utc)
-                        elif isinstance(val, str):
-                            created_at = datetime.fromisoformat(val.replace("Z", "+00:00"))
-                        break
-                    except Exception:
-                        pass
+                val = fields.get(ts_key)
+                if val is None or val == "":
+                    val = lead_data.get(ts_key)
+                parsed = parse_telecrm_timestamp(val)
+                if parsed is not None:
+                    created_at = parsed
+                    break
 
             for ts_key in ("modified_on", "updatedAt", "updated_at", "updateDate", "modifiedDate"):
-                val = fields.get(ts_key) or lead_data.get(ts_key)
-                if val:
-                    try:
-                        if isinstance(val, (int, float)):
-                            updated_at = datetime.fromtimestamp(val / 1000, tz=timezone.utc)
-                        elif isinstance(val, str):
-                            updated_at = datetime.fromisoformat(val.replace("Z", "+00:00"))
-                        break
-                    except Exception:
-                        pass
+                val = fields.get(ts_key)
+                if val is None or val == "":
+                    val = lead_data.get(ts_key)
+                parsed = parse_telecrm_timestamp(val)
+                if parsed is not None:
+                    updated_at = parsed
+                    break
 
             from app.utils.comm_utils import extract_source_and_permission_metadata
             src_meta = extract_source_and_permission_metadata(source, lead_data)
-            src_ts_dt: Optional[datetime] = None
-            if src_meta.get("source_timestamp"):
-                try:
-                    src_ts_dt = datetime.fromisoformat(str(src_meta["source_timestamp"]).replace("Z", "+00:00"))
-                except Exception:
-                    src_ts_dt = None
+            src_ts_dt: Optional[datetime] = parse_telecrm_timestamp(src_meta.get("source_timestamp"))
             if src_ts_dt is None:
                 src_ts_dt = created_at
 
@@ -439,7 +524,7 @@ class TeleCRMSyncService:
             f"token_configured={bool(self.access_token)}"
         )
 
-        response = await self._post({"fields": {}, "skip": 0, "limit": 1})
+        response = await self._post({"fields": {}}, params={"skip": 0, "limit": 1})
         is_valid = response is not None
 
         if is_valid:
@@ -456,34 +541,49 @@ class TeleCRMSyncService:
 
         return is_valid
 
-    async def get_recent_leads(
+    async def fetch_leads_page(
         self,
-        since_timestamp: Optional[datetime] = None,
-        page: int = 1,
+        *,
+        skip: int = 0,
         limit: Optional[int] = None,
-    ) -> List[NormalisedLead]:
-        """Fetch a TeleCRM page and apply the time cutoff locally."""
-        if limit is None:
-            limit = self.page_size
+    ) -> TeleCRMPageResult:
+        """Fetch a single newest-first page using query-string pagination.
 
-        if page < 1 or limit < 1 or limit > 100:
+        Always sends ``skip`` and ``limit`` as URL query parameters (never in the
+        JSON body, which TeleCRM ignores) and clamps ``limit`` to the confirmed
+        API maximum of 10 records per request.
+        """
+        raw_limit = self.page_size if limit is None else limit
+        if skip < 0 or raw_limit < 1 or raw_limit > 100:
             logger.error(
-                f"TELECRM_INVALID_PAGINATION | page={page} | limit={limit}"
+                f"TELECRM_INVALID_PAGINATION | skip={skip} | limit={raw_limit}"
             )
-            return []
+            return TeleCRMPageResult(
+                leads=[],
+                raw_count=0,
+                skip=skip,
+                limit=0,
+                error="invalid_pagination",
+            )
 
-        skip = (page - 1) * limit
+        effective_limit = self._effective_limit(raw_limit)
         body: Dict[str, Any] = {"fields": {}}
-        params = {"skip": skip, "limit": limit}
+        params = {"skip": skip, "limit": effective_limit}
 
         logger.info(
-            f"TELECRM_FETCH_LEADS | skip={skip} | limit={limit} | "
-            f"since={since_timestamp.isoformat() if since_timestamp else 'all'}"
+            f"TELECRM_FETCH_LEADS | skip={skip} | limit={effective_limit} | "
+            f"requested_limit={raw_limit}"
         )
 
         response = await self._post(body, params=params)
         if not response:
-            return []
+            return TeleCRMPageResult(
+                leads=[],
+                raw_count=0,
+                skip=skip,
+                limit=effective_limit,
+                error=self.last_error or "empty_response",
+            )
 
         leads_data = response.get("data", [])
         if not isinstance(leads_data, list):
@@ -491,35 +591,106 @@ class TeleCRMSyncService:
                 f"TELECRM_UNEXPECTED_RESPONSE | expected list in 'data' | "
                 f"got={type(leads_data).__name__} | keys={list(response.keys())}"
             )
-            return []
+            return TeleCRMPageResult(
+                leads=[],
+                raw_count=0,
+                skip=skip,
+                limit=effective_limit,
+                error="unexpected_response_format",
+            )
 
+        total_count_raw = response.get("total_count")
+        total_count: Optional[int] = None
+        if isinstance(total_count_raw, int) and not isinstance(total_count_raw, bool):
+            total_count = total_count_raw
+        elif isinstance(total_count_raw, str) and total_count_raw.strip().isdigit():
+            total_count = int(total_count_raw.strip())
+
+        raw_count = len(leads_data)
         logger.info(
-            f"TELECRM_FETCH_SUCCESS | returned={len(leads_data)} | "
-            f"total_in_crm={response.get('total_count', '?')} | "
+            f"TELECRM_FETCH_SUCCESS | returned={raw_count} | "
+            f"total_in_crm={total_count if total_count is not None else '?'} | "
             f"api_skip={response.get('skip', '?')} | "
             f"api_limit={response.get('limit', '?')}"
         )
 
         normalised: List[NormalisedLead] = []
-        skipped_old = 0
+        sig_parts: List[str] = []
+        oldest_created_at: Optional[datetime] = None
+        newest_created_at: Optional[datetime] = None
         skipped_missing_timestamp = 0
 
         for lead_data in leads_data:
-            lead = self._normalise_lead(lead_data)
+            if isinstance(lead_data, dict):
+                raw_id = (
+                    lead_data.get("id")
+                    or lead_data.get("_id")
+                    or lead_data.get("leadId")
+                    or ""
+                )
+                sig_parts.append(str(raw_id).strip())
+            lead = self._normalise_lead(lead_data) if isinstance(lead_data, dict) else None
             if not lead:
                 continue
+            if lead.created_at is None:
+                skipped_missing_timestamp += 1
+            else:
+                if oldest_created_at is None or lead.created_at < oldest_created_at:
+                    oldest_created_at = lead.created_at
+                if newest_created_at is None or lead.created_at > newest_created_at:
+                    newest_created_at = lead.created_at
+            normalised.append(lead)
 
-            if since_timestamp is not None:
-                created_at = lead.created_at
+        return TeleCRMPageResult(
+            leads=normalised,
+            raw_count=raw_count,
+            skip=skip,
+            limit=effective_limit,
+            total_count=total_count,
+            oldest_created_at=oldest_created_at,
+            newest_created_at=newest_created_at,
+            page_signature=tuple(sig_parts),
+            skipped_missing_timestamp=skipped_missing_timestamp,
+        )
+
+    async def get_recent_leads(
+        self,
+        since_timestamp: Optional[datetime] = None,
+        page: int = 1,
+        limit: Optional[int] = None,
+        *,
+        skip: Optional[int] = None,
+    ) -> List[NormalisedLead]:
+        """Fetch a TeleCRM page and apply the creation-time cutoff locally."""
+        raw_limit = self.page_size if limit is None else limit
+        if page < 1 or raw_limit < 1 or raw_limit > 100:
+            logger.error(
+                f"TELECRM_INVALID_PAGINATION | page={page} | limit={raw_limit}"
+            )
+            return []
+
+        effective_limit = self._effective_limit(raw_limit)
+        resolved_skip = (page - 1) * effective_limit if skip is None else skip
+        since_utc = parse_telecrm_timestamp(since_timestamp) if since_timestamp is not None else None
+
+        page_result = await self.fetch_leads_page(skip=resolved_skip, limit=effective_limit)
+        if page_result.error or page_result.raw_count == 0:
+            return []
+
+        normalised: List[NormalisedLead] = []
+        skipped_old = 0
+        skipped_missing_timestamp = 0
+
+        for lead in page_result.leads:
+            if since_utc is not None:
+                # Eligibility is strictly based on creation timestamp, never modified_on.
+                created_at = parse_telecrm_timestamp(lead.created_at)
                 if created_at is None:
                     skipped_missing_timestamp += 1
                     continue
-                if created_at.tzinfo is None:
-                    created_at = created_at.replace(tzinfo=timezone.utc)
-                if created_at < since_timestamp:
+                if created_at < since_utc:
                     skipped_old += 1
                     continue
-
             normalised.append(lead)
 
         logger.info(
@@ -556,13 +727,9 @@ class TeleCRMSyncService:
             candidates.append("91" + phone)
 
         for val in candidates:
-            body = {
-                "fields": {"phone": val},
-                "skip": 0,
-                "limit": 1,
-            }
+            body = {"fields": {"phone": val}}
             logger.info(f"TELECRM_FETCH_LEAD_BY_PHONE | phone={val}")
-            response = await self._post(body)
+            response = await self._post(body, params={"skip": 0, "limit": 1})
             if response:
                 leads_data = response.get("data", [])
                 if leads_data:
