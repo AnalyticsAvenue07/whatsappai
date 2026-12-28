@@ -551,3 +551,193 @@ async def test_existing_lead_update_and_queue_retry_and_dedup(env):
         assert ev_sent.template_name == "aa_freshlead_welcome_v1"
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_manual_consent_no_auto_schedule_and_explicit_reevaluate(env):
+    app, TestingSession, _, _ = env
+    ts = _now_iso(-15)
+
+    # Create a lead without consent (mirrors lead 143: UNAVAILABLE_PENDING_REVIEW)
+    async with _make_client(app) as client:
+        r = await client.post("/api/leads/", json={
+            "lead_id": "6b329756851f7dc6526a5bfa_test",
+            "name": "Pending Review Lead",
+            "phone": "+919876543220",
+            "email": "pendingreview@example.com",
+            "status": "Fresh Lead",
+            "source": "MANUAL",
+        })
+        assert r.status_code == 200
+        lead_id = r.json()["id"]
+
+        # Seed previously suppressed CommunicationEvent rows (must remain preserved!)
+        db = TestingSession()
+        try:
+            em_supp = crud.create_initial_communication_event(
+                db,
+                lead_id=lead_id,
+                channel="email",
+                message_type="WELCOME_EMAIL",
+                recipient="pendingreview@example.com",
+                message="Suppressed welcome email",
+                delivery_status="SUPPRESSED",
+            )
+            em_supp.failure_reason = "consent_evidence_unavailable_pending_review"
+            em_supp.suppression_reason = "consent_evidence_unavailable_pending_review"
+            wa_supp = crud.create_initial_communication_event(
+                db,
+                lead_id=lead_id,
+                channel="whatsapp",
+                message_type="WELCOME_WHATSAPP",
+                recipient="+919876543220",
+                message="Suppressed welcome whatsapp",
+                delivery_status="SUPPRESSED",
+            )
+            wa_supp.failure_reason = "consent_evidence_unavailable_pending_review"
+            wa_supp.suppression_reason = "consent_evidence_unavailable_pending_review"
+            db.commit()
+            em_supp_id, wa_supp_id = em_supp.id, wa_supp.id
+            em_supp_count_before = db.query(models.CommunicationEvent).filter_by(
+                lead_id=lead_id, channel="email", delivery_status="SUPPRESSED"
+            ).count()
+            wa_supp_count_before = db.query(models.CommunicationEvent).filter_by(
+                lead_id=lead_id, channel="whatsapp", delivery_status="SUPPRESSED"
+            ).count()
+        finally:
+            db.close()
+
+        # Record Email-only Granted consent with auto_schedule=False and evidence_notes
+        em_perm = _valid_perm("email", ts=ts, evidence_ref="ticket-143-em", source="verified_email_reply")
+        em_perm["evidence_notes"] = "Lead replied confirming email updates on 2026-12-28."
+        rp_em = await client.post(f"/api/leads/{lead_id}/permissions", json={
+            "auto_schedule": False,
+            "email_permission": em_perm,
+        })
+        assert rp_em.status_code == 200
+        body_em = rp_em.json()
+        assert body_em["auto_schedule"] is False
+        assert body_em["queued"]["email_scheduled"] is False
+        assert body_em["queued"]["whatsapp_scheduled"] is False
+        assert body_em["consent_summary"]["email"]["granted"] is True
+        assert body_em["consent_summary"]["email"]["evidence_notes"] == "Lead replied confirming email updates on 2026-12-28."
+        assert body_em["consent_summary"]["whatsapp"]["granted"] is False
+
+        # Record WhatsApp Denied consent independently with auto_schedule=False
+        wa_perm = _valid_perm(
+            "whatsapp",
+            selection="denied",
+            ts=ts,
+            evidence_ref="ticket-143-wa",
+            source="recorded_phone_call",
+            text="Lead explicitly declined WhatsApp marketing messages on call.",
+        )
+        rp_wa = await client.post(f"/api/leads/{lead_id}/permissions", json={
+            "auto_schedule": False,
+            "whatsapp_permission": wa_perm,
+        })
+        assert rp_wa.status_code == 200
+        assert rp_wa.json()["consent_summary"]["whatsapp"]["granted"] is False
+        assert rp_wa.json()["consent_summary"]["whatsapp"]["status"] == "DENIED"
+        assert rp_wa.json()["consent_summary"]["email"]["granted"] is True
+
+        # Ensure NOTHING was queued in pacing or WhatsApp comm queues
+        db = TestingSession()
+        try:
+            assert db.query(models.EmailPacingQueue).filter_by(lead_id=lead_id).count() == 0
+            assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=lead_id).count() == 0
+        finally:
+            db.close()
+
+        # Run explicit, auditable eligibility reevaluation
+        re_resp = await client.post(f"/api/leads/{lead_id}/eligibility/reevaluate", json={
+            "requested_by": "ops_reviewer@analyticsavenue.in",
+            "reason": "Post manual consent capture audit",
+        })
+        assert re_resp.status_code == 200
+        re_body = re_resp.json()
+        assert re_body["auto_resent"] is False
+        assert re_body["messages_queued"] is False
+        assert re_body["audit_log_id"] is not None
+        assert re_body["email"]["eligibility_status"] == "ELIGIBLE"
+        assert re_body["email"]["eligible"] is True
+        assert re_body["email"]["previously_suppressed_events"] == em_supp_count_before
+        assert re_body["whatsapp"]["eligibility_status"] == "DENIED"
+        assert re_body["whatsapp"]["eligible"] is False
+        assert re_body["whatsapp"]["previously_suppressed_events"] == wa_supp_count_before
+
+        # Verify suppressed events remain intact and AuditLog row was persisted
+        db = TestingSession()
+        try:
+            assert db.query(models.EmailPacingQueue).filter_by(lead_id=lead_id).count() == 0
+            assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=lead_id).count() == 0
+            assert db.query(models.CommunicationEvent).filter_by(id=em_supp_id).one().delivery_status == "SUPPRESSED"
+            assert db.query(models.CommunicationEvent).filter_by(id=wa_supp_id).one().delivery_status == "SUPPRESSED"
+            audit = db.query(models.AuditLog).filter_by(id=re_body["audit_log_id"]).one()
+            assert audit.event_type == "ELIGIBILITY_REEVALUATED"
+            assert audit.lead_id == lead_id
+            assert audit.details["requested_by"] == "ops_reviewer@analyticsavenue.in"
+            assert audit.details["auto_resent"] is False
+            assert audit.details["messages_queued"] is False
+        finally:
+            db.close()
+
+        # 404 check for non-existent lead
+        r_404 = await client.post("/api/leads/999999/eligibility/reevaluate")
+        assert r_404.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_manual_consent_respects_opt_out_and_already_sent_in_reevaluate(env):
+    app, TestingSession, _, _ = env
+    ts = _now_iso(-10)
+
+    async with _make_client(app) as client:
+        r = await client.post("/api/leads/", json={
+            "lead_id": "manual_optout_reeval_01",
+            "name": "Opted Out Lead",
+            "phone": "+919876543221",
+            "email": "optoutreeval@example.com",
+            "status": "Fresh Lead",
+            "source": "MANUAL",
+        })
+        assert r.status_code == 200
+        lead_id = r.json()["id"]
+
+        db = TestingSession()
+        try:
+            ConsentService.record_channel_unsubscribe(db, lead_id, "email", reason="user_unsubscribed")
+            crud.create_initial_communication_event(
+                db,
+                lead_id=lead_id,
+                channel="whatsapp",
+                message_type="WELCOME_WHATSAPP",
+                recipient="+919876543221",
+                message="Already sent welcome",
+                delivery_status="SENT",
+            )
+        finally:
+            db.close()
+
+        # Attempting to grant opted-out email must be blocked and preserved
+        rp = await client.post(f"/api/leads/{lead_id}/permissions", json={
+            "auto_schedule": False,
+            "email_permission": _valid_perm("email", ts=ts, evidence_ref="ev-attempt-optout"),
+            "whatsapp_permission": _valid_perm("whatsapp", ts=ts, evidence_ref="ev-wa-sent"),
+        })
+        assert rp.status_code == 200
+        body = rp.json()
+        assert "email" in body["blocked_by_opt_out"]
+        assert body["consent_summary"]["email"]["granted"] is False
+        assert body["queued"]["email_scheduled"] is False
+        assert body["queued"]["whatsapp_scheduled"] is False
+
+        re_resp = await client.post(f"/api/leads/{lead_id}/eligibility/reevaluate")
+        assert re_resp.status_code == 200
+        re_body = re_resp.json()
+        assert re_body["email"]["eligibility_status"] == "OPTED_OUT"
+        assert re_body["email"]["eligible"] is False
+        assert re_body["whatsapp"]["eligibility_status"] == "ALREADY_SENT"
+        assert re_body["whatsapp"]["eligible"] is False
+        assert re_body["auto_resent"] is False
+        assert re_body["messages_queued"] is False

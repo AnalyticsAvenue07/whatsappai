@@ -40,6 +40,7 @@ import GlassCard from './ui/GlassCard';
 import Breadcrumbs from './ui/Breadcrumbs';
 import StatusBadge from './ui/StatusBadge';
 import ErrorBoundary from './ErrorBoundary';
+import ConsentCapturePanel from './ConsentCapturePanel';
 import { resolveChannelDisplayStatus } from '../utils/outreachStatus';
 
 // ─── Inline Icons ────────────────────────────────────────────────────────────
@@ -1635,88 +1636,13 @@ function ConversationViewContent() {
             </Box>
           </GlassCard>
 
-          {/* Source-Aware Channel Eligibility & Permission Evidence (Read-Only) */}
-          {consentStatus && (
-            <GlassCard sx={{ mt: 3 }}>
-              <Typography variant="caption" sx={{ fontWeight: 800, color: colors.textMuted, letterSpacing: '0.08em', textTransform: 'uppercase', mb: 1.5, display: 'block' }}>
-                CHANNEL ELIGIBILITY & EVIDENCE
-              </Typography>
-              {['email', 'whatsapp'].map((ch) => {
-                const info = consentStatus[ch] || {};
-                const granted = Boolean(info.granted);
-                const stateText = granted ? 'ELIGIBLE' : (info.status || 'SUPPRESSED');
-                const badgeColor = granted ? colors.success.main : colors.warning.main;
-                const evMeta = consentStatus?.permission_evidence?.channels?.[ch] || {};
-                const classification = info.classification || evMeta.classification;
-                const selection = info.selection ?? evMeta.selection;
-                const permText = info.permission_text || evMeta.permission_text;
-                const scope = info.permission_scope || evMeta.scope;
-                const source = info.consent_source || evMeta.source;
-                const timestamp = info.consent_timestamp || evMeta.timestamp;
-                const evidenceRef = info.evidence_ref || evMeta.evidence_ref;
-                const revokedAt = info.revoked_at || evMeta.revoked_at;
-                return (
-                  <Box key={ch} sx={{ mb: 1.2, p: 1, borderRadius: 1.5, bgcolor: 'rgba(255,255,255,0.03)', border: `1px solid ${colors.borderGlow}` }}>
-                    <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <Typography variant="caption" sx={{ fontWeight: 700, color: colors.textPrimary, textTransform: 'uppercase' }}>
-                        {ch} Eligibility
-                      </Typography>
-                      <Chip
-                        size="small"
-                        label={stateText}
-                        sx={{ height: 18, fontSize: '0.62rem', fontWeight: 800, color: badgeColor, bgcolor: 'rgba(0,0,0,0.3)' }}
-                      />
-                    </Box>
-                    {info.reason && !granted && (
-                      <Typography variant="caption" sx={{ display: 'block', fontFamily: 'monospace', fontSize: '0.64rem', color: colors.textSecondary, mt: 0.4 }}>
-                        Suppression Reason: {info.reason}
-                      </Typography>
-                    )}
-                    {classification && (
-                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.textMuted, mt: 0.2 }}>
-                        Classification: {classification}
-                      </Typography>
-                    )}
-                    {selection !== null && selection !== undefined && selection !== '' && (
-                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.textMuted, mt: 0.2 }}>
-                        Selection: {String(selection)}
-                      </Typography>
-                    )}
-                    {permText && (
-                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.textMuted, mt: 0.2 }}>
-                        Permission Text: {permText}
-                      </Typography>
-                    )}
-                    {scope && (
-                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.textMuted, mt: 0.2 }}>
-                        Scope: {scope}
-                      </Typography>
-                    )}
-                    {source && (
-                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.64rem', color: colors.textMuted, mt: 0.2 }}>
-                        Evidence Source: {source}
-                      </Typography>
-                    )}
-                    {timestamp && (
-                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.textMuted, mt: 0.2 }}>
-                        Timestamp: {fmtDateTime(timestamp)}
-                      </Typography>
-                    )}
-                    {evidenceRef && (
-                      <Typography variant="caption" sx={{ display: 'block', fontFamily: 'monospace', fontSize: '0.62rem', color: colors.textMuted, mt: 0.2 }}>
-                        Evidence Ref: {evidenceRef}
-                      </Typography>
-                    )}
-                    {revokedAt && (
-                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.error.light, mt: 0.2 }}>
-                        Revoked At: {fmtDateTime(revokedAt)}
-                      </Typography>
-                    )}
-                  </Box>
-                );
-              })}
-            </GlassCard>
-          )}
+          {/* Source-Aware Channel Eligibility, Manual Consent Capture & Reevaluation */}
+          <ConsentCapturePanel
+            lead={lead}
+            consentStatus={consentStatus}
+            fmtDateTime={fmtDateTime}
+            onRefresh={() => Promise.all([loadLead(), loadConsentStatus(), loadTimeline()])}
+          />
         </Grid>
 
         {/* Right Side Timeline & AI Chat */}

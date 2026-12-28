@@ -80,6 +80,16 @@ export const getLeadConsentStatus = async (leadId) => {
   return response.data;
 };
 
+export const recordLeadPermissions = async (leadId, payload) => {
+  const response = await api.post(`/leads/${leadId}/permissions`, payload);
+  return response.data;
+};
+
+export const reevaluateLeadEligibility = async (leadId, payload = {}) => {
+  const response = await api.post(`/leads/${leadId}/eligibility/reevaluate`, payload);
+  return response.data;
+};
+
 // WhatsApp API
 export const sendWhatsAppMessage = async (to, message) => {
   const response = await api.post('/whatsapp/send', { to, message });

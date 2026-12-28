@@ -547,6 +547,7 @@ class ConsentService:
         ts_iso = _parse_optional_timestamp(ts_raw)
         scope = str(raw.get("scope") or "").strip()
         ev_ref = str(raw.get("evidence_ref") or raw.get("evidence_reference") or "").strip()
+        ev_notes = str(raw.get("evidence_notes") or "").strip() or None
         recorded_by = str(raw.get("recorded_by") or "manual_admin").strip() or "manual_admin"
         rev_raw = raw.get("revoked_at")
         rev_iso = _parse_optional_timestamp(rev_raw) if rev_raw is not None and str(rev_raw).strip() != "" else None
@@ -602,6 +603,7 @@ class ConsentService:
             "timestamp": ts_iso,
             "scope": scope or f"marketing_{norm_ch}",
             "evidence_ref": ev_ref or None,
+            "evidence_notes": ev_notes,
             "recorded_by": recorded_by,
             "revoked_at": rev_iso,
         }
@@ -705,6 +707,12 @@ class ConsentService:
                 if isinstance(getattr(lead, "permission_evidence", None), dict)
                 else {}
             )
+            data_consent_ch = (
+                ((getattr(lead, "data", None) or {}).get("consent") or {}).get(channel, {})
+                if isinstance(getattr(lead, "data", None), dict)
+                and isinstance((getattr(lead, "data", None) or {}).get("consent"), dict)
+                else {}
+            )
             return {
                 "channel": channel,
                 "granted": bool(ev.granted),
@@ -728,6 +736,11 @@ class ConsentService:
                 ),
                 "revoked_at": revoked_at_iso or pe_ch.get("revoked_at"),
                 "evidence_ref": ev.evidence_ref or pe_ch.get("evidence_ref"),
+                "evidence_notes": (
+                    data_consent_ch.get("evidence_notes")
+                    if isinstance(data_consent_ch, dict)
+                    else None
+                ) or pe_ch.get("evidence_notes"),
                 "classification": pe_ch.get("classification"),
                 "recorded_by": rec.recorded_by if rec else None,
             }
@@ -1931,6 +1944,182 @@ class ConsentService:
         )
 
         return report
+
+    @classmethod
+    def reevaluate_lead_eligibility(
+        cls,
+        db: Session,
+        lead: models.Lead,
+        *,
+        requested_by: Optional[str] = None,
+        reason: Optional[str] = None,
+        request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Explicit, auditable per-channel eligibility reevaluation for an existing lead.
+
+        Invariants:
+        - Never grants, infers, or fabricates consent.
+        - Never overrides opt-outs, revocations, denials, historical imports, duplicates, or deletions.
+        - Never sends, resends, schedules, or duplicates any email or WhatsApp message.
+        - Preserves all previously suppressed CommunicationEvent audit rows intact.
+        - Writes an AuditLog entry (ELIGIBILITY_REEVALUATED) for traceability.
+        """
+        import uuid
+        from app.utils.comm_utils import validate_email, validate_phone_number
+
+        now_utc = datetime.now(tz=timezone.utc)
+        req_id = (request_id or f"reeval_{uuid.uuid4().hex[:12]}").strip()
+        actor = (requested_by or "manual_operator").strip() or "manual_operator"
+        reeval_reason = (reason or "manual_consent_review").strip() or "manual_consent_review"
+
+        is_deleted = bool(getattr(lead, "deleted", False))
+        is_duplicate = bool(getattr(lead, "is_duplicate", False))
+        is_historical = bool(getattr(lead, "historical_import", False))
+        global_opt_out = bool(getattr(lead, "opted_out", False))
+        marketing_opt_out = bool(getattr(lead, "marketing_opted_out", False))
+
+        accepted_statuses = {"SENT", "DELIVERED", "READ", "COMPLETED"}
+        queued_statuses = {"QUEUED", "SCHEDULED", "PROCESSING", "RETRY_QUEUED", "RETRYING"}
+        suppressed_statuses = {"SUPPRESSED", "OPTED_OUT", "SKIPPED", "SKIPPED_OPT_OUT", "SKIPPED_HISTORICAL", "CANCELLED"}
+
+        events = (
+            db.query(models.CommunicationEvent)
+            .filter(models.CommunicationEvent.lead_id == lead.id)
+            .all()
+        )
+        consent_summary = cls.get_lead_consent_summary(db, lead)
+
+        channel_results: Dict[str, Any] = {}
+        for ch in ("email", "whatsapp"):
+            ch_summary = consent_summary.get(ch) or {}
+            ch_consent_eval = cls.evaluate_channel_consent(db, lead, ch, require_provenance=True)
+            ch_opted_out = bool(
+                global_opt_out
+                or marketing_opt_out
+                or (ch == "email" and getattr(lead, "email_opted_out", False))
+                or (ch == "whatsapp" and getattr(lead, "whatsapp_opted_out", False))
+            )
+
+            if ch == "email":
+                contact_valid = bool(getattr(lead, "email", None) and validate_email(lead.email))
+                contact_error = None if contact_valid else "missing_or_invalid_email"
+                welcome_types = {"WELCOME_EMAIL"}
+                flag_sent = bool(getattr(lead, "welcome_email_sent", False))
+            else:
+                phone_ok, _, phone_err = validate_phone_number(getattr(lead, "phone", None))
+                contact_valid = bool(phone_ok)
+                contact_error = None if contact_valid else (phone_err or "missing_or_invalid_phone")
+                welcome_types = {"WELCOME_WHATSAPP", "WELCOME_MESSAGE", "template"}
+                flag_sent = bool(getattr(lead, "welcome_whatsapp_sent", False))
+
+            ch_evs = [
+                e for e in events
+                if str(getattr(e, "channel", "") or "").lower() == ch
+                and str(getattr(e, "message_type", "") or "").upper() in welcome_types
+            ]
+            already_sent = flag_sent or any(
+                str(e.delivery_status or "").upper() in accepted_statuses
+                for e in ch_evs
+            )
+            already_queued = any(
+                str(e.delivery_status or "").upper() in queued_statuses
+                for e in ch_evs
+            )
+            uncertain_timeout = any(
+                str(e.delivery_status or "").upper() == "UNCERTAIN_TIMEOUT"
+                for e in ch_evs
+            )
+            suppressed_count = sum(
+                1 for e in ch_evs
+                if str(e.delivery_status or "").upper() in suppressed_statuses
+            )
+
+            if is_deleted:
+                eligibility_status, elig_reason, eligible = "LEAD_DELETED", "lead_deleted", False
+            elif is_duplicate:
+                eligibility_status, elig_reason, eligible = "DUPLICATE_LEAD", "duplicate_lead", False
+            elif is_historical:
+                eligibility_status, elig_reason, eligible = "HISTORICAL_IMPORT", "historical_import_excluded", False
+            elif ch_opted_out:
+                opt_reason = (
+                    "global_opt_out" if global_opt_out else
+                    "marketing_opt_out" if marketing_opt_out else
+                    "email_unsubscribed" if ch == "email" else
+                    "whatsapp_opted_out"
+                )
+                eligibility_status, elig_reason, eligible = "OPTED_OUT", opt_reason, False
+            elif not ch_consent_eval.granted:
+                eligibility_status = str(ch_summary.get("status") or ch_consent_eval.status or "UNAVAILABLE_PENDING_REVIEW")
+                elig_reason = str(ch_consent_eval.exclusion_reason or ch_summary.get("reason") or eligibility_status).lower()
+                eligible = False
+            elif uncertain_timeout:
+                eligibility_status, elig_reason, eligible = "UNCERTAIN_TIMEOUT", "uncertain_timeout_requires_reconciliation", False
+            elif already_sent:
+                eligibility_status, elig_reason, eligible = "ALREADY_SENT", f"welcome_{ch}_already_sent", False
+            elif already_queued:
+                eligibility_status, elig_reason, eligible = "ALREADY_QUEUED", f"welcome_{ch}_already_queued", False
+            elif not contact_valid:
+                eligibility_status, elig_reason, eligible = "INVALID_CONTACT", str(contact_error or "invalid_contact"), False
+            else:
+                eligibility_status, elig_reason, eligible = "ELIGIBLE", "verified_consent_eligible_no_auto_send", True
+
+            channel_results[ch] = {
+                "channel": ch,
+                "eligibility_status": eligibility_status,
+                "eligible": eligible,
+                "consent_granted": bool(ch_consent_eval.granted),
+                "consent_status": str(ch_summary.get("status") or ch_consent_eval.status),
+                "consent_source": ch_summary.get("consent_source"),
+                "consent_timestamp": ch_summary.get("consent_timestamp"),
+                "evidence_ref": ch_summary.get("evidence_ref"),
+                "reason": elig_reason,
+                "contact_valid": contact_valid,
+                "already_sent": already_sent,
+                "already_queued": already_queued,
+                "uncertain_timeout": uncertain_timeout,
+                "previously_suppressed_events": suppressed_count,
+                "next_step": (
+                    "eligible_manual_review_only_no_auto_resend"
+                    if eligible
+                    else "blocked_no_outbound_action"
+                ),
+            }
+
+        audit_row = models.AuditLog(
+            event_type="ELIGIBILITY_REEVALUATED",
+            lead_id=lead.id,
+            phone=getattr(lead, "phone", None),
+            request_id=req_id,
+            details={
+                "requested_by": actor,
+                "reason": reeval_reason,
+                "evaluated_at": now_utc.isoformat(),
+                "auto_resent": False,
+                "messages_queued": False,
+                "email": channel_results["email"],
+                "whatsapp": channel_results["whatsapp"],
+            },
+            severity="info",
+        )
+        db.add(audit_row)
+        db.commit()
+        db.refresh(audit_row)
+
+        return {
+            "lead_id": lead.id,
+            "external_lead_id": getattr(lead, "lead_id", None),
+            "request_id": req_id,
+            "audit_log_id": audit_row.id,
+            "evaluated_at": now_utc.isoformat(),
+            "requested_by": actor,
+            "reason": reeval_reason,
+            "auto_resent": False,
+            "messages_queued": False,
+            "email": channel_results["email"],
+            "whatsapp": channel_results["whatsapp"],
+            "consent_summary": consent_summary,
+        }
 
 
 from dataclasses import dataclass
