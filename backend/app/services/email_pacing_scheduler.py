@@ -35,7 +35,7 @@ from app.services.email_service import (
     TEMPLATE_NAME as EMAIL_TEMPLATE_NAME,
     MESSAGE_VERSION as EMAIL_MESSAGE_VERSION,
 )
-from app.utils.comm_utils import validate_email
+from app.utils.comm_utils import validate_email, mask_email
 from app.utils.lock_manager import DBLockManager
 
 logger = logging.getLogger(__name__)
@@ -433,7 +433,9 @@ class EmailPacingScheduler:
                     db_lead.workflow_next_retry_at = None
                     if existing_sent_ev and existing_sent_ev.delivery_status not in ("SENT", "DELIVERED", "READ"):
                         existing_sent_ev.delivery_status = "FAILED"
+                        existing_sent_ev.email_status = "FAILED"
                         existing_sent_ev.failure_reason = err_msg
+                        existing_sent_ev.failure_timestamp = datetime.now(tz=timezone.utc)
                     db.commit()
                     log_workflow_event(
                         "EMAIL_FAILED_INVALID_ADDRESS",
@@ -565,9 +567,14 @@ class EmailPacingScheduler:
                     logger.warning(f"EMAIL_SKIPPED_SMTP_UNCONFIGURED | lead_id={lead_id}")
                     db_unconf = SessionLocal()
                     try:
-                        crud.update_communication_event_status(
-                            db_unconf, comm_event_id, delivery_status="FAILED", failure_reason="smtp_unconfigured"
-                        )
+                        ev_unconf = db_unconf.query(models.CommunicationEvent).filter(
+                            models.CommunicationEvent.id == comm_event_id
+                        ).first()
+                        if ev_unconf:
+                            ev_unconf.delivery_status = "FAILED"
+                            ev_unconf.email_status = "FAILED"
+                            ev_unconf.failure_reason = "smtp_unconfigured"
+                            ev_unconf.failure_timestamp = datetime.now(tz=timezone.utc)
                         crud.update_email_pacing_status(
                             db_unconf, item.id, status="FAILED", last_error="smtp_unconfigured"
                         )
@@ -625,7 +632,7 @@ class EmailPacingScheduler:
                 logger.info(
                     f"EMAIL_SENT_SMTP_ACCEPTED | lead_id={lead_id} | correlation_id={correlation_id} | "
                     f"comm_event_id={comm_event_id} | provider_message_id={provider_msg_id or 'none'} | "
-                    f"recipient={email_addr} | worker_id={worker_id} | execution_time={exec_time:.2f}s | timestamp={now_accepted.isoformat()}"
+                    f"recipient={mask_email(email_addr)} | worker_id={worker_id} | execution_time={exec_time:.2f}s | timestamp={now_accepted.isoformat()}"
                 )
                 return True
 
@@ -664,6 +671,7 @@ class EmailPacingScheduler:
                                 ev.email_status = "UNCERTAIN_TIMEOUT"
                                 ev.retry_count = curr_attempts
                                 ev.failure_reason = err_str
+                                ev.failure_timestamp = datetime.now(tz=timezone.utc)
                                 db.commit()
 
                         from app.services.onboarding_workflow import WorkflowStage, log_workflow_event
@@ -703,6 +711,7 @@ class EmailPacingScheduler:
                                 ev.email_status = "RETRY_QUEUED"
                                 ev.retry_count = curr_attempts
                                 ev.failure_reason = err_str
+                                ev.failure_timestamp = datetime.now(tz=timezone.utc)
                                 db.commit()
 
                         from app.services.onboarding_workflow import WorkflowStage, log_workflow_event
@@ -733,6 +742,7 @@ class EmailPacingScheduler:
                                 ev.email_status = "FAILED"
                                 ev.retry_count = curr_attempts
                                 ev.failure_reason = err_str
+                                ev.failure_timestamp = datetime.now(tz=timezone.utc)
                                 db.commit()
 
                         # Dead Letter Queue insertion

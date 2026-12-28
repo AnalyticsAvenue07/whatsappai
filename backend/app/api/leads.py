@@ -47,6 +47,9 @@ async def create_manual_lead(
     logger = logging.getLogger(__name__)
     request_id = f"manual_{uuid.uuid4().hex[:12]}"
 
+    if lead.lead_id:
+        lead.lead_id = lead.lead_id.strip()
+
     if lead.phone:
         from app.utils.comm_utils import validate_phone_number
         is_valid_phone, clean_phone, phone_err = validate_phone_number(lead.phone)
@@ -104,7 +107,7 @@ async def create_manual_lead(
         lead.data = evidence_input_data
     src_meta = extract_source_and_permission_metadata(lead.source, evidence_input_data)
     lead.permission_evidence = src_meta.get("permission_evidence")
-    logger.info(f"[{request_id}] LEAD_RECEIVED | source=MANUAL | original_source={lead.source} | name={lead.name} | phone={mask_phone(lead.phone)} | email={mask_email(lead.email)}")
+    logger.info(f"[{request_id}] LEAD_RECEIVED | source=MANUAL | original_source={lead.source} | phone={mask_phone(lead.phone)} | email={mask_email(lead.email)}")
     logger.info(f"[{request_id}] LEAD_VALIDATED | lead_id={lead.lead_id} | is_valid=True")
     logger.info(f"[{request_id}] LEAD_CLASSIFIED | lead_id={lead.lead_id} | status={lead.status or 'Fresh Lead'} | historical=False")
     logger.info(f"[{request_id}] LEAD_ELIGIBLE | lead_id={lead.lead_id} | eligible_for_onboarding=True")
@@ -164,20 +167,8 @@ async def create_manual_lead(
 
     logger.info(f"[{request_id}] LEAD_IMPORTED | lead_id={db_lead.lead_id} | db_id={db_lead.id} | source=manual")
 
-    # Broadcast WebSocket event
-    from app.websocket_manager import manager
-    await manager.send_new_lead_event({
-        "id": db_lead.id,
-        "lead_id": db_lead.lead_id,
-        "name": db_lead.name,
-        "phone": db_lead.phone,
-        "email": db_lead.email,
-        "source": db_lead.source,
-        "source_normalized": db_lead.source_normalized,
-        "status": db_lead.status,
-    })
-
-    # Also ensure independent WhatsApp eligibility is evaluated via onboarding workflow
+    # Start durable onboarding workflow and immediately attempt internal CRM group notification
+    # BEFORE broadcasting NEW_LEAD_RECEIVED so connected UIs immediately see queued/sent states.
     from app.services.onboarding_workflow import OnboardingWorkflow
     from app.services.lead_notification_scheduler import get_lead_notification_scheduler
 
@@ -194,6 +185,24 @@ async def create_manual_lead(
         logger.warning(f"[{request_id}] MANUAL_LEAD_NOTIF_IMMEDIATE_WARN | lead_id={db_lead.id} | error={notif_err}")
 
     db.refresh(db_lead)
+
+    # Broadcast WebSocket event with up-to-date workflow & channel statuses
+    from app.websocket_manager import manager
+    await manager.send_new_lead_event({
+        "id": db_lead.id,
+        "lead_id": db_lead.lead_id,
+        "name": db_lead.name,
+        "phone": db_lead.phone,
+        "email": db_lead.email,
+        "source": db_lead.source,
+        "source_normalized": db_lead.source_normalized,
+        "status": db_lead.status,
+        "workflow_stage": db_lead.workflow_stage,
+        "email_status": db_lead.email_status,
+        "whatsapp_status": db_lead.whatsapp_status,
+        "notification_sent": bool(db_lead.notification_sent),
+    })
+
     return db_lead
 
 

@@ -19,6 +19,11 @@ describe('resolveChannelDisplayStatus', () => {
     expect(resolveChannelDisplayStatus('whatsapp', { status: 'DEAD_LETTER', sent: false }).label).toBe('Dead Letter');
     expect(resolveChannelDisplayStatus('whatsapp', { status: 'OPTED_OUT', sent: false, suppression_reason: 'whatsapp_opted_out' }).label).toBe('Suppressed');
     expect(resolveChannelDisplayStatus('whatsapp', { status: 'QUEUED', queue_state: 'STALE_QUEUED', sent: false }).label).toBe('Stale (Not in Queue)');
+    expect(resolveChannelDisplayStatus('email', { status: 'SCHEDULED', queue_state: 'LIVE_DURABLE_QUEUE', sent: false }).label).toBe('Queued');
+    expect(resolveChannelDisplayStatus('email', { status: 'QUEUED', queue_state: 'LIVE_DURABLE_QUEUE', sent: false }).label).toBe('Queued');
+    expect(resolveChannelDisplayStatus('crm_group', { status: 'QUEUED', queue_state: 'LIVE_DURABLE_QUEUE', sent: false }).label).toBe('Queued');
+    expect(resolveChannelDisplayStatus('crm_group', { status: 'QUEUED', queue_state: 'STALE_QUEUED', sent: false }).label).toBe('Stale (Not in Queue)');
+    expect(resolveChannelDisplayStatus('crm_group', { status: 'SENT', sent: true, wamid: 'baileys.001' }).label).toBe('Sent');
   });
 
   test('never displays a suppressed or consent-blocked channel as Pending', () => {

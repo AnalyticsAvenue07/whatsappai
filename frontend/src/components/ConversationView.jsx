@@ -532,11 +532,21 @@ function OutreachBadge({ statusInfo, fallbackSent, fallbackStatus, consentInfo, 
   let textColor = colors.textMuted;
   let borderColor = 'rgba(255,255,255,0.1)';
 
-  if (['SENT', 'DELIVERED', 'READ', 'COMPLETED'].includes(status) || resolved.category === 'delivered' || resolved.category === 'read' || resolved.category === 'sent') {
+  if (resolved.category === 'read') {
+    icon = <CheckCircleIcon sx={{ fontSize: '14px !important' }} />;
+    bgColor = 'rgba(59, 130, 246, 0.15)';
+    textColor = '#60a5fa';
+    borderColor = 'rgba(59, 130, 246, 0.35)';
+  } else if (resolved.category === 'delivered') {
     icon = <CheckCircleIcon sx={{ fontSize: '14px !important' }} />;
     bgColor = colors.success.bg;
     textColor = colors.success.main;
     borderColor = colors.success.border;
+  } else if (resolved.category === 'sent') {
+    icon = <CheckCircleIcon sx={{ fontSize: '14px !important' }} />;
+    bgColor = 'rgba(16, 185, 129, 0.12)';
+    textColor = '#34d399';
+    borderColor = 'rgba(16, 185, 129, 0.3)';
   } else if (resolved.isFailed || ['FAILED', 'DEAD_LETTER', 'UNCERTAIN_TIMEOUT'].includes(status)) {
     icon = <CancelIcon sx={{ fontSize: '14px !important' }} />;
     bgColor = colors.error.bg;
@@ -624,12 +634,12 @@ function OutreachBadge({ statusInfo, fallbackSent, fallbackStatus, consentInfo, 
           {statusInfo?.provider_error_code ? ` (Meta ${statusInfo.provider_error_code})` : ''}
         </Typography>
       )}
-      {isWaLabel && (statusInfo?.wamid || statusInfo?.meta_message_id) && (
+      {(statusInfo?.wamid || statusInfo?.meta_message_id) && (
         <Typography
           variant="caption"
           sx={{ fontFamily: 'monospace', fontSize: '0.62rem', color: colors.textMuted, wordBreak: 'break-all' }}
         >
-          Meta ID: {statusInfo.wamid || statusInfo.meta_message_id}
+          {isWaLabel ? 'Meta ID' : 'Message ID'}: {statusInfo.wamid || statusInfo.meta_message_id}
         </Typography>
       )}
       {isWaLabel && statusInfo?.template_name && (
@@ -640,7 +650,39 @@ function OutreachBadge({ statusInfo, fallbackSent, fallbackStatus, consentInfo, 
           Template: {statusInfo.template_name}
         </Typography>
       )}
-      {(statusInfo?.last_attempted_at || statusInfo?.timestamp) && (
+      {statusInfo?.scheduled_at && !statusInfo?.sent_at && !statusInfo?.delivered_at && (resolved.category === 'queued' || status === 'SCHEDULED') && (
+        <Typography
+          variant="caption"
+          sx={{ fontSize: '0.62rem', color: colors.textMuted }}
+        >
+          Scheduled: {fmtDateTime(statusInfo.scheduled_at)}
+        </Typography>
+      )}
+      {statusInfo?.sent_at && ['sent', 'delivered', 'read'].includes(resolved.category) && (
+        <Typography
+          variant="caption"
+          sx={{ fontSize: '0.62rem', color: colors.textMuted }}
+        >
+          {isEmailLabel && !statusInfo?.delivered_at ? 'SMTP Accepted' : 'Sent / Accepted'}: {fmtDateTime(statusInfo.sent_at)}
+        </Typography>
+      )}
+      {statusInfo?.delivered_at && (
+        <Typography
+          variant="caption"
+          sx={{ fontSize: '0.62rem', color: colors.success.main }}
+        >
+          Delivered: {fmtDateTime(statusInfo.delivered_at)}
+        </Typography>
+      )}
+      {statusInfo?.read_at && (
+        <Typography
+          variant="caption"
+          sx={{ fontSize: '0.62rem', color: '#60a5fa' }}
+        >
+          Read: {fmtDateTime(statusInfo.read_at)}
+        </Typography>
+      )}
+      {(resolved.isFailed || status === 'RETRY_QUEUED' || (!['sent', 'delivered', 'read'].includes(resolved.category) && (statusInfo?.last_attempted_at || statusInfo?.timestamp))) && (statusInfo?.last_attempted_at || statusInfo?.timestamp) && (
         <Typography
           variant="caption"
           sx={{ fontSize: '0.62rem', color: colors.textMuted }}

@@ -459,6 +459,7 @@ class LeadNotificationScheduler:
                     event.whatsapp_status = event.delivery_status
                     event.retry_count = attempt_no
                     event.failure_reason = send_error or "baileys_notification_failed"
+                    event.failure_timestamp = now_stamp
 
                 if db_lead:
                     db_lead.workflow_last_error = send_error or "baileys_notification_failed"
@@ -519,55 +520,65 @@ class LeadNotificationScheduler:
             finally:
                 db.close()
 
-            # Step 3: Check Bridge Readiness (Baileys bridge must be healthy)
-            watcher = get_bridge_readiness_watcher()
-            if not watcher.is_ready() or not watcher.is_stabilized():
-                logger.debug("LEAD_NOTIF_PACER_PAUSED | reason=baileys_bridge_unready_or_stabilizing")
-                continue
-
-            now_dt = datetime.now(tz=timezone.utc)
-            queue_item_id: Optional[int] = None
-            db = SessionLocal()
             try:
-                # Step 4: Check global 15-second outbound WhatsApp send floor (CRM Baileys clock: id=2)
-                pacing_state = db.query(models.WhatsAppPacingState).filter(models.WhatsAppPacingState.id == 2).first()
-                if pacing_state and pacing_state.last_send_at:
-                    last_wa_send = pacing_state.last_send_at
-                    if last_wa_send.tzinfo is None:
-                        last_wa_send = last_wa_send.replace(tzinfo=timezone.utc)
-                    elapsed_wa = (now_dt - last_wa_send).total_seconds()
-                    if elapsed_wa < GLOBAL_WA_SEND_FLOOR_SECONDS:
-                        logger.debug(
-                            f"LEAD_NOTIF_PACER_GATED_GLOBAL_FLOOR | elapsed={int(elapsed_wa)}s | "
-                            f"required={int(GLOBAL_WA_SEND_FLOOR_SECONDS)}s"
-                        )
-                        continue
+                # Step 3: Check Bridge Readiness (Baileys bridge must be healthy)
+                watcher = get_bridge_readiness_watcher()
+                if not watcher.is_ready() or not watcher.is_stabilized():
+                    logger.debug("LEAD_NOTIF_PACER_PAUSED | reason=baileys_bridge_unready_or_stabilizing")
+                    continue
 
-                # Step 5: Query oldest PENDING notification eligible for retry/dispatch
-                pending_items = (
-                    db.query(models.LeadGroupNotificationQueue)
-                    .filter(
-                        models.LeadGroupNotificationQueue.status == "PENDING",
-                        models.LeadGroupNotificationQueue.attempts < MAX_NOTIFICATION_ATTEMPTS,
-                    )
-                    .order_by(models.LeadGroupNotificationQueue.created_at.asc())
-                    .all()
-                )
-                for cand in pending_items:
-                    cand_lead = db.query(models.Lead).filter(models.Lead.id == cand.lead_id).first()
-                    if cand.attempts and cand_lead and cand_lead.workflow_next_retry_at:
-                        nrt = cand_lead.workflow_next_retry_at
-                        if nrt.tzinfo is None:
-                            nrt = nrt.replace(tzinfo=timezone.utc)
-                        if nrt > now_dt:
+                now_dt = datetime.now(tz=timezone.utc)
+                queue_item_id: Optional[int] = None
+                db = SessionLocal()
+                try:
+                    # Step 4: Check global 15-second outbound WhatsApp send floor (CRM Baileys clock: id=2)
+                    pacing_state = db.query(models.WhatsAppPacingState).filter(models.WhatsAppPacingState.id == 2).first()
+                    if pacing_state and pacing_state.last_send_at:
+                        last_wa_send = pacing_state.last_send_at
+                        if last_wa_send.tzinfo is None:
+                            last_wa_send = last_wa_send.replace(tzinfo=timezone.utc)
+                        elapsed_wa = (now_dt - last_wa_send).total_seconds()
+                        if elapsed_wa < GLOBAL_WA_SEND_FLOOR_SECONDS:
+                            logger.debug(
+                                f"LEAD_NOTIF_PACER_GATED_GLOBAL_FLOOR | elapsed={int(elapsed_wa)}s | "
+                                f"required={int(GLOBAL_WA_SEND_FLOOR_SECONDS)}s"
+                            )
                             continue
-                    queue_item_id = cand.id
-                    break
-            finally:
-                db.close()
 
-            if queue_item_id is not None:
-                await self._dispatch_queue_item(queue_item_id)
+                    # Step 5: Query oldest PENDING notification eligible for retry/dispatch
+                    pending_items = (
+                        db.query(models.LeadGroupNotificationQueue)
+                        .filter(
+                            models.LeadGroupNotificationQueue.status == "PENDING",
+                            models.LeadGroupNotificationQueue.attempts < MAX_NOTIFICATION_ATTEMPTS,
+                        )
+                        .order_by(models.LeadGroupNotificationQueue.created_at.asc())
+                        .all()
+                    )
+                    for cand in pending_items:
+                        cand_lead = db.query(models.Lead).filter(models.Lead.id == cand.lead_id).first()
+                        if cand.attempts and cand_lead and cand_lead.workflow_next_retry_at:
+                            nrt = cand_lead.workflow_next_retry_at
+                            if nrt.tzinfo is None:
+                                nrt = nrt.replace(tzinfo=timezone.utc)
+                            if nrt > now_dt:
+                                continue
+                        queue_item_id = cand.id
+                        break
+                finally:
+                    db.close()
+
+                if queue_item_id is not None:
+                    await self._dispatch_queue_item(queue_item_id)
+            finally:
+                if worker_locked:
+                    db_rel = SessionLocal()
+                    try:
+                        DBLockManager.release_job_lock(db_rel, worker_lock_key)
+                    except Exception:
+                        pass
+                    finally:
+                        db_rel.close()
 
 
 _scheduler_instance: Optional[LeadNotificationScheduler] = None

@@ -413,7 +413,7 @@ class LeadCommunicationQueueService:
                                     pass
                                 db_renew = SessionLocal()
                                 try:
-                                    DBLockManager.acquire_job_lock(db_renew, worker_lock_key, ttl_seconds=60, timeout_seconds=1)
+                                    await DBLockManager.acquire_job_lock(db_renew, worker_lock_key, ttl_seconds=60, timeout_seconds=1)
                                 except Exception:
                                     pass
                                 finally:
@@ -447,6 +447,9 @@ class LeadCommunicationQueueService:
         correlation_id: str,
         is_permanent: bool = False,
         cooldown_hours: int = 0,
+        error_code: Optional[int] = None,
+        error_title: Optional[str] = None,
+        error_message: Optional[str] = None,
     ) -> bool:
         """
         Handle permanent, cooldown, or transient WhatsApp welcome failures without
@@ -484,6 +487,15 @@ class LeadCommunicationQueueService:
                 comm_ev.whatsapp_status = "RETRY_QUEUED"
                 comm_ev.retry_count = curr_attempts
                 comm_ev.failure_reason = error_msg
+                comm_ev.failure_timestamp = now_utc
+                if not comm_ev.wamid:
+                    comm_ev.sent_at = None
+                if error_code is not None:
+                    comm_ev.provider_error_code = error_code
+                if error_title:
+                    comm_ev.provider_error_title = error_title
+                if error_message:
+                    comm_ev.provider_error_message = error_message
             db.commit()
             log_workflow_event(
                 "GREETING_META_COOLDOWN_RETRY",
@@ -514,6 +526,15 @@ class LeadCommunicationQueueService:
                 comm_ev.whatsapp_status = "RETRY_QUEUED"
                 comm_ev.retry_count = curr_attempts
                 comm_ev.failure_reason = error_msg
+                comm_ev.failure_timestamp = now_utc
+                if not comm_ev.wamid:
+                    comm_ev.sent_at = None
+                if error_code is not None:
+                    comm_ev.provider_error_code = error_code
+                if error_title:
+                    comm_ev.provider_error_title = error_title
+                if error_message:
+                    comm_ev.provider_error_message = error_message
             db.commit()
             log_workflow_event(
                 "GREETING_META_RETRY_SCHEDULED",
@@ -538,6 +559,15 @@ class LeadCommunicationQueueService:
             comm_ev.whatsapp_status = "FAILED"
             comm_ev.retry_count = curr_attempts
             comm_ev.failure_reason = error_msg
+            comm_ev.failure_timestamp = now_utc
+            if not comm_ev.wamid:
+                comm_ev.sent_at = None
+            if error_code is not None:
+                comm_ev.provider_error_code = error_code
+            if error_title:
+                comm_ev.provider_error_title = error_title
+            if error_message:
+                comm_ev.provider_error_message = error_message
         db.commit()
         crud.update_communication_queue_status(db, item.id, status="FAILED", error=error_msg)
         log_workflow_event(
@@ -780,7 +810,22 @@ class LeadCommunicationQueueService:
                 try:
                     db_lead = crud.get_lead(db, lead_id)
                     if not db_lead or not db_lead.phone:
-                        crud.update_communication_queue_status(db, item.id, status="FAILED", error="Lead or phone missing for greeting")
+                        err_msg = "Lead or phone missing for greeting"
+                        if db_lead:
+                            db_lead.whatsapp_status = "FAILED"
+                            db_lead.workflow_last_error = err_msg
+                        miss_ev = db.query(models.CommunicationEvent).filter(
+                            models.CommunicationEvent.lead_id == lead_id,
+                            models.CommunicationEvent.channel == "whatsapp",
+                            models.CommunicationEvent.message_type.in_(["WELCOME_WHATSAPP", "template"]),
+                        ).order_by(models.CommunicationEvent.created_at.desc(), models.CommunicationEvent.id.desc()).first()
+                        if miss_ev and str(miss_ev.delivery_status or "").upper() not in ("SENT", "DELIVERED", "READ"):
+                            miss_ev.delivery_status = "FAILED"
+                            miss_ev.whatsapp_status = "FAILED"
+                            miss_ev.failure_reason = err_msg
+                            miss_ev.failure_timestamp = datetime.now(tz=timezone.utc)
+                        db.commit()
+                        crud.update_communication_queue_status(db, item.id, status="FAILED", error=err_msg)
                         DBLockManager.release_job_lock(db, lock_key)
                         return True
 
@@ -1042,6 +1087,19 @@ class LeadCommunicationQueueService:
                         request_id=correlation_id,
                     )
                     if not preflight_ok:
+                        db_lead.whatsapp_status = "FAILED"
+                        db_lead.workflow_last_error = preflight_reason
+                        pf_ev = db.query(models.CommunicationEvent).filter(
+                            models.CommunicationEvent.lead_id == lead_id,
+                            models.CommunicationEvent.channel == "whatsapp",
+                            models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
+                        ).order_by(models.CommunicationEvent.created_at.desc(), models.CommunicationEvent.id.desc()).first()
+                        if pf_ev and str(pf_ev.delivery_status or "").upper() not in ("SENT", "DELIVERED", "READ"):
+                            pf_ev.delivery_status = "FAILED"
+                            pf_ev.whatsapp_status = "FAILED"
+                            pf_ev.failure_reason = preflight_reason
+                            pf_ev.failure_timestamp = datetime.now(tz=timezone.utc)
+                        db.commit()
                         crud.update_communication_queue_status(db, item.id, status="FAILED", error=preflight_reason)
                         DBLockManager.release_job_lock(db, lock_key)
                         return True
@@ -1087,12 +1145,12 @@ class LeadCommunicationQueueService:
                         f"params_count={len(dispatch_payload.template_params)}"
                     )
                     logger.info(
-                        f"GREETING_META_PRECHECK | lead_id={lead_id} | phone={clean_phone} | "
+                        f"GREETING_META_PRECHECK | lead_id={lead_id} | phone={mask_phone(clean_phone)} | "
                         f"candidate_phone_normalized=true | template={tmpl_name} | language={tmpl_lang}"
                     )
                     logger.info(f"GREETING_ELIGIBLE | lead_id={lead_id} | correlation_id={correlation_id}")
                     logger.info(
-                        f"GREETING_META_DISPATCHING | lead_id={lead_id} | phone={clean_phone} | "
+                        f"GREETING_META_DISPATCHING | lead_id={lead_id} | phone={mask_phone(clean_phone)} | "
                         f"template={tmpl_name} | language={tmpl_lang} | transport=cloud_api | correlation_id={correlation_id}"
                     )
 
@@ -1168,12 +1226,17 @@ class LeadCommunicationQueueService:
                         db_lead.whatsapp_status = "SENT"
                         db_lead.conversation_state = "WAITING_FOR_CANDIDATE_REPLY"
 
-                        # Update CommunicationEvent as SENT (accepted by Meta; DELIVERED arrives strictly via webhook)
-                        comm_ev = db.query(models.CommunicationEvent).filter(
-                            models.CommunicationEvent.lead_id == lead_id,
-                            models.CommunicationEvent.channel == "whatsapp",
-                            models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
-                        ).order_by(models.CommunicationEvent.created_at.desc(), models.CommunicationEvent.id.desc()).first()
+                        # Update the exact claimed CommunicationEvent as SENT (accepted by Meta; DELIVERED arrives strictly via webhook)
+                        if dispatch_payload.event_id is not None:
+                            comm_ev = db.query(models.CommunicationEvent).filter(
+                                models.CommunicationEvent.id == dispatch_payload.event_id
+                            ).first()
+                        else:
+                            comm_ev = db.query(models.CommunicationEvent).filter(
+                                models.CommunicationEvent.lead_id == lead_id,
+                                models.CommunicationEvent.channel == "whatsapp",
+                                models.CommunicationEvent.message_type == "WELCOME_WHATSAPP",
+                            ).order_by(models.CommunicationEvent.created_at.desc(), models.CommunicationEvent.id.desc()).first()
                         if not comm_ev:
                             comm_ev = crud.create_initial_communication_event(
                                 db,
@@ -1269,6 +1332,9 @@ class LeadCommunicationQueueService:
                             error_msg="RECIPIENT_NOT_ALLOWED (131030)",
                             correlation_id=correlation_id,
                             is_permanent=True,
+                            error_code=131030,
+                            error_title="Recipient Not Allowlisted",
+                            error_message="Recipient phone number is not in the Meta Cloud API allowlist.",
                         )
                     except MetaTemplateNotFoundError:
                         return self._handle_greeting_failure(
@@ -1276,6 +1342,9 @@ class LeadCommunicationQueueService:
                             error_msg="TEMPLATE_NOT_FOUND (132001)",
                             correlation_id=correlation_id,
                             is_permanent=True,
+                            error_code=132001,
+                            error_title="Template Not Found",
+                            error_message=f"Approved Meta template '{tmpl_name}' was not found for language '{tmpl_lang}'.",
                         )
                     except MetaCloudAPIError as meta_err:
                         err_info = (meta_err.error_data or {}).get("error", {}) if isinstance(meta_err.error_data, dict) else {}

@@ -227,6 +227,72 @@ def attach_outreach_statuses_batch(db: Session, leads: List[models.Lead]) -> Lis
         elif ev.channel == "crm_group" and ev.message_type == "CRM_NOTIFICATION":
             bucket["crm"] = ev
 
+    # Batch-fetch active queue rows per channel so GET /leads/ reports accurate queue_state without N+1 queries.
+    email_q_rows = (
+        db.query(models.EmailPacingQueue)
+        .filter(models.EmailPacingQueue.lead_id.in_(lead_ids))
+        .all()
+    )
+    email_q_by_lead = {r.lead_id: r for r in email_q_rows}
+
+    notif_q_rows = (
+        db.query(models.LeadGroupNotificationQueue)
+        .filter(models.LeadGroupNotificationQueue.lead_id.in_(lead_ids))
+        .order_by(models.LeadGroupNotificationQueue.id.asc())
+        .all()
+    )
+    notif_q_by_lead = {r.lead_id: r for r in notif_q_rows}
+
+    comm_q_rows = (
+        db.query(models.LeadCommunicationQueue)
+        .filter(models.LeadCommunicationQueue.lead_id.in_(lead_ids))
+        .all()
+    )
+    comm_q_by_lead = {r.lead_id: r for r in comm_q_rows}
+
+    live_customer_ids = set()
+    active_customer_ids = set()
+    try:
+        from app.services.outbound_queue import get_outbound_queue
+        _oq = get_outbound_queue()
+        live_customer_ids = _oq.get_live_customer_event_ids()
+        active_customer_ids = set(_oq._active_customer_event_ids)
+    except Exception:
+        pass
+
+    def _batch_queue_state(lead_id_val: int, channel_name: str, ev: models.CommunicationEvent) -> Optional[str]:
+        st_up = str(ev.delivery_status or "").upper()
+        if st_up not in ("QUEUED", "PROCESSING", "SCHEDULED"):
+            return st_up or None
+        if channel_name == "email":
+            ep = email_q_by_lead.get(lead_id_val)
+            if ep:
+                ep_st = str(ep.status or "").upper()
+                if ep_st == "PROCESSING":
+                    return "PROCESSING_ACTIVE"
+                if ep_st in ("QUEUED", "SCHEDULED"):
+                    return "LIVE_DURABLE_QUEUE"
+            return "STALE_QUEUED"
+        if channel_name == "crm_group":
+            nq = notif_q_by_lead.get(lead_id_val)
+            if nq:
+                nq_st = str(nq.status or "").upper()
+                if nq_st == "PROCESSING":
+                    return "PROCESSING_ACTIVE"
+                if nq_st == "PENDING":
+                    return "LIVE_DURABLE_QUEUE"
+            return "STALE_QUEUED"
+        if channel_name == "whatsapp":
+            if ev.id in active_customer_ids:
+                return "PROCESSING_ACTIVE"
+            if ev.id in live_customer_ids:
+                return "LIVE_QUEUED"
+            cq = comm_q_by_lead.get(lead_id_val)
+            if cq and str(cq.status or "").upper() in ("PENDING", "PROCESSING"):
+                return "LIVE_DURABLE_QUEUE"
+            return "STALE_QUEUED"
+        return st_up or None
+
     # Batch-fetch latest per-channel consent records so leads without CommunicationEvents
     # report accurate SUPPRESSED / OPTED_OUT state and reason instead of misleading PENDING.
     consent_rows = (
@@ -291,6 +357,7 @@ def attach_outreach_statuses_batch(db: Session, leads: List[models.Lead]) -> Lis
                 supp_reason = ev.failure_reason or derived_reason
             return {
                 "status": st,
+                "queue_state": _batch_queue_state(lead_obj.id, channel_name, ev),
                 "sent": st in ("SENT", "DELIVERED", "READ", "COMPLETED"),
                 "wamid": ev.wamid,
                 "meta_message_id": ev.wamid if ev.channel == "whatsapp" else None,
@@ -299,6 +366,9 @@ def attach_outreach_statuses_batch(db: Session, leads: List[models.Lead]) -> Lis
                 "provider_error_code": getattr(ev, "provider_error_code", None),
                 "failure_reason": ev.failure_reason,
                 "suppression_reason": supp_reason,
+                "retry_count": getattr(ev, "retry_count", 0) or 0,
+                "scheduled_at": getattr(ev, "scheduled_at", None),
+                "sent_at": ev.sent_at,
                 "delivered_at": getattr(ev, "delivered_at", None),
                 "read_at": getattr(ev, "read_at", None),
                 "last_attempted_at": getattr(ev, "failure_timestamp", None) or ev.sent_at or getattr(ev, "provider_timestamp", None) or ev.created_at,
@@ -1008,9 +1078,36 @@ def get_lead_authoritative_outreach_status(db: Session, lead_id: int) -> Dict[st
         if not event:
             return None
         ev_st = str(event.delivery_status or "").upper()
-        if ev_st not in ("QUEUED", "PROCESSING"):
+        if ev_st not in ("QUEUED", "PROCESSING", "SCHEDULED"):
             return ev_st or None
         try:
+            if event.channel == "email" and event.message_type == "WELCOME_EMAIL":
+                ep = (
+                    db.query(models.EmailPacingQueue)
+                    .filter(models.EmailPacingQueue.lead_id == event.lead_id)
+                    .first()
+                )
+                if ep:
+                    ep_st = str(ep.status or "").upper()
+                    if ep_st == "PROCESSING":
+                        return "PROCESSING_ACTIVE"
+                    if ep_st in ("QUEUED", "SCHEDULED"):
+                        return "LIVE_DURABLE_QUEUE"
+                return "STALE_QUEUED"
+            if event.channel == "crm_group" and event.message_type == "CRM_NOTIFICATION":
+                nq = (
+                    db.query(models.LeadGroupNotificationQueue)
+                    .filter(models.LeadGroupNotificationQueue.lead_id == event.lead_id)
+                    .order_by(models.LeadGroupNotificationQueue.id.desc())
+                    .first()
+                )
+                if nq:
+                    nq_st = str(nq.status or "").upper()
+                    if nq_st == "PROCESSING":
+                        return "PROCESSING_ACTIVE"
+                    if nq_st == "PENDING":
+                        return "LIVE_DURABLE_QUEUE"
+                return "STALE_QUEUED"
             from app.services.outbound_queue import get_outbound_queue
             oq = get_outbound_queue()
             if event.id in oq._active_customer_event_ids:
@@ -1100,6 +1197,7 @@ def get_lead_authoritative_outreach_status(db: Session, lead_id: int) -> Dict[st
                 "wamid": event.wamid,
                 "meta_message_id": event.wamid if event.channel == "whatsapp" else None,
                 "template_name": getattr(event, "template_name", None),
+                "provider_status": getattr(event, "provider_status", None),
                 "failure_reason": event.failure_reason,
                 "suppression_reason": supp_reason,
                 "provider_error_code": err_code,
@@ -1108,6 +1206,8 @@ def get_lead_authoritative_outreach_status(db: Session, lead_id: int) -> Dict[st
                 "provider_error_details": getattr(event, "provider_error_details", None),
                 "retryable": is_retryable,
                 "retry_count": getattr(event, "retry_count", 0) or 0,
+                "scheduled_at": getattr(event, "scheduled_at", None),
+                "sent_at": event.sent_at,
                 "last_attempted_at": getattr(event, "failure_timestamp", None) or event.sent_at or getattr(event, "provider_timestamp", None) or event.created_at,
                 "timestamp": event.sent_at or event.created_at,
                 "delivered_at": getattr(event, "delivered_at", None),
@@ -1183,6 +1283,23 @@ def get_lead_timeline(
         _oq = get_outbound_queue()
         live_customer_ids = _oq.get_live_customer_event_ids()
         active_customer_ids = set(_oq._active_customer_event_ids)
+        email_q_status = None
+        notif_q_status = None
+        ep_row = (
+            db.query(models.EmailPacingQueue)
+            .filter(models.EmailPacingQueue.lead_id == lead_id)
+            .first()
+        )
+        if ep_row:
+            email_q_status = str(ep_row.status or "").upper()
+        nq_row = (
+            db.query(models.LeadGroupNotificationQueue)
+            .filter(models.LeadGroupNotificationQueue.lead_id == lead_id)
+            .order_by(models.LeadGroupNotificationQueue.id.desc())
+            .first()
+        )
+        if nq_row:
+            notif_q_status = str(nq_row.status or "").upper()
         durable_pending = (
             db.query(models.LeadCommunicationQueue)
             .filter(
@@ -1204,12 +1321,26 @@ def get_lead_timeline(
             )
             is_ret = c_info.is_retryable
         ev_status_upper = str(ev.delivery_status or "").upper()
-        if ev_status_upper in ("QUEUED", "PROCESSING") and ev.channel == "whatsapp":
+        if ev_status_upper in ("QUEUED", "PROCESSING", "SCHEDULED") and ev.channel == "whatsapp":
             if ev.id in active_customer_ids:
                 ev_queue_state = "PROCESSING_ACTIVE"
             elif ev.id in live_customer_ids:
                 ev_queue_state = "LIVE_QUEUED"
             elif durable_pending and ev.message_type in ("WELCOME_WHATSAPP", "template"):
+                ev_queue_state = "LIVE_DURABLE_QUEUE"
+            else:
+                ev_queue_state = "STALE_QUEUED"
+        elif ev_status_upper in ("QUEUED", "PROCESSING", "SCHEDULED") and ev.channel == "email":
+            if email_q_status == "PROCESSING":
+                ev_queue_state = "PROCESSING_ACTIVE"
+            elif email_q_status in ("QUEUED", "SCHEDULED"):
+                ev_queue_state = "LIVE_DURABLE_QUEUE"
+            else:
+                ev_queue_state = "STALE_QUEUED"
+        elif ev_status_upper in ("QUEUED", "PROCESSING", "SCHEDULED") and ev.channel == "crm_group":
+            if notif_q_status == "PROCESSING":
+                ev_queue_state = "PROCESSING_ACTIVE"
+            elif notif_q_status == "PENDING":
                 ev_queue_state = "LIVE_DURABLE_QUEUE"
             else:
                 ev_queue_state = "STALE_QUEUED"
@@ -1240,6 +1371,7 @@ def get_lead_timeline(
                 failure_reason=ev.failure_reason,
                 suppression_reason=getattr(ev, "suppression_reason", None),
                 queue_state=ev_queue_state,
+                scheduled_at=getattr(ev, "scheduled_at", None),
                 retry_count=ev.retry_count or 0,
                 retryable=is_ret,
                 sent_at=ev.sent_at,
