@@ -27,6 +27,7 @@ from app.database import SessionLocal
 from app.services.telecrm_service import (
     EFFECTIVE_MAX_PAGE_SIZE,
     NormalisedLead,
+    TeleCRMPageResult,
     TeleCRMSyncService,
     parse_telecrm_timestamp,
 )
@@ -59,6 +60,46 @@ def _decode_scan_cursor(raw: Optional[str]) -> Optional[Dict[str, Any]]:
     if not isinstance(data.get("next_skip"), int) or data["next_skip"] < 0:
         return None
     return data
+
+
+def _evaluate_page_ordering(
+    page_result: TeleCRMPageResult,
+) -> Tuple[bool, Optional[datetime], Optional[datetime], Optional[datetime]]:
+    """Validate monotonic newest-first ``created_at`` ordering within one page.
+
+    Returns ``(is_ordered, first_created_at, last_created_at, oldest_created_at)``.
+    Missing/invalid timestamps, unnormalised records, or any upward timestamp jump
+    (``current > previous``) mean ordering is NOT verified. ``modified_on`` is
+    never inspected.
+    """
+    leads = page_result.leads or []
+    oldest_created_at: Optional[datetime] = None
+    first_created_at: Optional[datetime] = None
+    last_created_at: Optional[datetime] = None
+    prev_created_at: Optional[datetime] = None
+
+    is_ordered = (
+        page_result.raw_count > 0
+        and len(leads) == page_result.raw_count
+        and page_result.skipped_missing_timestamp == 0
+        and page_result.is_newest_first is not False
+    )
+
+    for item in leads:
+        created_at = parse_telecrm_timestamp(item.created_at)
+        if created_at is None:
+            is_ordered = False
+            continue
+        if first_created_at is None:
+            first_created_at = created_at
+        last_created_at = created_at
+        if oldest_created_at is None or created_at < oldest_created_at:
+            oldest_created_at = created_at
+        if prev_created_at is not None and created_at > prev_created_at:
+            is_ordered = False
+        prev_created_at = created_at
+
+    return is_ordered, first_created_at, last_created_at, oldest_created_at
 
 
 # ---------------------------------------------------------------------------
@@ -293,13 +334,19 @@ class LeadSyncScheduler:
         cycle_start: datetime,
         resume_cursor: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
-        """Run a bounded newest-first discovery pass using query-string pagination.
+        """Run a bounded lead discovery pass using query-string pagination.
 
         Advances ``skip`` by the actual number of records returned on each page
-        (never by a fixed 50), stops when the oldest valid creation timestamp on a
-        page is older than ``target_since`` (or when the dataset ends), detects
-        repeated pages to prevent infinite loops, and emits a continuation cursor
-        if the configurable page budget is exhausted before reaching the boundary.
+        (never by a fixed 50), collects all leads with valid ``created_at >=
+        target_since`` (deduplicated by lead ID; never substitutes ``modified_on``),
+        and stops early on an older-page boundary ONLY after monotonic newest-first
+        ordering has been verified both within pages and across page boundaries
+        (with no missing/invalid timestamps or unnormalised records).
+
+        If ordering cannot be verified, continues scanning within the configured
+        ``TELECRM_SYNC_MAX_PAGES`` budget, detects repeated pages and dataset
+        exhaustion, and persists a continuation cursor (including ordering failure
+        state) if the page budget is exhausted before reaching completion.
 
         When resuming an incomplete scan, probes ``skip=0`` first to capture
         newly arrived records and detect head drift caused by concurrent inserts
@@ -326,6 +373,9 @@ class LeadSyncScheduler:
         anchor_top_ids: List[str] = []
         anchor_total_count: Optional[int] = None
         cursor_next_skip = 0
+        ordering_failed = False
+        cross_page_ordering_verified = False
+        prev_page_last_created_at: Optional[datetime] = None
         if resume_cursor:
             raw_anchors = resume_cursor.get("anchor_top_ids") or []
             if isinstance(raw_anchors, list):
@@ -334,6 +384,7 @@ class LeadSyncScheduler:
             if isinstance(raw_anchor_total, int) and not isinstance(raw_anchor_total, bool):
                 anchor_total_count = raw_anchor_total
             cursor_next_skip = int(resume_cursor.get("next_skip", 0))
+            ordering_failed = bool(resume_cursor.get("ordering_failed", False))
 
         # When resuming, guarantee at least one continuation page after the skip=0 head probe
         # so progress cannot starve when max_pages == 1.
@@ -355,6 +406,7 @@ class LeadSyncScheduler:
                 "leads": list(leads_by_id.values()),
                 "pages_fetched": 1,
                 "boundary_reached": not legacy_err,
+                "ordering_verified": False,
                 "repeated_page_detected": False,
                 "empty_first_page": not legacy_leads and not legacy_err,
                 "page_errors": page_errors,
@@ -408,18 +460,51 @@ class LeadSyncScheduler:
                 if created_at >= target_since:
                     leads_by_id[item.lead_id] = item
 
+            # Verify monotonic newest-first ordering in page order and across page
+            # boundaries before allowing any early-stop optimization.
+            page_ordered, page_first_ts, page_last_ts, page_oldest_ts = _evaluate_page_ordering(
+                page_result
+            )
+            if not page_ordered:
+                ordering_failed = True
+                cross_page_ordering_verified = False
+                logger.warning(
+                    f"TELECRM_ORDERING_UNVERIFIED | skip={current_skip} | "
+                    f"raw_count={page_result.raw_count} | "
+                    f"normalised={len(page_result.leads)} | "
+                    f"skipped_missing_ts={page_result.skipped_missing_timestamp} | "
+                    f"continuing_scan=True"
+                )
+            elif prev_page_last_created_at is not None:
+                if page_first_ts is not None and page_first_ts <= prev_page_last_created_at:
+                    if not ordering_failed:
+                        cross_page_ordering_verified = True
+                else:
+                    ordering_failed = True
+                    cross_page_ordering_verified = False
+                    logger.warning(
+                        f"TELECRM_CROSS_PAGE_ORDERING_VIOLATION | skip={current_skip} | "
+                        f"page_first={page_first_ts.isoformat() if page_first_ts else None} | "
+                        f"prev_page_last={prev_page_last_created_at.isoformat()} | "
+                        f"continuing_scan=True"
+                    )
+            prev_page_last_created_at = page_last_ts if page_ordered else None
+
             next_sequential_skip = current_skip + page_result.raw_count
 
             if (
-                page_result.oldest_created_at is not None
-                and page_result.oldest_created_at < target_since
+                not ordering_failed
+                and cross_page_ordering_verified
+                and page_oldest_ts is not None
+                and page_oldest_ts < target_since
             ):
                 boundary_reached = True
                 logger.info(
                     f"TELECRM_BOUNDARY_REACHED | skip={current_skip} | "
                     f"next_skip={next_sequential_skip} | "
-                    f"oldest_created_at={page_result.oldest_created_at.isoformat()} | "
-                    f"target_since={target_since.isoformat()}"
+                    f"oldest_created_at={page_oldest_ts.isoformat()} | "
+                    f"target_since={target_since.isoformat()} | "
+                    f"ordering_verified=True"
                 )
                 break
 
@@ -484,6 +569,7 @@ class LeadSyncScheduler:
                         else anchor_total_count
                     ),
                     "pages_scanned": int((resume_cursor or {}).get("pages_scanned", 0)) + pages_fetched,
+                    "ordering_failed": ordering_failed,
                     "last_error": page_errors[-1] if page_errors else None,
                 }
 
@@ -491,6 +577,7 @@ class LeadSyncScheduler:
             "leads": list(leads_by_id.values()),
             "pages_fetched": pages_fetched,
             "boundary_reached": boundary_reached,
+            "ordering_verified": (not ordering_failed) and cross_page_ordering_verified,
             "repeated_page_detected": repeated_page_detected,
             "empty_first_page": empty_first_page,
             "page_errors": page_errors,
@@ -583,6 +670,7 @@ class LeadSyncScheduler:
         leads: List[NormalisedLead] = discovery["leads"]
         pages_fetched: int = discovery["pages_fetched"]
         boundary_reached: bool = discovery["boundary_reached"]
+        ordering_verified: bool = bool(discovery.get("ordering_verified", False))
         repeated_page_detected: bool = discovery["repeated_page_detected"]
         empty_first_page: bool = discovery["empty_first_page"]
         page_errors: List[str] = discovery["page_errors"]
@@ -591,6 +679,7 @@ class LeadSyncScheduler:
         logger.info(
             f"TELECRM_DISCOVERY_COMPLETE | pages_checked={pages_fetched} | "
             f"unique_eligible={len(leads)} | boundary_reached={boundary_reached} | "
+            f"ordering_verified={ordering_verified} | "
             f"repeated_page={repeated_page_detected} | empty_first_page={empty_first_page} | "
             f"has_continuation={next_cursor is not None} | overlap_minutes={overlap_minutes}"
         )

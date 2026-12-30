@@ -601,9 +601,10 @@ async def test_restart_resumes_incomplete_scan_and_handles_concurrent_new_record
 @pytest.mark.asyncio
 async def test_no_historical_bulk_import_against_7225_records():
     """
-    Against 7,225 historical records, a poll stops immediately on page 1 when
-    oldest_created_at is older than the lookback boundary, and never exceeds
-    TELECRM_SYNC_MAX_PAGES even if timestamps are recent.
+    Against 7,225 historical records, a poll verifies ordering across page 0
+    and page 1 (20 records) before safely stopping on the older boundary —
+    never stopping on an unverified single page and never scanning 7,225.
+    Even if all 7,225 records were falsely recent, page budget strictly caps requests.
     """
     svc = TeleCRMSyncService()
     now = datetime.now(tz=timezone.utc)
@@ -631,7 +632,7 @@ async def test_no_historical_bulk_import_against_7225_records():
          patch.object(settings, "TELECRM_SYNC_MAX_PAGES", 5):
         await sched._sync_cycle_locked(now - timedelta(hours=24))
 
-    assert calls == 1  # Only 1 page (10 records), never scans 7,225
+    assert calls == 2  # Cross-page ordering verified across 2 pages (20 records), never scans 7,225
 
     # Even if all 7,225 records were falsely recent, page budget strictly caps requests.
     recent_ms = int((now - timedelta(minutes=2)).timestamp() * 1000)
@@ -699,6 +700,596 @@ async def test_no_outbound_communication_during_sync():
     db = TestingSession()
     assert db.query(models.Lead).filter(models.Lead.lead_id == "safe_new_1").first() is not None
     assert db.query(models.Lead).filter(models.Lead.lead_id == "safe_old_1").first() is None
+    assert db.query(models.CommunicationEvent).count() == 0
+    assert db.query(models.EmailPacingQueue).count() == 0
+    db.close()
+
+
+# ── 8. Safe ordering validation & unverified pagination regressions ─────────
+
+@pytest.mark.asyncio
+async def test_old_first_page_must_not_skip_eligible_leads_on_second_page():
+    """
+    Regression for the production bug:
+    Page 0 contains only old leads (even strictly decreasing).
+    Page 1 contains eligible new leads.
+    Scheduler must NOT stop after skip=0 and must discover page 1's new leads.
+    """
+    svc = TeleCRMSyncService()
+    now = datetime.now(tz=timezone.utc)
+    target_since = now - timedelta(hours=1)
+
+    # Strictly decreasing old timestamps on page 0
+    page0 = [
+        _make_raw_lead(f"old_{i}", int((now - timedelta(days=10, hours=i)).timestamp() * 1000))
+        for i in range(10)
+    ]
+    # Page 1 has eligible new leads
+    page1 = [
+        _make_raw_lead(
+            f"new_p1_{i}",
+            int((now - timedelta(minutes=5 + i)).timestamp() * 1000),
+        )
+        for i in range(3)
+    ] + [
+        _make_raw_lead(f"old_p1_{i}", int((now - timedelta(days=11, hours=i)).timestamp() * 1000))
+        for i in range(7)
+    ]
+    page2 = [
+        _make_raw_lead(f"old_p2_{i}", int((now - timedelta(days=12, hours=i)).timestamp() * 1000))
+        for i in range(10)
+    ]
+    dataset = page0 + page1 + page2
+    requested_skips = []
+
+    async def fake_post(body, retry_count=0, params=None):
+        skip = (params or {})["skip"]
+        requested_skips.append(skip)
+        return {
+            "data": dataset[skip : skip + 10],
+            "total_count": len(dataset),
+            "skip": skip,
+            "limit": 10,
+        }
+
+    TestingSession = _make_sqlite_session()
+    sched = LeadSyncScheduler()
+    sched._telecrm_service = svc
+
+    with patch.object(svc, "_post", side_effect=fake_post), \
+         patch.object(sched, "_process_lead", new_callable=AsyncMock, return_value=True) as mock_proc, \
+         patch("app.services.lead_sync_scheduler.SessionLocal", TestingSession), \
+         patch.object(settings, "TELECRM_POLLING_ENABLED", True), \
+         patch.object(settings, "TELECRM_SYNC_MAX_PAGES", 5):
+        await sched._sync_cycle_locked(target_since)
+
+    assert requested_skips == [0, 10, 20]
+    processed_ids = [call.args[0].lead_id for call in mock_proc.await_args_list]
+    assert processed_ids == ["new_p1_0", "new_p1_1", "new_p1_2"]
+
+
+@pytest.mark.asyncio
+async def test_mixed_timestamp_ordering_within_page_continues_scanning():
+    """Mixed ordering within a page disqualifies early-stop and scans subsequent pages."""
+    svc = TeleCRMSyncService()
+    now = datetime.now(tz=timezone.utc)
+    target_since = now - timedelta(hours=1)
+    old_ms = int((now - timedelta(days=5)).timestamp() * 1000)
+    new_ms = int((now - timedelta(minutes=3)).timestamp() * 1000)
+
+    # Page 0: old BEFORE new -> mixed order within page
+    page0 = [
+        _make_raw_lead("p0_old_first", old_ms),
+        _make_raw_lead("p0_new_after_old", new_ms),
+    ] + [_make_raw_lead(f"p0_old_{i}", old_ms - i * 1000) for i in range(8)]
+    # Page 1: locally descending and older, must still be scanned because ordering failed
+    page1 = [
+        _make_raw_lead("p1_new_lead", new_ms - 60_000),
+    ] + [_make_raw_lead(f"p1_old_{i}", old_ms - (20 + i) * 1000) for i in range(9)]
+    dataset = page0 + page1
+    requested_skips = []
+
+    async def fake_post(body, retry_count=0, params=None):
+        skip = (params or {})["skip"]
+        requested_skips.append(skip)
+        return {
+            "data": dataset[skip : skip + 10],
+            "total_count": 7247,
+            "skip": skip,
+            "limit": 10,
+        }
+
+    with patch.object(svc, "_post", side_effect=fake_post):
+        p0_result = await svc.fetch_leads_page(skip=0, limit=10)
+    assert p0_result.is_newest_first is False
+    requested_skips.clear()
+
+    TestingSession = _make_sqlite_session()
+    sched = LeadSyncScheduler()
+    sched._telecrm_service = svc
+
+    with patch.object(svc, "_post", side_effect=fake_post), \
+         patch.object(sched, "_process_lead", new_callable=AsyncMock, return_value=True) as mock_proc, \
+         patch("app.services.lead_sync_scheduler.SessionLocal", TestingSession), \
+         patch.object(settings, "TELECRM_POLLING_ENABLED", True), \
+         patch.object(settings, "TELECRM_SYNC_MAX_PAGES", 3):
+        await sched._sync_cycle_locked(target_since)
+
+    assert requested_skips == [0, 10, 20]
+    processed_ids = {call.args[0].lead_id for call in mock_proc.await_args_list}
+    assert processed_ids == {"p0_new_after_old", "p1_new_lead"}
+
+
+@pytest.mark.asyncio
+async def test_non_monotonic_cross_page_boundary_prevents_early_stop():
+    """
+    Both page 0 and page 1 are internally descending, and page 1's oldest record
+    is older than target_since, BUT page 1 starts NEWER than page 0 ended.
+    Cross-page ordering check must catch this and keep scanning.
+    """
+    svc = TeleCRMSyncService()
+    now = datetime.now(tz=timezone.utc)
+    target_since = now - timedelta(hours=1)
+
+    # Page 0: t-10m down to t-19m (all valid, strictly decreasing)
+    page0 = [
+        _make_raw_lead(f"p0_{i}", int((now - timedelta(minutes=10 + i)).timestamp() * 1000))
+        for i in range(10)
+    ]
+    # Page 1: starts at t-12m (> page 0's last t-19m!) and ends at t-5d (< target_since)
+    page1 = [
+        _make_raw_lead("p1_overlap_newer", int((now - timedelta(minutes=12)).timestamp() * 1000))
+    ] + [
+        _make_raw_lead(f"p1_old_{i}", int((now - timedelta(days=5, hours=i)).timestamp() * 1000))
+        for i in range(9)
+    ]
+    # Page 2: contains an eligible lead discovered only because we didn't stop at page 1
+    page2 = [
+        _make_raw_lead("p2_new_discovered", int((now - timedelta(minutes=4)).timestamp() * 1000))
+    ] + [
+        _make_raw_lead(f"p2_old_{i}", int((now - timedelta(days=6, hours=i)).timestamp() * 1000))
+        for i in range(9)
+    ]
+    dataset = page0 + page1 + page2
+    requested_skips = []
+
+    async def fake_post(body, retry_count=0, params=None):
+        skip = (params or {})["skip"]
+        requested_skips.append(skip)
+        return {
+            "data": dataset[skip : skip + 10],
+            "total_count": len(dataset),
+            "skip": skip,
+            "limit": 10,
+        }
+
+    TestingSession = _make_sqlite_session()
+    sched = LeadSyncScheduler()
+    sched._telecrm_service = svc
+
+    with patch.object(svc, "_post", side_effect=fake_post), \
+         patch.object(sched, "_process_lead", new_callable=AsyncMock, return_value=True) as mock_proc, \
+         patch("app.services.lead_sync_scheduler.SessionLocal", TestingSession), \
+         patch.object(settings, "TELECRM_POLLING_ENABLED", True), \
+         patch.object(settings, "TELECRM_SYNC_MAX_PAGES", 5):
+        await sched._sync_cycle_locked(target_since)
+
+    assert requested_skips == [0, 10, 20]
+    processed_ids = {call.args[0].lead_id for call in mock_proc.await_args_list}
+    assert "p1_overlap_newer" in processed_ids
+    assert "p2_new_discovered" in processed_ids
+
+
+@pytest.mark.asyncio
+async def test_missing_or_invalid_timestamps_prevent_verified_ordering():
+    """
+    Missing/invalid created_at timestamps (even when modified_on is recent) or
+    unnormalisable entries must prevent ordering verification and early-stop.
+    """
+    svc = TeleCRMSyncService()
+    now = datetime.now(tz=timezone.utc)
+    target_since = now - timedelta(hours=1)
+    recent_ms = int((now - timedelta(minutes=2)).timestamp() * 1000)
+    old_ms = int((now - timedelta(days=20)).timestamp() * 1000)
+
+    # Page 0: has valid descending timestamps EXCEPT one missing created_at (fresh modified_on!)
+    page0 = [
+        _make_raw_lead("p0_new", recent_ms),
+        {"id": "p0_missing_ts", "status": "Fresh Lead", "fields": {"name": "No Created", "modified_on": recent_ms}},
+        _make_raw_lead("p0_old_invalid_ts", "not-a-timestamp", modified_on=recent_ms),
+    ] + [_make_raw_lead(f"p0_old_{i}", old_ms - i * 1000) for i in range(7)]
+    # Page 1: completely valid descending & older, must still be visited
+    page1 = [
+        _make_raw_lead("p1_new", recent_ms - 30_000),
+    ] + [_make_raw_lead(f"p1_old_{i}", old_ms - (100 + i) * 1000) for i in range(9)]
+    # Page 2: valid descending & old, also visited because ordering_failed latched False
+    page2 = [_make_raw_lead(f"p2_old_{i}", old_ms - (200 + i) * 1000) for i in range(10)]
+    dataset = page0 + page1 + page2
+    requested_skips = []
+
+    async def fake_post(body, retry_count=0, params=None):
+        skip = (params or {})["skip"]
+        requested_skips.append(skip)
+        return {
+            "data": dataset[skip : skip + 10],
+            "total_count": 7247,
+            "skip": skip,
+            "limit": 10,
+        }
+
+    with patch.object(svc, "_post", side_effect=fake_post):
+        page_res = await svc.fetch_leads_page(skip=0, limit=10)
+    assert page_res.is_newest_first is False
+    assert page_res.skipped_missing_timestamp == 2
+    requested_skips.clear()
+
+    TestingSession = _make_sqlite_session()
+    sched = LeadSyncScheduler()
+    sched._telecrm_service = svc
+
+    with patch.object(svc, "_post", side_effect=fake_post), \
+         patch.object(sched, "_process_lead", new_callable=AsyncMock, return_value=True) as mock_proc, \
+         patch("app.services.lead_sync_scheduler.SessionLocal", TestingSession), \
+         patch.object(settings, "TELECRM_POLLING_ENABLED", True), \
+         patch.object(settings, "TELECRM_SYNC_MAX_PAGES", 3):
+        await sched._sync_cycle_locked(target_since)
+
+    assert requested_skips == [0, 10, 20]
+    processed_ids = {call.args[0].lead_id for call in mock_proc.await_args_list}
+    assert processed_ids == {"p0_new", "p1_new"}
+    assert "p0_missing_ts" not in processed_ids
+    assert "p0_old_invalid_ts" not in processed_ids
+
+
+@pytest.mark.asyncio
+async def test_verified_newest_first_ordering_stops_early_safely():
+    """
+    When intra-page and cross-page monotonic newest-first ordering are verified
+    across page 0 and page 1 (no missing timestamps), the scan terminates early
+    instead of walking all 7,247 records.
+    """
+    svc = TeleCRMSyncService()
+    now = datetime.now(tz=timezone.utc)
+    target_since = now - timedelta(hours=1)
+
+    page0 = [
+        _make_raw_lead(f"recent_{i}", int((now - timedelta(minutes=2 + i * 5)).timestamp() * 1000))
+        for i in range(10)
+    ]
+    page1 = [
+        _make_raw_lead(f"older_{i}", int((now - timedelta(minutes=55 + i * 10)).timestamp() * 1000))
+        for i in range(10)
+    ]
+    dataset = page0 + page1
+    requested_skips = []
+
+    async def fake_post(body, retry_count=0, params=None):
+        skip = (params or {})["skip"]
+        requested_skips.append(skip)
+        return {
+            "data": dataset[skip : skip + 10],
+            "total_count": 7247,
+            "skip": skip,
+            "limit": 10,
+        }
+
+    TestingSession = _make_sqlite_session()
+    sched = LeadSyncScheduler()
+    sched._telecrm_service = svc
+
+    with patch.object(svc, "_post", side_effect=fake_post), \
+         patch.object(sched, "_process_lead", new_callable=AsyncMock, return_value=True) as mock_proc, \
+         patch("app.services.lead_sync_scheduler.SessionLocal", TestingSession), \
+         patch.object(settings, "TELECRM_POLLING_ENABLED", True), \
+         patch.object(settings, "TELECRM_SYNC_MAX_PAGES", 10):
+        await sched._sync_cycle_locked(target_since)
+
+    assert requested_skips == [0, 10]
+    processed_ids = {call.args[0].lead_id for call in mock_proc.await_args_list}
+    # recent_0..9 (2m..47m) + older_0 (55m) are >= 60m cutoff; older_1..9 (65m..145m) are < cutoff
+    assert processed_ids == {f"recent_{i}" for i in range(10)} | {"older_0"}
+    assert sched._sync_health["last_successful_sync"] is not None
+
+
+@pytest.mark.asyncio
+async def test_unverified_ordering_budget_exhaustion_saves_cursor_and_resumes():
+    """
+    When ordering fails on page 0 and max_pages is exhausted before dataset end:
+      - Cycle 1 saves continuation cursor with next_skip=20 and ordering_failed=True,
+        even when 0 eligible leads were found on pages 0..1.
+      - Cycle 2 resumes from next_skip=20, keeps ordering_failed=True (so locally
+        monotonic pages 2..3 do NOT prematurely stop), finds a new lead on page 4,
+        and completes only upon dataset exhaustion.
+    """
+    now = datetime.now(tz=timezone.utc)
+    target_since = now - timedelta(hours=1)
+    old_base = now - timedelta(days=30)
+
+    # Page 0: mixed order (old before slightly newer old) -> ordering_failed=True
+    page0 = [
+        _make_raw_lead("p0_0", int((old_base - timedelta(days=1)).timestamp() * 1000)),
+        _make_raw_lead("p0_1", int((old_base).timestamp() * 1000)),
+    ] + [
+        _make_raw_lead(f"p0_{i}", int((old_base - timedelta(hours=i)).timestamp() * 1000))
+        for i in range(2, 10)
+    ]
+    # Pages 1, 2, 3: locally descending old leads
+    page1 = [
+        _make_raw_lead(f"p1_{i}", int((old_base - timedelta(days=2, hours=i)).timestamp() * 1000))
+        for i in range(10)
+    ]
+    page2 = [
+        _make_raw_lead(f"p2_{i}", int((old_base - timedelta(days=3, hours=i)).timestamp() * 1000))
+        for i in range(10)
+    ]
+    page3 = [
+        _make_raw_lead(f"p3_{i}", int((old_base - timedelta(days=4, hours=i)).timestamp() * 1000))
+        for i in range(10)
+    ]
+    # Page 4 (last page): contains the brand-new eligible lead!
+    page4 = [
+        _make_raw_lead("p4_new_found", int((now - timedelta(minutes=2)).timestamp() * 1000)),
+        _make_raw_lead("p4_old_end", int((old_base - timedelta(days=5)).timestamp() * 1000)),
+    ]
+    dataset = page0 + page1 + page2 + page3 + page4
+
+    TestingSession = _make_sqlite_session()
+    calls_c1 = []
+    calls_c2 = []
+    processed = []
+
+    async def fake_post_c1(body, retry_count=0, params=None):
+        skip = (params or {})["skip"]
+        calls_c1.append(skip)
+        return {
+            "data": dataset[skip : skip + 10],
+            "total_count": len(dataset),
+            "skip": skip,
+            "limit": 10,
+        }
+
+    async def fake_post_c2(body, retry_count=0, params=None):
+        skip = (params or {})["skip"]
+        calls_c2.append(skip)
+        return {
+            "data": dataset[skip : skip + 10],
+            "total_count": len(dataset),
+            "skip": skip,
+            "limit": 10,
+        }
+
+    async def fake_proc(lead, is_historical_mode=False):
+        processed.append(lead.lead_id)
+        return True
+
+    sched1 = LeadSyncScheduler()
+    with patch.object(sched1._telecrm_service, "_post", side_effect=fake_post_c1), \
+         patch.object(sched1, "_process_lead", side_effect=fake_proc), \
+         patch("app.services.lead_sync_scheduler.SessionLocal", TestingSession), \
+         patch.object(settings, "TELECRM_POLLING_ENABLED", True), \
+         patch.object(settings, "TELECRM_SYNC_MAX_PAGES", 2):
+        await sched1._sync_cycle_locked(target_since)
+
+    assert calls_c1 == [0, 10]
+    assert sched1._sync_health["last_successful_sync"] is None
+    db = TestingSession()
+    state1 = db.query(models.TeleCRMSyncState).filter(models.TeleCRMSyncState.id == 1).first()
+    cursor1 = _decode_scan_cursor(state1.last_error)
+    assert cursor1 is not None
+    assert cursor1["next_skip"] == 20
+    assert cursor1["ordering_failed"] is True
+    assert state1.last_successful_sync is None
+    db.close()
+
+    # Cycle 2 (fresh instance simulating restart) resumes from cursor at skip=20
+    sched2 = LeadSyncScheduler()
+    with patch.object(sched2._telecrm_service, "_post", side_effect=fake_post_c2), \
+         patch.object(sched2, "_process_lead", side_effect=fake_proc), \
+         patch("app.services.lead_sync_scheduler.SessionLocal", TestingSession), \
+         patch.object(settings, "TELECRM_POLLING_ENABLED", True), \
+         patch.object(settings, "TELECRM_SYNC_MAX_PAGES", 5):
+        await sched2._sync_cycle_locked(now - timedelta(minutes=5))
+
+    # Probed skip=0, jumped to skip=20, did NOT early-stop at skip=30 despite locally
+    # monotonic old pages, reached dataset exhaustion at skip=40 (42/42 records).
+    assert calls_c2 == [0, 20, 30, 40]
+    assert processed == ["p4_new_found"]
+    assert sched2._sync_health["last_successful_sync"] is not None
+    db = TestingSession()
+    state2 = db.query(models.TeleCRMSyncState).filter(models.TeleCRMSyncState.id == 1).first()
+    assert _decode_scan_cursor(state2.last_error) is None
+    assert state2.last_successful_sync is not None
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_ids_across_multiple_non_monotonic_pages_processed_once():
+    """
+    Eligible leads discovered across multiple unordered pages with duplicate lead IDs
+    must be deduplicated and processed exactly once.
+    """
+    svc = TeleCRMSyncService()
+    now = datetime.now(tz=timezone.utc)
+    target_since = now - timedelta(hours=1)
+    old_ms = int((now - timedelta(days=10)).timestamp() * 1000)
+    new_ms = int((now - timedelta(minutes=2)).timestamp() * 1000)
+
+    page0 = [_make_raw_lead(f"old_a_{i}", old_ms - i * 1000) for i in range(10)]
+    page1 = [
+        _make_raw_lead("dup_target", new_ms),
+        _make_raw_lead("unique_p1", new_ms - 10_000),
+    ] + [_make_raw_lead(f"old_b_{i}", old_ms - (20 + i) * 1000) for i in range(8)]
+    page2 = [
+        _make_raw_lead("dup_target", new_ms),
+        _make_raw_lead("unique_p2", new_ms - 20_000),
+    ] + [_make_raw_lead(f"old_c_{i}", old_ms - (40 + i) * 1000) for i in range(8)]
+    dataset = page0 + page1 + page2
+
+    async def fake_post(body, retry_count=0, params=None):
+        skip = (params or {})["skip"]
+        return {
+            "data": dataset[skip : skip + 10],
+            "total_count": len(dataset),
+            "skip": skip,
+            "limit": 10,
+        }
+
+    TestingSession = _make_sqlite_session()
+    sched = LeadSyncScheduler()
+    sched._telecrm_service = svc
+
+    with patch.object(svc, "_post", side_effect=fake_post), \
+         patch.object(sched, "_process_lead", new_callable=AsyncMock, return_value=True) as mock_proc, \
+         patch("app.services.lead_sync_scheduler.SessionLocal", TestingSession), \
+         patch.object(settings, "TELECRM_POLLING_ENABLED", True), \
+         patch.object(settings, "TELECRM_SYNC_MAX_PAGES", 5):
+        await sched._sync_cycle_locked(target_since)
+
+    processed_ids = [call.args[0].lead_id for call in mock_proc.await_args_list]
+    assert processed_ids == ["dup_target", "unique_p1", "unique_p2"]
+
+
+@pytest.mark.asyncio
+async def test_repeated_page_stops_loop_even_when_ordering_unverified():
+    """Repeated-page detection must still terminate an unverified scan safely."""
+    svc = TeleCRMSyncService()
+    now = datetime.now(tz=timezone.utc)
+    old_ms = int((now - timedelta(days=5)).timestamp() * 1000)
+    new_ms = int((now - timedelta(minutes=2)).timestamp() * 1000)
+    # Mixed order page repeated on every request
+    repeated_page = [
+        _make_raw_lead("rp_old", old_ms),
+        _make_raw_lead("rp_new", new_ms),
+    ]
+    calls = 0
+
+    async def fake_post(body, retry_count=0, params=None):
+        nonlocal calls
+        calls += 1
+        return {"data": repeated_page, "total_count": 7247, "skip": 0, "limit": 10}
+
+    TestingSession = _make_sqlite_session()
+    sched = LeadSyncScheduler()
+    sched._telecrm_service = svc
+
+    with patch.object(svc, "_post", side_effect=fake_post), \
+         patch.object(sched, "_process_lead", new_callable=AsyncMock, return_value=True) as mock_proc, \
+         patch("app.services.lead_sync_scheduler.SessionLocal", TestingSession), \
+         patch.object(settings, "TELECRM_POLLING_ENABLED", True), \
+         patch.object(settings, "TELECRM_SYNC_MAX_PAGES", 10):
+        await sched._sync_cycle_locked(now - timedelta(hours=1))
+
+    assert calls == 2
+    assert mock_proc.await_count == 1
+    assert sched._sync_health["last_successful_sync"] is None
+
+
+@pytest.mark.asyncio
+async def test_dataset_exhaustion_empty_trailing_page_completes_unverified_scan():
+    """When total_count is absent and ordering fails, an empty trailing page terminates cleanly."""
+    svc = TeleCRMSyncService()
+    now = datetime.now(tz=timezone.utc)
+    old_ms = int((now - timedelta(days=5)).timestamp() * 1000)
+    new_ms = int((now - timedelta(minutes=2)).timestamp() * 1000)
+
+    dataset = [
+        _make_raw_lead("ex_old", old_ms),
+        _make_raw_lead("ex_new", new_ms),
+    ]
+    requested_skips = []
+
+    async def fake_post(body, retry_count=0, params=None):
+        skip = (params or {})["skip"]
+        requested_skips.append(skip)
+        return {"data": dataset[skip : skip + 10], "skip": skip, "limit": 10}
+
+    TestingSession = _make_sqlite_session()
+    sched = LeadSyncScheduler()
+    sched._telecrm_service = svc
+
+    with patch.object(svc, "_post", side_effect=fake_post), \
+         patch.object(sched, "_process_lead", new_callable=AsyncMock, return_value=True) as mock_proc, \
+         patch("app.services.lead_sync_scheduler.SessionLocal", TestingSession), \
+         patch.object(settings, "TELECRM_POLLING_ENABLED", True), \
+         patch.object(settings, "TELECRM_SYNC_MAX_PAGES", 5):
+        await sched._sync_cycle_locked(now - timedelta(hours=1))
+
+    assert requested_skips == [0, 2]
+    assert mock_proc.await_count == 1
+    assert sched._sync_health["last_successful_sync"] is not None
+
+
+@pytest.mark.asyncio
+async def test_historical_import_protection_intact_across_unverified_pages():
+    """
+    During initial sync (initial_sync_completed=False) with unverified ordering:
+      - Incomplete scan imports discovered leads as historical_import=True with NO
+        outbound notifications/messages, and keeps initial_sync_completed=False.
+      - Once dataset exhaustion completes, marks initial_sync_completed=True.
+    """
+    now = datetime.now(tz=timezone.utc)
+    old_ms = int((now - timedelta(days=5)).timestamp() * 1000)
+    new_ms = int((now - timedelta(minutes=2)).timestamp() * 1000)
+
+    dataset = [
+        _make_raw_lead("hist_p0_old", old_ms),
+        _make_raw_lead("hist_p0_new", new_ms),
+    ] + [_make_raw_lead(f"hist_pad_{i}", old_ms - i * 1000) for i in range(8)] + [
+        _make_raw_lead("hist_p1_new", new_ms - 60_000),
+        _make_raw_lead("hist_p1_old", old_ms - 50_000),
+    ]
+
+    async def fake_post(body, retry_count=0, params=None):
+        skip = (params or {})["skip"]
+        return {
+            "data": dataset[skip : skip + 10],
+            "total_count": len(dataset),
+            "skip": skip,
+            "limit": 10,
+        }
+
+    TestingSession = _make_sqlite_session(initial_sync_completed=False, seed_lead=False)
+    sched = LeadSyncScheduler()
+
+    with patch.object(sched._telecrm_service, "_post", side_effect=fake_post), \
+         patch("app.services.lead_sync_scheduler.SessionLocal", TestingSession), \
+         patch("app.services.outbound_queue.get_outbound_queue") as mock_outbound, \
+         patch("app.services.lead_sync_scheduler.manager.send_new_lead_event", new_callable=AsyncMock), \
+         patch.object(settings, "TELECRM_POLLING_ENABLED", True), \
+         patch.object(settings, "OUTBOUND_AUTOMATION_ENABLED", False), \
+         patch.object(settings, "TELECRM_SYNC_MAX_PAGES", 1):
+        await sched._sync_cycle_locked(now - timedelta(hours=1))
+
+    mock_outbound.assert_not_called()
+    db = TestingSession()
+    lead0 = db.query(models.Lead).filter(models.Lead.lead_id == "hist_p0_new").first()
+    assert lead0 is not None
+    assert lead0.historical_import is True
+    assert lead0.communication_pending is False
+    state = db.query(models.TeleCRMSyncState).filter(models.TeleCRMSyncState.id == 1).first()
+    assert state.initial_sync_completed is False
+    assert _decode_scan_cursor(state.last_error) is not None
+    db.close()
+
+    # Second cycle completes dataset exhaustion -> initial_sync_completed becomes True
+    with patch.object(sched._telecrm_service, "_post", side_effect=fake_post), \
+         patch("app.services.lead_sync_scheduler.SessionLocal", TestingSession), \
+         patch("app.services.outbound_queue.get_outbound_queue") as mock_outbound2, \
+         patch("app.services.lead_sync_scheduler.manager.send_new_lead_event", new_callable=AsyncMock), \
+         patch.object(settings, "TELECRM_POLLING_ENABLED", True), \
+         patch.object(settings, "OUTBOUND_AUTOMATION_ENABLED", False), \
+         patch.object(settings, "TELECRM_SYNC_MAX_PAGES", 5):
+        await sched._sync_cycle_locked(now - timedelta(hours=1))
+
+    mock_outbound2.assert_not_called()
+    db = TestingSession()
+    lead1 = db.query(models.Lead).filter(models.Lead.lead_id == "hist_p1_new").first()
+    assert lead1 is not None
+    assert lead1.historical_import is True
+    assert lead1.communication_pending is False
+    state_done = db.query(models.TeleCRMSyncState).filter(models.TeleCRMSyncState.id == 1).first()
+    assert state_done.initial_sync_completed is True
+    assert _decode_scan_cursor(state_done.last_error) is None
     assert db.query(models.CommunicationEvent).count() == 0
     assert db.query(models.EmailPacingQueue).count() == 0
     db.close()

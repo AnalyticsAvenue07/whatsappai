@@ -10,7 +10,8 @@ Confirmed working endpoint (discovered 2026-06-18, pagination verified 2026-12):
 Pagination notes (confirmed by production probe):
   - TeleCRM returns at most 10 records per request even when limit=50 is requested.
   - Query-string pagination (`skip` & `limit`) works; JSON-body pagination is ignored.
-  - Records are ordered newest-first.
+  - Newest-first ordering is NOT assumed blindly; callers validate intra-page and
+    cross-page monotonic creation-time ordering before stopping early.
 
 The /api/b1/ endpoints on app.telecrm.in are the PUSH API (write-only).
 The /autoupdate/v2/ endpoint on next.telecrm.in is the SYNC API (read/search).
@@ -127,6 +128,9 @@ class TeleCRMPageResult:
     total_count: Optional[int] = None
     oldest_created_at: Optional[datetime] = None
     newest_created_at: Optional[datetime] = None
+    first_created_at: Optional[datetime] = None
+    last_created_at: Optional[datetime] = None
+    is_newest_first: Optional[bool] = None
     page_signature: Tuple[str, ...] = ()
     error: Optional[str] = None
     skipped_missing_timestamp: int = 0
@@ -564,11 +568,12 @@ class TeleCRMSyncService:
         skip: int = 0,
         limit: Optional[int] = None,
     ) -> TeleCRMPageResult:
-        """Fetch a single newest-first page using query-string pagination.
+        """Fetch a single page from TeleCRM using query-string pagination.
 
         Always sends ``skip`` and ``limit`` as URL query parameters (never in the
         JSON body, which TeleCRM ignores) and clamps ``limit`` to the confirmed
-        API maximum of 10 records per request.
+        API maximum of 10 records per request. Records creation-time ordering
+        diagnostics so callers never assume newest-first order without evidence.
         """
         raw_limit = self.page_size if limit is None else limit
         if skip < 0 or raw_limit < 1 or raw_limit > 100:
@@ -635,28 +640,52 @@ class TeleCRMSyncService:
         sig_parts: List[str] = []
         oldest_created_at: Optional[datetime] = None
         newest_created_at: Optional[datetime] = None
+        first_created_at: Optional[datetime] = None
+        last_created_at: Optional[datetime] = None
+        prev_created_at: Optional[datetime] = None
         skipped_missing_timestamp = 0
+        unnormalised_count = 0
+        is_newest_first = raw_count > 0
 
         for lead_data in leads_data:
-            if isinstance(lead_data, dict):
-                raw_id = (
-                    lead_data.get("id")
-                    or lead_data.get("_id")
-                    or lead_data.get("leadId")
-                    or ""
-                )
-                sig_parts.append(str(raw_id).strip())
-            lead = self._normalise_lead(lead_data) if isinstance(lead_data, dict) else None
-            if not lead:
+            if not isinstance(lead_data, dict):
+                unnormalised_count += 1
+                is_newest_first = False
                 continue
-            if lead.created_at is None:
+
+            raw_id = (
+                lead_data.get("id")
+                or lead_data.get("_id")
+                or lead_data.get("leadId")
+                or ""
+            )
+            sig_parts.append(str(raw_id).strip())
+            lead = self._normalise_lead(lead_data)
+            if not lead:
+                unnormalised_count += 1
+                is_newest_first = False
+                continue
+
+            # Ordering checks use creation timestamp strictly; never modified_on.
+            created_at = parse_telecrm_timestamp(lead.created_at)
+            if created_at is None:
                 skipped_missing_timestamp += 1
+                is_newest_first = False
             else:
-                if oldest_created_at is None or lead.created_at < oldest_created_at:
-                    oldest_created_at = lead.created_at
-                if newest_created_at is None or lead.created_at > newest_created_at:
-                    newest_created_at = lead.created_at
+                if first_created_at is None:
+                    first_created_at = created_at
+                last_created_at = created_at
+                if oldest_created_at is None or created_at < oldest_created_at:
+                    oldest_created_at = created_at
+                if newest_created_at is None or created_at > newest_created_at:
+                    newest_created_at = created_at
+                if prev_created_at is not None and created_at > prev_created_at:
+                    is_newest_first = False
+                prev_created_at = created_at
             normalised.append(lead)
+
+        if skipped_missing_timestamp > 0 or unnormalised_count > 0:
+            is_newest_first = False
 
         return TeleCRMPageResult(
             leads=normalised,
@@ -666,6 +695,9 @@ class TeleCRMSyncService:
             total_count=total_count,
             oldest_created_at=oldest_created_at,
             newest_created_at=newest_created_at,
+            first_created_at=first_created_at,
+            last_created_at=last_created_at,
+            is_newest_first=is_newest_first,
             page_signature=tuple(sig_parts),
             skipped_missing_timestamp=skipped_missing_timestamp,
         )
