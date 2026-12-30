@@ -30,7 +30,7 @@ import DialogTitle from '@mui/material/DialogTitle';
 import DialogContent from '@mui/material/DialogContent';
 import DialogActions from '@mui/material/DialogActions';
 import Tooltip from '@mui/material/Tooltip';
-import { getLead, getLeadTimeline, getLeadConsentStatus, generateAIResponse, sendWhatsAppMessage, updateLeadStatus, resendGreeting } from '../services/api';
+import { getLead, getLeadTimeline, getLeadConsentStatus, getLeadWorkflowStatus, generateAIResponse, sendWhatsAppMessage, updateLeadStatus, resendGreeting } from '../services/api';
 import { websocketService } from '../services/websocket';
 import toast from 'react-hot-toast';
 import { colors } from '../theme/colors';
@@ -40,7 +40,6 @@ import GlassCard from './ui/GlassCard';
 import Breadcrumbs from './ui/Breadcrumbs';
 import StatusBadge from './ui/StatusBadge';
 import ErrorBoundary from './ErrorBoundary';
-import ConsentCapturePanel from './ConsentCapturePanel';
 import { resolveChannelDisplayStatus } from '../utils/outreachStatus';
 
 // ─── Inline Icons ────────────────────────────────────────────────────────────
@@ -1327,6 +1326,7 @@ function ConversationViewContent() {
   const navigate = useNavigate();
   const [lead, setLead] = useState(null);
   const [consentStatus, setConsentStatus] = useState(null);
+  const [workflowStatus, setWorkflowStatus] = useState(null);
   const [timeline, setTimeline] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -1368,6 +1368,7 @@ function ConversationViewContent() {
         ) {
           loadLead();
           loadTimeline();
+          loadWorkflowStatus();
         }
       });
 
@@ -1386,7 +1387,7 @@ function ConversationViewContent() {
     setLoading(true);
     setError(null);
     try {
-      await Promise.all([loadLead(), loadTimeline(), loadConsentStatus()]);
+      await Promise.all([loadLead(), loadTimeline(), loadConsentStatus(), loadWorkflowStatus()]);
     } catch (err) {
       console.error('Error loading lead conversation details:', err);
       setError('Failed to fetch lead communication records.');
@@ -1411,6 +1412,15 @@ function ConversationViewContent() {
       setConsentStatus(data);
     } catch (err) {
       console.warn('Consent status load skipped:', err?.message);
+    }
+  }
+
+  async function loadWorkflowStatus() {
+    try {
+      const data = await getLeadWorkflowStatus(leadId);
+      setWorkflowStatus(data);
+    } catch (err) {
+      console.warn('Workflow status load skipped:', err?.message);
     }
   }
 
@@ -1636,13 +1646,163 @@ function ConversationViewContent() {
             </Box>
           </GlassCard>
 
-          {/* Source-Aware Channel Eligibility, Manual Consent Capture & Reevaluation */}
-          <ConsentCapturePanel
-            lead={lead}
-            consentStatus={consentStatus}
-            fmtDateTime={fmtDateTime}
-            onRefresh={() => Promise.all([loadLead(), loadConsentStatus(), loadTimeline()])}
-          />
+          {/* Follow-up Schedule & Workflow Status (Read-Only) */}
+          {workflowStatus && (
+            <GlassCard sx={{ mt: 3 }} data-testid="followup-schedule-panel">
+              <Typography variant="caption" sx={{ fontWeight: 800, color: colors.textMuted, letterSpacing: '0.08em', textTransform: 'uppercase', mb: 1.5, display: 'block' }}>
+                FOLLOW-UP SCHEDULE & STATUS
+              </Typography>
+              <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 1.2 }}>
+                <Typography variant="caption" sx={{ color: colors.textSecondary, fontWeight: 600 }}>
+                  Workflow Stage
+                </Typography>
+                <Chip
+                  size="small"
+                  label={workflowStatus.workflow_stage || 'CRM_RECEIVED'}
+                  sx={{ height: 18, fontSize: '0.62rem', fontWeight: 800, color: colors.primary.light, bgcolor: 'rgba(99,102,241,0.18)', border: `1px solid ${colors.borderGlow}` }}
+                />
+              </Box>
+              {Array.isArray(workflowStatus.followups) && workflowStatus.followups.length > 0 ? (
+                <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.9 }}>
+                  {workflowStatus.followups.map((fu) => {
+                    const fuStatus = String(fu.status || 'PENDING').toUpperCase();
+                    const fuColor =
+                      fuStatus === 'SENT' || fuStatus === 'DELIVERED' || fuStatus === 'COMPLETED'
+                        ? colors.success.main
+                        : fuStatus === 'FAILED'
+                        ? colors.error.light
+                        : fuStatus === 'CANCELLED' || fuStatus === 'SKIPPED'
+                        ? colors.textMuted
+                        : colors.warning.main;
+                    return (
+                      <Box
+                        key={fu.id || fu.followup_type}
+                        sx={{ p: 0.9, borderRadius: 1.5, bgcolor: 'rgba(255,255,255,0.03)', border: `1px solid ${colors.borderGlow}` }}
+                      >
+                        <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <Typography variant="caption" sx={{ fontWeight: 700, color: colors.textPrimary, fontFamily: 'monospace', fontSize: '0.66rem' }}>
+                            {fu.followup_type}
+                          </Typography>
+                          <Chip
+                            size="small"
+                            label={fuStatus}
+                            sx={{ height: 18, fontSize: '0.6rem', fontWeight: 800, color: fuColor, bgcolor: 'rgba(0,0,0,0.3)' }}
+                          />
+                        </Box>
+                        {fu.scheduled_at && (
+                          <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.textMuted, mt: 0.3 }}>
+                            Scheduled: {fmtDateTime(fu.scheduled_at)}
+                          </Typography>
+                        )}
+                        {fu.sent_at && (
+                          <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.success.main, mt: 0.15 }}>
+                            Sent: {fmtDateTime(fu.sent_at)}
+                          </Typography>
+                        )}
+                        {typeof fu.attempt_count === 'number' && fu.attempt_count > 0 && (
+                          <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.textMuted, mt: 0.15 }}>
+                            Attempts: {fu.attempt_count}
+                          </Typography>
+                        )}
+                        {(fu.cancel_reason || fu.last_error) && (
+                          <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: fuStatus === 'FAILED' ? colors.error.light : colors.textSecondary, mt: 0.15 }}>
+                            {fu.cancel_reason || fu.last_error}
+                          </Typography>
+                        )}
+                      </Box>
+                    );
+                  })}
+                </Box>
+              ) : (
+                <Typography variant="caption" sx={{ color: colors.textMuted, fontSize: '0.68rem' }}>
+                  No follow-ups scheduled yet. Initial follow-ups (5m, 30m, 1h, 6h) are scheduled automatically after the WhatsApp greeting is delivered.
+                </Typography>
+              )}
+            </GlassCard>
+          )}
+
+          {/* Source-Aware Channel Eligibility & Permission Evidence (Read-Only) */}
+          {consentStatus && (
+            <GlassCard sx={{ mt: 3 }} data-testid="channel-eligibility-summary">
+              <Typography variant="caption" sx={{ fontWeight: 800, color: colors.textMuted, letterSpacing: '0.08em', textTransform: 'uppercase', mb: 1.5, display: 'block' }}>
+                CHANNEL ELIGIBILITY & EVIDENCE
+              </Typography>
+              {['email', 'whatsapp'].map((ch) => {
+                const info = consentStatus[ch] || {};
+                const granted = Boolean(info.granted);
+                const stateText = granted ? 'ELIGIBLE' : (info.status || 'SUPPRESSED');
+                const badgeColor = granted ? colors.success.main : colors.warning.main;
+                const evMeta = consentStatus?.permission_evidence?.channels?.[ch] || {};
+                const classification = info.classification || evMeta.classification;
+                const selection = info.selection ?? evMeta.selection;
+                const permText = info.permission_text || evMeta.permission_text;
+                const scope = info.permission_scope || evMeta.scope;
+                const source = info.consent_source || evMeta.source;
+                const timestamp = info.consent_timestamp || evMeta.timestamp;
+                const evidenceRef = info.evidence_ref || evMeta.evidence_ref;
+                const revokedAt = info.revoked_at || evMeta.revoked_at;
+                return (
+                  <Box key={ch} sx={{ mb: 1.2, p: 1, borderRadius: 1.5, bgcolor: 'rgba(255,255,255,0.03)', border: `1px solid ${colors.borderGlow}` }}>
+                    <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <Typography variant="caption" sx={{ fontWeight: 700, color: colors.textPrimary, textTransform: 'uppercase' }}>
+                        {ch} Eligibility
+                      </Typography>
+                      <Chip
+                        size="small"
+                        label={stateText}
+                        sx={{ height: 18, fontSize: '0.62rem', fontWeight: 800, color: badgeColor, bgcolor: 'rgba(0,0,0,0.3)' }}
+                      />
+                    </Box>
+                    {info.reason && !granted && (
+                      <Typography variant="caption" sx={{ display: 'block', fontFamily: 'monospace', fontSize: '0.64rem', color: colors.textSecondary, mt: 0.4 }}>
+                        Suppression Reason: {info.reason}
+                      </Typography>
+                    )}
+                    {classification && (
+                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.textMuted, mt: 0.2 }}>
+                        Classification: {classification}
+                      </Typography>
+                    )}
+                    {selection !== null && selection !== undefined && selection !== '' && (
+                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.textMuted, mt: 0.2 }}>
+                        Selection: {String(selection)}
+                      </Typography>
+                    )}
+                    {permText && (
+                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.textMuted, mt: 0.2 }}>
+                        Permission Text: {permText}
+                      </Typography>
+                    )}
+                    {scope && (
+                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.textMuted, mt: 0.2 }}>
+                        Scope: {scope}
+                      </Typography>
+                    )}
+                    {source && (
+                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.64rem', color: colors.textMuted, mt: 0.2 }}>
+                        Evidence Source: {source}
+                      </Typography>
+                    )}
+                    {timestamp && (
+                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.textMuted, mt: 0.2 }}>
+                        Timestamp: {fmtDateTime(timestamp)}
+                      </Typography>
+                    )}
+                    {evidenceRef && (
+                      <Typography variant="caption" sx={{ display: 'block', fontFamily: 'monospace', fontSize: '0.62rem', color: colors.textMuted, mt: 0.2 }}>
+                        Evidence Ref: {evidenceRef}
+                      </Typography>
+                    )}
+                    {revokedAt && (
+                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.error.light, mt: 0.2 }}>
+                        Revoked At: {fmtDateTime(revokedAt)}
+                      </Typography>
+                    )}
+                  </Box>
+                );
+              })}
+            </GlassCard>
+          )}
         </Grid>
 
         {/* Right Side Timeline & AI Chat */}

@@ -922,16 +922,8 @@ class MessageHandler:
             if not final_reply_text:
                 final_reply_text = CustomerResponseValidator.get_safe_fallback(intent_path="", user_question=message)
 
-            # Stale response check: If a newer message has arrived from this user, suppress old reply
-            from app.api.webhooks import get_user_queue_manager
-            queue_mgr = get_user_queue_manager()
-            if not queue_mgr.is_latest_request(phone, request_id):
-                logger.warning(
-                    f"[{request_id}] STALE_RESPONSE_SUPPRESSED | phone={phone} | "
-                    f"newer message has superseded this generation | action=drop"
-                )
-                return
-
+            # Every distinct inbound WAMID is processed sequentially by UserMessageQueueManager
+            # and receives its own context-aware RAG reply (dedup happens strictly by WAMID).
             from app.services.outbound_queue import get_outbound_queue, QueuePriority
             queue = get_outbound_queue()
             

@@ -251,7 +251,6 @@ async def record_lead_permissions(
     consent_block = dict(existing_data.get("consent")) if isinstance(existing_data.get("consent"), dict) else {}
     recorded_channels = {}
     preserved_revocations = []
-    blocked_by_opt_out = []
 
     for ch, p_val in validated.items():
         if p_val is None:
@@ -283,8 +282,6 @@ async def record_lead_permissions(
             or (ch == "email" and getattr(lead, "email_opted_out", False))
             or (ch == "whatsapp" and getattr(lead, "whatsapp_opted_out", False))
         )
-        if p_val["granted"] and is_ch_opted_out:
-            blocked_by_opt_out.append(ch)
         effective_grant = bool(p_val["granted"] and not is_ch_opted_out)
         effective_rev = rev_dt if not effective_grant else None
         if not effective_grant and effective_rev is None:
@@ -322,7 +319,6 @@ async def record_lead_permissions(
             "scope": p_val["scope"],
             "evidence_ref": p_val["evidence_ref"],
             "recorded_by": p_val["recorded_by"],
-            **({"evidence_notes": p_val["evidence_notes"]} if p_val.get("evidence_notes") else {}),
             **({"revoked_at": effective_rev.isoformat()} if effective_rev else {}),
         }
 
@@ -334,13 +330,12 @@ async def record_lead_permissions(
         db.commit()
         db.refresh(lead)
 
-    # Automatically schedule any newly granted, eligible channel only when auto_schedule=True
-    # (the manual UI sets auto_schedule=False and uses explicit eligibility reevaluation instead).
+    # Automatically schedule any newly granted, eligible channel (respects OUTBOUND_AUTOMATION_ENABLED)
     req_id = f"perm_{uuid.uuid4().hex[:10]}"
     queued = {"email_scheduled": False, "whatsapp_scheduled": False}
     from app.config import settings
     from app.services.onboarding_workflow import WorkflowStage
-    if payload.auto_schedule and getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False) and not OnboardingWorkflow.is_closed_or_handoff(lead):
+    if getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False) and not OnboardingWorkflow.is_closed_or_handoff(lead):
         if "email" in recorded_channels and validated["email"] and validated["email"]["granted"]:
             if lead.email and validate_email(lead.email) and not OnboardingWorkflow._has_existing_email_send_or_queue(db, lead):
                 from app.services.email_pacing_scheduler import get_email_pacing_scheduler
@@ -378,42 +373,9 @@ async def record_lead_permissions(
         "lead_id": lead.id,
         "recorded_channels": recorded_channels,
         "preserved_revocations": preserved_revocations,
-        "blocked_by_opt_out": blocked_by_opt_out,
-        "auto_schedule": bool(payload.auto_schedule),
         "queued": queued,
         "consent_summary": ConsentService.get_lead_consent_summary(db, lead),
     }
-
-
-@router.post(
-    "/{lead_id}/eligibility/reevaluate",
-    summary="Explicitly Reevaluate Lead Channel Eligibility (Auditable, No Auto-Send)",
-)
-async def reevaluate_lead_eligibility(
-    lead_id: int,
-    payload: Optional[schemas.LeadEligibilityReevaluateRequest] = None,
-    db: Session = Depends(get_db),
-):
-    """
-    POST /leads/{lead_id}/eligibility/reevaluate
-
-    Performs an explicit, auditable reevaluation of email and WhatsApp outreach
-    eligibility after consent evidence is recorded. Writes an AuditLog entry
-    (`ELIGIBILITY_REEVALUATED`) and NEVER automatically sends, resends, queues,
-    or duplicates previously suppressed messages.
-    """
-    from app.services.consent_service import ConsentService
-
-    lead = crud.get_lead(db, lead_id)
-    if not lead:
-        raise HTTPException(status_code=404, detail="Lead not found")
-
-    return ConsentService.reevaluate_lead_eligibility(
-        db,
-        lead,
-        requested_by=payload.requested_by if payload else None,
-        reason=payload.reason if payload else None,
-    )
 
 
 @router.get("/{lead_id}", response_model=schemas.LeadResponse)

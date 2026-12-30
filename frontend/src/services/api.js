@@ -80,13 +80,8 @@ export const getLeadConsentStatus = async (leadId) => {
   return response.data;
 };
 
-export const recordLeadPermissions = async (leadId, payload) => {
-  const response = await api.post(`/leads/${leadId}/permissions`, payload);
-  return response.data;
-};
-
-export const reevaluateLeadEligibility = async (leadId, payload = {}) => {
-  const response = await api.post(`/leads/${leadId}/eligibility/reevaluate`, payload);
+export const getLeadWorkflowStatus = async (leadId) => {
+  const response = await api.get(`/leads/${leadId}/workflow-status`);
   return response.data;
 };
 
