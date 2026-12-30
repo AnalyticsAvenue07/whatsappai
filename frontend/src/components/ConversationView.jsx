@@ -30,7 +30,7 @@ import DialogTitle from '@mui/material/DialogTitle';
 import DialogContent from '@mui/material/DialogContent';
 import DialogActions from '@mui/material/DialogActions';
 import Tooltip from '@mui/material/Tooltip';
-import { getLead, getLeadTimeline, getLeadConsentStatus, getLeadWorkflowStatus, generateAIResponse, sendWhatsAppMessage, updateLeadStatus, resendGreeting } from '../services/api';
+import { getLead, getLeadTimeline, getLeadConsentStatus, getLeadWorkflowStatus, recordLeadPermissions, generateAIResponse, sendWhatsAppMessage, updateLeadStatus, resendGreeting } from '../services/api';
 import { websocketService } from '../services/websocket';
 import toast from 'react-hot-toast';
 import { colors } from '../theme/colors';
@@ -1334,6 +1334,19 @@ function ConversationViewContent() {
   const [sending, setSending] = useState(false);
   const [selectedItem, setSelectedItem] = useState(null);
   const [resendingGreeting, setResendingGreeting] = useState(false);
+  const [permDialogOpen, setPermDialogOpen] = useState(false);
+  const [permChannel, setPermChannel] = useState('email');
+  const [permSaving, setPermSaving] = useState(false);
+  const [permError, setPermError] = useState('');
+  const [permForm, setPermForm] = useState({
+    selection: '',
+    source: '',
+    timestamp: '',
+    evidence_ref: '',
+    permission_text: '',
+    evidence_notes: '',
+    recorded_by: '',
+  });
   const bottomRef = useRef(null);
 
   useEffect(() => {
@@ -1368,6 +1381,7 @@ function ConversationViewContent() {
         ) {
           loadLead();
           loadTimeline();
+          loadConsentStatus();
           loadWorkflowStatus();
         }
       });
@@ -1477,6 +1491,69 @@ function ConversationViewContent() {
       toast.error('Greeting resend failed: ' + (err.response?.data?.detail || err.message), { id: 'resend_greeting' });
     } finally {
       setResendingGreeting(false);
+    }
+  }
+
+  function openPermissionImportDialog(channel = 'email') {
+    setPermChannel(channel);
+    setPermError('');
+    setPermForm({
+      selection: '',
+      source: '',
+      timestamp: '',
+      evidence_ref: '',
+      permission_text: '',
+      evidence_notes: '',
+      recorded_by: '',
+    });
+    setPermDialogOpen(true);
+  }
+
+  async function handleImportPermission() {
+    setPermError('');
+    if (!permForm.selection) {
+      setPermError('Select an explicit decision (Yes / No) from the genuine source record.');
+      return;
+    }
+    if (!permForm.source.trim() || !permForm.timestamp.trim() || !permForm.evidence_ref.trim() || permForm.permission_text.trim().length < 5) {
+      setPermError('Source, ISO-8601 timestamp, verifiable evidence ref, and permission wording (min 5 chars) are all required.');
+      return;
+    }
+    const isoCandidate = permForm.timestamp.trim();
+    const parsedTs = new Date(isoCandidate);
+    if (isNaN(parsedTs.getTime())) {
+      setPermError('Timestamp must be a valid ISO-8601 UTC/timezone-aware timestamp (e.g. 2026-12-30T05:00:00Z).');
+      return;
+    }
+    const payloadKey = permChannel === 'whatsapp' ? 'whatsapp_permission' : 'email_permission';
+    const payload = {
+      [payloadKey]: {
+        selection: permForm.selection === 'granted' ? 'Yes, I agree' : 'No',
+        source: permForm.source.trim(),
+        timestamp: parsedTs.toISOString(),
+        scope: permChannel === 'whatsapp' ? 'marketing_whatsapp' : 'marketing_email',
+        evidence_ref: permForm.evidence_ref.trim(),
+        permission_text: permForm.permission_text.trim(),
+        evidence_notes: permForm.evidence_notes.trim() || undefined,
+        recorded_by: permForm.recorded_by.trim() || 'manual_operator',
+      },
+    };
+    setPermSaving(true);
+    try {
+      const res = await recordLeadPermissions(lead?.id || leadId, payload);
+      const blocked = Array.isArray(res?.blocked_by_opt_out) && res.blocked_by_opt_out.includes(permChannel);
+      if (blocked) {
+        toast.error(`Opt-out active for ${permChannel}; grant was blocked and no message was scheduled.`);
+      } else {
+        toast.success(`Verified ${permChannel} permission evidence imported.`);
+      }
+      setPermDialogOpen(false);
+      await Promise.all([loadLead(), loadTimeline(), loadConsentStatus(), loadWorkflowStatus()]);
+    } catch (err) {
+      const detail = err?.response?.data?.detail || err?.message || 'Failed to import permission evidence.';
+      setPermError(typeof detail === 'string' ? detail : JSON.stringify(detail));
+    } finally {
+      setPermSaving(false);
     }
   }
 
@@ -1724,9 +1801,21 @@ function ConversationViewContent() {
           {/* Source-Aware Channel Eligibility & Permission Evidence (Read-Only) */}
           {consentStatus && (
             <GlassCard sx={{ mt: 3 }} data-testid="channel-eligibility-summary">
-              <Typography variant="caption" sx={{ fontWeight: 800, color: colors.textMuted, letterSpacing: '0.08em', textTransform: 'uppercase', mb: 1.5, display: 'block' }}>
-                CHANNEL ELIGIBILITY & EVIDENCE
-              </Typography>
+              <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 1.5, gap: 1 }}>
+                <Typography variant="caption" sx={{ fontWeight: 800, color: colors.textMuted, letterSpacing: '0.08em', textTransform: 'uppercase', display: 'block' }}>
+                  CHANNEL ELIGIBILITY & EVIDENCE
+                </Typography>
+                {!lead?.historical_import && (
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    onClick={() => openPermissionImportDialog(consentStatus?.email?.granted ? 'whatsapp' : 'email')}
+                    sx={{ height: 22, fontSize: '0.62rem', fontWeight: 700, px: 1, borderColor: colors.borderGlow, color: colors.primary.light, textTransform: 'none' }}
+                  >
+                    Import Evidence
+                  </Button>
+                )}
+              </Box>
               {['email', 'whatsapp'].map((ch) => {
                 const info = consentStatus[ch] || {};
                 const granted = Boolean(info.granted);
@@ -1740,6 +1829,7 @@ function ConversationViewContent() {
                 const source = info.consent_source || evMeta.source;
                 const timestamp = info.consent_timestamp || evMeta.timestamp;
                 const evidenceRef = info.evidence_ref || evMeta.evidence_ref;
+                const evidenceNotes = info.evidence_notes || evMeta.evidence_notes;
                 const revokedAt = info.revoked_at || evMeta.revoked_at;
                 return (
                   <Box key={ch} sx={{ mb: 1.2, p: 1, borderRadius: 1.5, bgcolor: 'rgba(255,255,255,0.03)', border: `1px solid ${colors.borderGlow}` }}>
@@ -1791,6 +1881,11 @@ function ConversationViewContent() {
                     {evidenceRef && (
                       <Typography variant="caption" sx={{ display: 'block', fontFamily: 'monospace', fontSize: '0.62rem', color: colors.textMuted, mt: 0.2 }}>
                         Evidence Ref: {evidenceRef}
+                      </Typography>
+                    )}
+                    {evidenceNotes && (
+                      <Typography variant="caption" sx={{ display: 'block', fontSize: '0.62rem', color: colors.textSecondary, mt: 0.2 }}>
+                        Notes: {evidenceNotes}
                       </Typography>
                     )}
                     {revokedAt && (
@@ -1874,6 +1969,92 @@ function ConversationViewContent() {
         resending={resendingGreeting}
         onCooldownExpired={loadLead}
       />
+
+      {/* Operational Verified Permission Evidence Import Dialog */}
+      <Dialog open={permDialogOpen} onClose={() => !permSaving && setPermDialogOpen(false)} maxWidth="sm" fullWidth>
+        <DialogTitle sx={{ fontWeight: 800 }}>Import Verified Permission Evidence</DialogTitle>
+        <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 1.5, pt: 1 }}>
+          <Typography variant="caption" sx={{ color: colors.textSecondary, lineHeight: 1.5 }}>
+            Record genuine, documented opt-in or denial evidence from the lead capture source. Active opt-outs and newer revocations are always enforced. Never infer or fabricate permission.
+          </Typography>
+          {permError && (
+            <Typography variant="caption" sx={{ color: colors.error.main, fontWeight: 700 }}>
+              {permError}
+            </Typography>
+          )}
+          <Select
+            size="small"
+            value={permChannel}
+            onChange={(e) => setPermChannel(e.target.value)}
+            fullWidth
+          >
+            <MenuItem value="email">Email Channel (marketing_email)</MenuItem>
+            <MenuItem value="whatsapp">WhatsApp Channel (marketing_whatsapp)</MenuItem>
+          </Select>
+          <Select
+            size="small"
+            displayEmpty
+            value={permForm.selection}
+            onChange={(e) => setPermForm({ ...permForm, selection: e.target.value })}
+            fullWidth
+          >
+            <MenuItem value="">Select documented decision...</MenuItem>
+            <MenuItem value="granted">Explicit Opt-In (Yes, I agree)</MenuItem>
+            <MenuItem value="denied">Explicit Denial (No)</MenuItem>
+          </Select>
+          <TextField
+            size="small"
+            label="Capture Source (e.g. web_consent_portal, facebook_lead_form:123)"
+            value={permForm.source}
+            onChange={(e) => setPermForm({ ...permForm, source: e.target.value })}
+            fullWidth
+          />
+          <TextField
+            size="small"
+            label="Permission Timestamp (ISO-8601, e.g. 2026-12-30T05:00:00Z)"
+            value={permForm.timestamp}
+            onChange={(e) => setPermForm({ ...permForm, timestamp: e.target.value })}
+            fullWidth
+          />
+          <TextField
+            size="small"
+            label="Verifiable Evidence Reference (form/ticket/recording ID)"
+            value={permForm.evidence_ref}
+            onChange={(e) => setPermForm({ ...permForm, evidence_ref: e.target.value })}
+            fullWidth
+          />
+          <TextField
+            size="small"
+            multiline
+            rows={2}
+            label="Exact Permission Wording Shown to Lead"
+            value={permForm.permission_text}
+            onChange={(e) => setPermForm({ ...permForm, permission_text: e.target.value })}
+            fullWidth
+          />
+          <TextField
+            size="small"
+            label="Operator Notes (optional)"
+            value={permForm.evidence_notes}
+            onChange={(e) => setPermForm({ ...permForm, evidence_notes: e.target.value })}
+            fullWidth
+          />
+          <TextField
+            size="small"
+            label="Recorded By (optional)"
+            value={permForm.recorded_by}
+            onChange={(e) => setPermForm({ ...permForm, recorded_by: e.target.value })}
+            placeholder="manual_operator"
+            fullWidth
+          />
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setPermDialogOpen(false)} disabled={permSaving}>Cancel</Button>
+          <Button variant="contained" onClick={handleImportPermission} disabled={permSaving}>
+            {permSaving ? 'Importing...' : 'Submit Evidence'}
+          </Button>
+        </DialogActions>
+      </Dialog>
     </Box>
   );
 }

@@ -28,6 +28,7 @@ class ChannelPermissionInput(BaseModel):
     timestamp: Optional[str] = None             # ISO-8601 UTC/tz-aware timestamp of permission
     scope: Optional[str] = None                 # e.g. marketing_email | marketing_whatsapp
     evidence_ref: Optional[str] = None          # Reference ID/URL/artifact proving permission
+    evidence_notes: Optional[str] = None        # Optional factual operator notes supporting the evidence
     recorded_by: Optional[str] = None           # Operator/system recording the evidence
     revoked_at: Optional[str] = None            # Optional ISO-8601 revocation timestamp
 

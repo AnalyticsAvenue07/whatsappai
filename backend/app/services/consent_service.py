@@ -478,6 +478,23 @@ class ConsentService:
             elif isinstance(ex_blk, list) and not in_blk:
                 merged[block_key] = ex_blk
 
+        # Preserve nested fields.custom_fields when incoming partial updates omit it
+        if isinstance(existing_fields, dict) and "custom_fields" in existing_fields:
+            ex_fcf = existing_fields.get("custom_fields")
+            merged_fields = dict(merged.get("fields")) if isinstance(merged.get("fields"), dict) else {}
+            in_fcf = merged_fields.get("custom_fields")
+            if isinstance(ex_fcf, dict):
+                merged_fcf = dict(in_fcf) if isinstance(in_fcf, dict) else {}
+                for k in consent_top_keys:
+                    if k in ex_fcf and (k not in merged_fcf or merged_fcf.get(k) is None):
+                        merged_fcf[k] = ex_fcf[k]
+                if merged_fcf:
+                    merged_fields["custom_fields"] = merged_fcf
+                    merged["fields"] = merged_fields
+            elif isinstance(ex_fcf, list) and not in_fcf:
+                merged_fields["custom_fields"] = ex_fcf
+                merged["fields"] = merged_fields
+
         return merged
 
     _DISALLOWED_FABRICATED_MARKERS = frozenset({
@@ -547,6 +564,7 @@ class ConsentService:
         ts_iso = _parse_optional_timestamp(ts_raw)
         scope = str(raw.get("scope") or "").strip()
         ev_ref = str(raw.get("evidence_ref") or raw.get("evidence_reference") or "").strip()
+        ev_notes = str(raw.get("evidence_notes") or "").strip() or None
         recorded_by = str(raw.get("recorded_by") or "manual_admin").strip() or "manual_admin"
         rev_raw = raw.get("revoked_at")
         rev_iso = _parse_optional_timestamp(rev_raw) if rev_raw is not None and str(rev_raw).strip() != "" else None
@@ -602,6 +620,7 @@ class ConsentService:
             "timestamp": ts_iso,
             "scope": scope or f"marketing_{norm_ch}",
             "evidence_ref": ev_ref or None,
+            "evidence_notes": ev_notes,
             "recorded_by": recorded_by,
             "revoked_at": rev_iso,
         }
@@ -705,6 +724,12 @@ class ConsentService:
                 if isinstance(getattr(lead, "permission_evidence", None), dict)
                 else {}
             )
+            data_consent_ch = (
+                ((getattr(lead, "data", None) or {}).get("consent") or {}).get(channel, {})
+                if isinstance(getattr(lead, "data", None), dict)
+                and isinstance((getattr(lead, "data", None) or {}).get("consent"), dict)
+                else {}
+            )
             return {
                 "channel": channel,
                 "granted": bool(ev.granted),
@@ -728,6 +753,11 @@ class ConsentService:
                 ),
                 "revoked_at": revoked_at_iso or pe_ch.get("revoked_at"),
                 "evidence_ref": ev.evidence_ref or pe_ch.get("evidence_ref"),
+                "evidence_notes": (
+                    data_consent_ch.get("evidence_notes")
+                    if isinstance(data_consent_ch, dict)
+                    else None
+                ) or pe_ch.get("evidence_notes"),
                 "classification": pe_ch.get("classification"),
                 "recorded_by": rec.recorded_by if rec else None,
             }
@@ -806,16 +836,23 @@ class ConsentService:
         form_data = raw.get("form_data") if isinstance(raw.get("form_data"), dict) else {}
         meta_block = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
         fb_block = raw.get("facebook") if isinstance(raw.get("facebook"), dict) else {}
+        containers = (fields, custom_fields, form_data, meta_block, fb_block, raw)
         nested = raw.get("consent", {}) if isinstance(raw.get("consent"), dict) else {}
         recorded: Dict[str, Any] = {}
 
+        def _first_val(*keys: str) -> Any:
+            for c in containers:
+                if not isinstance(c, dict):
+                    continue
+                for k in keys:
+                    v = c.get(k)
+                    if v is not None and (not isinstance(v, str) or v.strip() != ""):
+                        return v
+            return None
+
         # Honor explicit TeleCRM opt-out booleans (never infer consent from their absence)
-        explicit_global_optout = _parse_bool_consent(
-            fields.get("opted_out") if fields.get("opted_out") is not None else raw.get("opted_out")
-        )
-        explicit_mkt_optout = _parse_bool_consent(
-            fields.get("marketing_opted_out") if fields.get("marketing_opted_out") is not None else raw.get("marketing_opted_out")
-        )
+        explicit_global_optout = _parse_bool_consent(_first_val("opted_out"))
+        explicit_mkt_optout = _parse_bool_consent(_first_val("marketing_opted_out"))
         if explicit_global_optout is True:
             if not getattr(lead, "opted_out", False):
                 cls.record_opt_out(db, lead.id, opt_out_type="all", reason="telecrm_opted_out_flag")
@@ -825,9 +862,7 @@ class ConsentService:
                 cls.record_opt_out(db, lead.id, opt_out_type="marketing", reason="telecrm_marketing_opted_out_flag")
             recorded["marketing_opted_out"] = True
 
-        consented_channels = fields.get("consented_channels")
-        if consented_channels is None:
-            consented_channels = raw.get("consented_channels")
+        consented_channels = _first_val("consented_channels")
 
         for channel in ("whatsapp", "email"):
             existing = (
@@ -974,27 +1009,11 @@ class ConsentService:
             ch_aliases = [channel] + (["wa"] if channel == "whatsapp" else [])
 
             if src_raw is None:
-                for pfx in ch_aliases:
-                    src_raw = fields.get(f"{pfx}_consent_source") or raw.get(f"{pfx}_consent_source")
-                    if src_raw is not None and str(src_raw).strip():
-                        break
+                src_raw = _first_val(*(f"{pfx}_consent_source" for pfx in ch_aliases))
                 if src_raw is None or not str(src_raw).strip():
-                    src_raw = (
-                        fields.get("consent_source")
-                        or raw.get("consent_source")
-                        or fields.get("opt_in_source")
-                        or raw.get("opt_in_source")
-                    )
+                    src_raw = _first_val("consent_source", "opt_in_source")
                 if src_raw is None or not str(src_raw).strip():
-                    fb_fid = None
-                    for _c in (fields, custom_fields, form_data, meta_block, fb_block, raw):
-                        if isinstance(_c, dict):
-                            for _fk in ("fb_form_id", "facebook_form_id", "meta_form_id", "leadgen_form_id", "form_id"):
-                                if _c.get(_fk) and str(_c.get(_fk)).strip():
-                                    fb_fid = _c.get(_fk)
-                                    break
-                        if fb_fid:
-                            break
+                    fb_fid = _first_val("fb_form_id", "facebook_form_id", "meta_form_id", "leadgen_form_id", "form_id")
                     if fb_fid and str(fb_fid).strip():
                         from app.utils.comm_utils import normalize_lead_source
                         if normalize_lead_source(getattr(lead, "source", None), raw) in ("FACEBOOK", "INSTAGRAM"):
@@ -1002,71 +1021,43 @@ class ConsentService:
             src_val = str(src_raw).strip() if src_raw is not None and str(src_raw).strip() else None
 
             if ts_raw is None:
-                for pfx in ch_aliases:
-                    ts_raw = (
-                        fields.get(f"{pfx}_consent_timestamp")
-                        or fields.get(f"{pfx}_consent_at")
-                        or raw.get(f"{pfx}_consent_timestamp")
-                        or raw.get(f"{pfx}_consent_at")
-                    )
-                    if ts_raw is not None and str(ts_raw).strip() != "":
-                        break
+                ts_raw = _first_val(
+                    *(f"{pfx}_consent_timestamp" for pfx in ch_aliases),
+                    *(f"{pfx}_consent_at" for pfx in ch_aliases),
+                )
                 if ts_raw is None or str(ts_raw).strip() == "":
-                    ts_raw = (
-                        fields.get("consent_timestamp")
-                        or fields.get("consent_at")
-                        or fields.get("opt_in_timestamp")
-                        or fields.get("consent_given_at")
-                        or fields.get("leadgen_created_time")
-                        or fields.get("form_submitted_at")
-                        or fields.get("source_timestamp")
-                        or raw.get("consent_timestamp")
-                        or raw.get("consent_at")
-                        or raw.get("opt_in_timestamp")
-                        or raw.get("consent_given_at")
-                        or raw.get("leadgen_created_time")
-                        or raw.get("form_submitted_at")
-                        or raw.get("source_timestamp")
+                    ts_raw = _first_val(
+                        "consent_timestamp",
+                        "consent_at",
+                        "opt_in_timestamp",
+                        "consent_given_at",
+                        "leadgen_created_time",
+                        "form_submitted_at",
+                        "source_timestamp",
                     )
             ts_iso = _parse_optional_timestamp(ts_raw)
 
             if rev_raw is None:
-                for pfx in ch_aliases:
-                    rev_raw = fields.get(f"{pfx}_revoked_at") or raw.get(f"{pfx}_revoked_at")
-                    if rev_raw is not None and str(rev_raw).strip() != "":
-                        break
+                rev_raw = _first_val(*(f"{pfx}_revoked_at" for pfx in ch_aliases))
                 if rev_raw is None or str(rev_raw).strip() == "":
-                    rev_raw = fields.get("revoked_at") or raw.get("revoked_at")
+                    rev_raw = _first_val("revoked_at")
             rev_iso = _parse_optional_timestamp(rev_raw)
 
             if ev_raw is None:
-                for pfx in ch_aliases:
-                    ev_raw = (
-                        fields.get(f"{pfx}_consent_evidence_reference")
-                        or fields.get(f"{pfx}_consent_evidence_ref")
-                        or fields.get(f"{pfx}_consent_evidence")
-                        or fields.get(f"{pfx}_evidence_reference")
-                        or fields.get(f"{pfx}_evidence_ref")
-                        or raw.get(f"{pfx}_consent_evidence_reference")
-                        or raw.get(f"{pfx}_consent_evidence_ref")
-                        or raw.get(f"{pfx}_consent_evidence")
-                        or raw.get(f"{pfx}_evidence_reference")
-                        or raw.get(f"{pfx}_evidence_ref")
-                    )
-                    if ev_raw is not None and str(ev_raw).strip():
-                        break
+                ev_raw = _first_val(
+                    *(f"{pfx}_consent_evidence_reference" for pfx in ch_aliases),
+                    *(f"{pfx}_consent_evidence_ref" for pfx in ch_aliases),
+                    *(f"{pfx}_consent_evidence" for pfx in ch_aliases),
+                    *(f"{pfx}_evidence_reference" for pfx in ch_aliases),
+                    *(f"{pfx}_evidence_ref" for pfx in ch_aliases),
+                )
                 if ev_raw is None or not str(ev_raw).strip():
-                    ev_raw = (
-                        fields.get("consent_evidence_reference")
-                        or fields.get("consent_evidence_ref")
-                        or fields.get("consent_evidence")
-                        or fields.get("evidence_reference")
-                        or fields.get("evidence_ref")
-                        or raw.get("consent_evidence_reference")
-                        or raw.get("consent_evidence_ref")
-                        or raw.get("consent_evidence")
-                        or raw.get("evidence_reference")
-                        or raw.get("evidence_ref")
+                    ev_raw = _first_val(
+                        "consent_evidence_reference",
+                        "consent_evidence_ref",
+                        "consent_evidence",
+                        "evidence_reference",
+                        "evidence_ref",
                     )
             ev_val = str(ev_raw).strip() if ev_raw is not None and str(ev_raw).strip() else None
 

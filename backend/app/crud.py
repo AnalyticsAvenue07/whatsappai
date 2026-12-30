@@ -34,6 +34,7 @@ def create_lead(db: Session, lead: schemas.LeadCreate):
                     "scope": p_val["scope"],
                     "evidence_ref": p_val["evidence_ref"],
                     "recorded_by": p_val["recorded_by"],
+                    **({"evidence_notes": p_val["evidence_notes"]} if p_val.get("evidence_notes") else {}),
                     **({"revoked_at": p_val["revoked_at"]} if p_val.get("revoked_at") else {}),
                 }
         data_payload["consent"] = consent_block

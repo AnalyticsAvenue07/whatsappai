@@ -250,7 +250,9 @@ async def record_lead_permissions(
     existing_data = dict(lead.data) if isinstance(lead.data, dict) else {}
     consent_block = dict(existing_data.get("consent")) if isinstance(existing_data.get("consent"), dict) else {}
     recorded_channels = {}
+    effective_grants = {}
     preserved_revocations = []
+    blocked_by_opt_out = []
 
     for ch, p_val in validated.items():
         if p_val is None:
@@ -282,7 +284,10 @@ async def record_lead_permissions(
             or (ch == "email" and getattr(lead, "email_opted_out", False))
             or (ch == "whatsapp" and getattr(lead, "whatsapp_opted_out", False))
         )
+        if p_val["granted"] and is_ch_opted_out:
+            blocked_by_opt_out.append(ch)
         effective_grant = bool(p_val["granted"] and not is_ch_opted_out)
+        effective_grants[ch] = effective_grant
         effective_rev = rev_dt if not effective_grant else None
         if not effective_grant and effective_rev is None:
             effective_rev = ts_dt
@@ -319,6 +324,7 @@ async def record_lead_permissions(
             "scope": p_val["scope"],
             "evidence_ref": p_val["evidence_ref"],
             "recorded_by": p_val["recorded_by"],
+            **({"evidence_notes": p_val["evidence_notes"]} if p_val.get("evidence_notes") else {}),
             **({"revoked_at": effective_rev.isoformat()} if effective_rev else {}),
         }
 
@@ -336,7 +342,7 @@ async def record_lead_permissions(
     from app.config import settings
     from app.services.onboarding_workflow import WorkflowStage
     if getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False) and not OnboardingWorkflow.is_closed_or_handoff(lead):
-        if "email" in recorded_channels and validated["email"] and validated["email"]["granted"]:
+        if "email" in recorded_channels and effective_grants.get("email"):
             if lead.email and validate_email(lead.email) and not OnboardingWorkflow._has_existing_email_send_or_queue(db, lead):
                 from app.services.email_pacing_scheduler import get_email_pacing_scheduler
                 ep = get_email_pacing_scheduler().enqueue_lead(lead.id, req_id)
@@ -353,7 +359,7 @@ async def record_lead_permissions(
                         request_id=req_id,
                     )
                     db.commit()
-        if "whatsapp" in recorded_channels and validated["whatsapp"] and validated["whatsapp"]["granted"]:
+        if "whatsapp" in recorded_channels and effective_grants.get("whatsapp"):
             wa_res = OnboardingWorkflow.schedule_welcome_whatsapp_for_lead(
                 db, lead, request_id=req_id, trigger_source="explicit_permission_recorded", advance_stage=False
             )
@@ -373,6 +379,7 @@ async def record_lead_permissions(
         "lead_id": lead.id,
         "recorded_channels": recorded_channels,
         "preserved_revocations": preserved_revocations,
+        "blocked_by_opt_out": blocked_by_opt_out,
         "queued": queued,
         "consent_summary": ConsentService.get_lead_consent_summary(db, lead),
     }

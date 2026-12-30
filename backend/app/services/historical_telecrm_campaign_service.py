@@ -549,84 +549,83 @@ class HistoricalTeleCRMCampaignService:
         ):
             raw_data = raw_data["raw_payload"]
         fields = raw_data.get("fields", {}) if isinstance(raw_data.get("fields"), dict) else {}
+        custom_fields = fields.get("custom_fields") if isinstance(fields.get("custom_fields"), dict) else (
+            raw_data.get("custom_fields") if isinstance(raw_data.get("custom_fields"), dict) else {}
+        )
+        form_data = raw_data.get("form_data") if isinstance(raw_data.get("form_data"), dict) else {}
+        meta_block = raw_data.get("meta") if isinstance(raw_data.get("meta"), dict) else {}
+        fb_block = raw_data.get("facebook") if isinstance(raw_data.get("facebook"), dict) else {}
+        containers = (
+            ("fields", fields),
+            ("custom_fields", custom_fields),
+            ("form_data", form_data),
+            ("meta", meta_block),
+            ("facebook", fb_block),
+            ("data", raw_data),
+        )
         nested_consent = raw_data.get("consent", {}) if isinstance(raw_data.get("consent"), dict) else {}
+
+        def _first_in_containers(*keys: str) -> Any:
+            for _, c in containers:
+                if not isinstance(c, dict):
+                    continue
+                for k in keys:
+                    v = c.get(k)
+                    if v is not None and (not isinstance(v, str) or v.strip() != ""):
+                        return v
+            return None
 
         def _extract_meta(prefix: str) -> Tuple[Optional[str], Optional[str], Any]:
             aliases = [prefix] + (["wa"] if prefix == "whatsapp" else [])
-            src = None
-            for pfx in aliases:
-                src = (
-                    fields.get(f"{pfx}_consent_source")
-                    or raw_data.get(f"{pfx}_consent_source")
-                )
-                if src is not None and str(src).strip():
-                    break
+            src = _first_in_containers(*(f"{pfx}_consent_source" for pfx in aliases))
             if src is None or not str(src).strip():
-                src = (
-                    fields.get("consent_source")
-                    or raw_data.get("consent_source")
-                    or fields.get("opt_in_source")
-                    or raw_data.get("opt_in_source")
-                )
+                src = _first_in_containers("consent_source", "opt_in_source")
             if src is None or not str(src).strip():
-                fb_fid = None
-                for _c in (
-                    fields,
-                    raw_data.get("form_data") if isinstance(raw_data.get("form_data"), dict) else None,
-                    raw_data.get("meta") if isinstance(raw_data.get("meta"), dict) else None,
-                    raw_data.get("facebook") if isinstance(raw_data.get("facebook"), dict) else None,
-                    raw_data,
-                ):
-                    if isinstance(_c, dict):
-                        for _fk in ("fb_form_id", "facebook_form_id", "meta_form_id", "leadgen_form_id", "form_id"):
-                            if _c.get(_fk) and str(_c.get(_fk)).strip():
-                                fb_fid = _c.get(_fk)
-                                break
-                    if fb_fid:
-                        break
+                fb_fid = _first_in_containers("fb_form_id", "facebook_form_id", "meta_form_id", "leadgen_form_id", "form_id")
                 if fb_fid and str(fb_fid).strip():
                     from app.utils.comm_utils import normalize_lead_source
                     if normalize_lead_source(getattr(lead, "source", None), raw_data) in ("FACEBOOK", "INSTAGRAM"):
                         src = f"facebook_lead_form:{str(fb_fid).strip()}"
-            ts_raw = None
-            for pfx in aliases:
-                ts_raw = (
-                    fields.get(f"{pfx}_consent_timestamp")
-                    or fields.get(f"{pfx}_consent_at")
-                    or raw_data.get(f"{pfx}_consent_timestamp")
-                    or raw_data.get(f"{pfx}_consent_at")
-                )
-                if ts_raw is not None and str(ts_raw).strip() != "":
-                    break
+            ts_raw = _first_in_containers(
+                *(f"{pfx}_consent_timestamp" for pfx in aliases),
+                *(f"{pfx}_consent_at" for pfx in aliases),
+            )
             if ts_raw is None or str(ts_raw).strip() == "":
-                ts_raw = (
-                    fields.get("consent_timestamp")
-                    or fields.get("consent_at")
-                    or fields.get("opt_in_timestamp")
-                    or fields.get("consent_given_at")
-                    or fields.get("leadgen_created_time")
-                    or fields.get("form_submitted_at")
-                    or fields.get("source_timestamp")
-                    or raw_data.get("consent_timestamp")
-                    or raw_data.get("consent_at")
-                    or raw_data.get("opt_in_timestamp")
-                    or raw_data.get("consent_given_at")
-                    or raw_data.get("leadgen_created_time")
-                    or raw_data.get("form_submitted_at")
-                    or raw_data.get("source_timestamp")
+                ts_raw = _first_in_containers(
+                    "consent_timestamp",
+                    "consent_at",
+                    "opt_in_timestamp",
+                    "consent_given_at",
+                    "leadgen_created_time",
+                    "form_submitted_at",
+                    "source_timestamp",
                 )
             src_str = str(src).strip() if src is not None and str(src).strip() else None
             return src_str, _parse_optional_timestamp(ts_raw), ts_raw
 
+        def _extract_evidence_ref(prefix: str, default_ref: str) -> str:
+            aliases = [prefix] + (["wa"] if prefix == "whatsapp" else [])
+            ev_val = _first_in_containers(
+                *(f"{pfx}_consent_evidence_reference" for pfx in aliases),
+                *(f"{pfx}_consent_evidence_ref" for pfx in aliases),
+                *(f"{pfx}_consent_evidence" for pfx in aliases),
+                *(f"{pfx}_evidence_reference" for pfx in aliases),
+                *(f"{pfx}_evidence_ref" for pfx in aliases),
+                "consent_evidence_reference",
+                "consent_evidence_ref",
+                "consent_evidence",
+                "evidence_reference",
+                "evidence_ref",
+            )
+            if ev_val is not None and str(ev_val).strip():
+                return str(ev_val).strip()
+            return default_ref
+
         def _extract_revoked_at(prefix: str) -> Optional[str]:
             aliases = [prefix] + (["wa"] if prefix == "whatsapp" else [])
-            rev_val = None
-            for pfx in aliases:
-                rev_val = fields.get(f"{pfx}_revoked_at") or raw_data.get(f"{pfx}_revoked_at")
-                if rev_val is not None and str(rev_val).strip() != "":
-                    break
+            rev_val = _first_in_containers(*(f"{pfx}_revoked_at" for pfx in aliases))
             if rev_val is None or str(rev_val).strip() == "":
-                rev_val = fields.get("revoked_at") or raw_data.get("revoked_at")
+                rev_val = _first_in_containers("revoked_at")
             return _parse_optional_timestamp(rev_val)
 
         def _validate_data_grant(
@@ -729,7 +728,9 @@ class HistoricalTeleCRMCampaignService:
                 observed_parsed.append(_parse_bool_consent(raw_cn) if raw_cn is not None else None)
             else:
                 observed_parsed.append(_parse_bool_consent(cn_val))
-        for container in (fields, raw_data):
+        for _, container in containers:
+            if not isinstance(container, dict):
+                continue
             for key in channel_keys:
                 if key in container and container[key] is not None:
                     observed_parsed.append(_parse_bool_consent(container[key]))
@@ -865,12 +866,15 @@ class HistoricalTeleCRMCampaignService:
                 "WhatsApp Permission",
             )
         )
-        for container_name, container in (("fields", fields), ("data", raw_data)):
+        for container_name, container in containers:
+            if not isinstance(container, dict):
+                continue
             for key in channel_keys:
                 if key in container and container[key] is not None:
                     parsed = _parse_bool_consent(container[key])
                     src, ts_iso, ts_raw = _extract_meta(channel)
                     rev_iso = _extract_revoked_at(channel)
+                    ev_ref = _extract_evidence_ref(channel, f"lead.data.{container_name}.{key}")
                     if rev_iso is not None:
                         return ConsentEvaluation(
                             channel=channel,
@@ -878,7 +882,7 @@ class HistoricalTeleCRMCampaignService:
                             granted=False,
                             consent_source=src,
                             consent_timestamp=rev_iso or ts_iso,
-                            evidence_ref=f"lead.data.{container_name}.{key}:revoked",
+                            evidence_ref=f"{ev_ref}:revoked",
                             exclusion_reason="CONSENT_REVOKED_OR_DENIED",
                         )
                     if parsed is False:
@@ -888,11 +892,11 @@ class HistoricalTeleCRMCampaignService:
                             granted=False,
                             consent_source=src,
                             consent_timestamp=ts_iso,
-                            evidence_ref=f"lead.data.{container_name}.{key}",
+                            evidence_ref=ev_ref,
                             exclusion_reason="CHANNEL_CONSENT_DENIED",
                         )
                     if parsed is True:
-                        return _validate_data_grant(src, ts_iso, ts_raw, f"lead.data.{container_name}.{key}")
+                        return _validate_data_grant(src, ts_iso, ts_raw, ev_ref)
 
         # 3b-ii. Explicit channel revocation timestamp even when grant key is absent
         flat_rev_iso = _extract_revoked_at(channel)
@@ -909,19 +913,20 @@ class HistoricalTeleCRMCampaignService:
             )
 
         # 3c. Explicit consented_channels list (must explicitly include this channel)
-        consented_channels = fields.get("consented_channels") or raw_data.get("consented_channels")
+        consented_channels = _first_in_containers("consented_channels")
         if isinstance(consented_channels, (list, tuple, set)):
             normalized_channels = {str(c).strip().lower() for c in consented_channels}
             src, ts_iso, ts_raw = _extract_meta(channel)
+            ev_ref = _extract_evidence_ref(channel, "lead.data.consented_channels")
             if channel in normalized_channels:
-                return _validate_data_grant(src, ts_iso, ts_raw, "lead.data.consented_channels")
+                return _validate_data_grant(src, ts_iso, ts_raw, ev_ref)
             return ConsentEvaluation(
                 channel=channel,
                 status="DENIED",
                 granted=False,
                 consent_source=src,
                 consent_timestamp=ts_iso,
-                evidence_ref="lead.data.consented_channels",
+                evidence_ref=ev_ref,
                 exclusion_reason="CHANNEL_NOT_IN_CONSENTED_CHANNELS",
             )
 
