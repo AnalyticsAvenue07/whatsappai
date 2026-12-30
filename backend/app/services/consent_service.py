@@ -423,6 +423,68 @@ class ConsentService:
     })
 
     @staticmethod
+    def _merge_channel_consent_entry(existing_entry: Any, incoming_entry: Any) -> Any:
+        """
+        Merge a per-channel `consent.<channel>` entry preserving provenance sub-fields
+        on partial affirmative updates, while letting explicit denials/revocations always win.
+        """
+        if incoming_entry is None:
+            return existing_entry
+        if not isinstance(existing_entry, dict) or not isinstance(incoming_entry, dict):
+            return incoming_entry
+        inc_rev = incoming_entry.get("revoked_at")
+        inc_raw = incoming_entry.get(
+            "granted",
+            incoming_entry.get("opt_in", incoming_entry.get("selection", incoming_entry.get("status"))),
+        )
+        inc_parsed = _parse_bool_consent(inc_raw) if inc_raw is not None else None
+        if inc_rev is not None or inc_parsed is False:
+            return dict(incoming_entry)
+        merged_entry = dict(existing_entry)
+        for k, v in incoming_entry.items():
+            if v is not None and (not isinstance(v, str) or v.strip() != ""):
+                merged_entry[k] = v
+        return merged_entry
+
+    @staticmethod
+    def _merge_nested_block(
+        existing_block: Any,
+        incoming_block: Any,
+        consent_keys: frozenset[str],
+    ) -> Any:
+        """Recursively preserve consent keys and nested sub-blocks on partial updates."""
+        if not isinstance(existing_block, dict):
+            return incoming_block
+        merged_blk = dict(incoming_block) if isinstance(incoming_block, dict) else {}
+        for k in consent_keys:
+            if k in existing_block and (k not in merged_blk or merged_blk.get(k) is None):
+                merged_blk[k] = existing_block[k]
+        # Preserve nested consent.<channel> dicts inside this block
+        ex_c = existing_block.get("consent")
+        in_c = merged_blk.get("consent")
+        if isinstance(ex_c, dict) and isinstance(in_c, dict):
+            merged_c = dict(in_c)
+            for ch in ("email", "whatsapp"):
+                if ch in ex_c:
+                    if ch not in merged_c or merged_c.get(ch) is None:
+                        merged_c[ch] = ex_c[ch]
+                    else:
+                        merged_c[ch] = ConsentService._merge_channel_consent_entry(ex_c[ch], merged_c[ch])
+            merged_blk["consent"] = merged_c
+        # Recursively preserve nested sub-blocks (custom_fields, form_data, meta, facebook)
+        for sub_key in ("custom_fields", "form_data", "meta", "facebook"):
+            if sub_key in existing_block:
+                ex_sub = existing_block.get(sub_key)
+                in_sub = merged_blk.get(sub_key)
+                if isinstance(ex_sub, dict):
+                    merged_sub = ConsentService._merge_nested_block(ex_sub, in_sub, consent_keys)
+                    if merged_sub:
+                        merged_blk[sub_key] = merged_sub
+                elif isinstance(ex_sub, list) and not in_sub:
+                    merged_blk[sub_key] = ex_sub
+        return merged_blk
+
+    @staticmethod
     def merge_preserving_consent_data(
         existing_data: Optional[Dict[str, Any]],
         incoming_data: Optional[Dict[str, Any]],
@@ -438,62 +500,52 @@ class ConsentService:
         if not isinstance(existing_data, dict):
             return dict(incoming_data)
 
-        merged = dict(incoming_data)
         consent_top_keys = ConsentService.CONSENT_METADATA_KEYS
 
+        # Unwrap webhook-style `raw_payload` wrapper dicts so prior nested fields/consent are never lost
+        effective_existing = existing_data
+        if isinstance(existing_data.get("raw_payload"), dict):
+            inner_existing = dict(existing_data["raw_payload"])
+            effective_existing = ConsentService._merge_nested_block(existing_data, inner_existing, consent_top_keys)
+            effective_existing.pop("raw_payload", None)
+
+        effective_incoming = incoming_data
+        if isinstance(incoming_data.get("raw_payload"), dict) and "fields" not in incoming_data:
+            inner_incoming = dict(incoming_data["raw_payload"])
+            effective_incoming = ConsentService._merge_nested_block(incoming_data, inner_incoming, consent_top_keys)
+            effective_incoming.pop("raw_payload", None)
+
+        merged = dict(effective_incoming)
+
         for k in consent_top_keys:
-            if k in existing_data and (k not in merged or merged.get(k) is None):
-                merged[k] = existing_data[k]
+            if k in effective_existing and (k not in merged or merged.get(k) is None):
+                merged[k] = effective_existing[k]
 
-        existing_fields = existing_data.get("fields")
-        incoming_fields = merged.get("fields")
-        if isinstance(existing_fields, dict):
-            merged_fields = dict(incoming_fields) if isinstance(incoming_fields, dict) else {}
-            for k in consent_top_keys:
-                if k in existing_fields and (k not in merged_fields or merged_fields.get(k) is None):
-                    merged_fields[k] = existing_fields[k]
-            if merged_fields:
-                merged["fields"] = merged_fields
-
-        existing_nested = existing_data.get("consent")
+        existing_nested = effective_existing.get("consent")
         incoming_nested = merged.get("consent")
         if isinstance(existing_nested, dict) and isinstance(incoming_nested, dict):
             merged_nested = dict(incoming_nested)
             for ch in ("email", "whatsapp"):
-                if ch in existing_nested and (ch not in merged_nested or merged_nested.get(ch) is None):
-                    merged_nested[ch] = existing_nested[ch]
+                if ch in existing_nested:
+                    if ch not in merged_nested or merged_nested.get(ch) is None:
+                        merged_nested[ch] = existing_nested[ch]
+                    else:
+                        merged_nested[ch] = ConsentService._merge_channel_consent_entry(
+                            existing_nested[ch], merged_nested[ch]
+                        )
             merged["consent"] = merged_nested
 
-        # Also preserve nested custom_fields/form_data/meta/facebook blocks on partial updates
-        for block_key in ("custom_fields", "form_data", "meta", "facebook"):
-            ex_blk = existing_data.get(block_key)
-            in_blk = merged.get(block_key)
-            if isinstance(ex_blk, dict):
-                merged_blk = dict(in_blk) if isinstance(in_blk, dict) else {}
-                for k in consent_top_keys:
-                    if k in ex_blk and (k not in merged_blk or merged_blk.get(k) is None):
-                        merged_blk[k] = ex_blk[k]
-                if merged_blk:
-                    merged[block_key] = merged_blk
-            elif isinstance(ex_blk, list) and not in_blk:
-                merged[block_key] = ex_blk
-
-        # Preserve nested fields.custom_fields when incoming partial updates omit it
-        if isinstance(existing_fields, dict) and "custom_fields" in existing_fields:
-            ex_fcf = existing_fields.get("custom_fields")
-            merged_fields = dict(merged.get("fields")) if isinstance(merged.get("fields"), dict) else {}
-            in_fcf = merged_fields.get("custom_fields")
-            if isinstance(ex_fcf, dict):
-                merged_fcf = dict(in_fcf) if isinstance(in_fcf, dict) else {}
-                for k in consent_top_keys:
-                    if k in ex_fcf and (k not in merged_fcf or merged_fcf.get(k) is None):
-                        merged_fcf[k] = ex_fcf[k]
-                if merged_fcf:
-                    merged_fields["custom_fields"] = merged_fcf
-                    merged["fields"] = merged_fields
-            elif isinstance(ex_fcf, list) and not in_fcf:
-                merged_fields["custom_fields"] = ex_fcf
-                merged["fields"] = merged_fields
+        # Recursively preserve nested fields/custom_fields/form_data/meta/facebook blocks on partial updates
+        for block_key in ("fields", "custom_fields", "form_data", "meta", "facebook"):
+            if block_key in effective_existing:
+                ex_blk = effective_existing.get(block_key)
+                in_blk = merged.get(block_key)
+                if isinstance(ex_blk, dict):
+                    merged_blk = ConsentService._merge_nested_block(ex_blk, in_blk, consent_top_keys)
+                    if merged_blk:
+                        merged[block_key] = merged_blk
+                elif isinstance(ex_blk, list) and not in_blk:
+                    merged[block_key] = ex_blk
 
         return merged
 
@@ -583,6 +635,10 @@ class ConsentService:
                 missing.append(f"scope (e.g. marketing_{norm_ch})")
             if cls._is_placeholder_value(ev_ref):
                 missing.append("evidence_ref (verifiable artifact/form/call/portal reference)")
+            else:
+                from app.utils.comm_utils import is_generated_fallback_evidence_ref
+                if is_generated_fallback_evidence_ref(ev_ref):
+                    missing.append("evidence_ref (generated fallback references are not accepted as proof)")
             if missing:
                 raise ValueError(
                     f"Incomplete or fabricated {norm_ch} permission evidence; missing/invalid: {', '.join(missing)}"
@@ -822,22 +878,16 @@ class ConsentService:
         if getattr(lead, "historical_import", False):
             return {}
 
-        raw = payload if isinstance(payload, dict) else (lead.data if isinstance(getattr(lead, "data", None), dict) else {})
-        if (
-            isinstance(raw.get("raw_payload"), dict)
-            and "fields" not in raw
-            and "consent" not in raw
-        ):
-            raw = raw["raw_payload"]
-        fields = raw.get("fields", {}) if isinstance(raw.get("fields"), dict) else {}
-        custom_fields = fields.get("custom_fields") if isinstance(fields.get("custom_fields"), dict) else (
-            raw.get("custom_fields") if isinstance(raw.get("custom_fields"), dict) else {}
+        from app.utils.comm_utils import (
+            collect_nested_consent_entries,
+            collect_payload_containers,
+            is_disallowed_consent_marker,
+            is_generated_fallback_evidence_ref,
         )
-        form_data = raw.get("form_data") if isinstance(raw.get("form_data"), dict) else {}
-        meta_block = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
-        fb_block = raw.get("facebook") if isinstance(raw.get("facebook"), dict) else {}
-        containers = (fields, custom_fields, form_data, meta_block, fb_block, raw)
-        nested = raw.get("consent", {}) if isinstance(raw.get("consent"), dict) else {}
+
+        raw = payload if isinstance(payload, dict) else (lead.data if isinstance(getattr(lead, "data", None), dict) else {})
+        named_containers, _ = collect_payload_containers(raw)
+        containers = tuple(c for _, c in named_containers)
         recorded: Dict[str, Any] = {}
 
         def _first_val(*keys: str) -> Any:
@@ -875,7 +925,8 @@ class ConsentService:
                 .first()
             )
 
-            ch_nested = nested.get(channel)
+            ch_nested_entries = collect_nested_consent_entries(named_containers, channel)
+            ch_nested = ch_nested_entries[0][1] if ch_nested_entries else None
             keys = (
                 (
                     "email_consent",
@@ -931,45 +982,53 @@ class ConsentService:
             scope_raw: Optional[str] = None
             recorded_by_val: str = "telecrm_intake"
 
-            if isinstance(ch_nested, dict):
-                raw_val = ch_nested.get(
-                    "granted",
-                    ch_nested.get("opt_in", ch_nested.get("selection", ch_nested.get("status"))),
-                )
-                if raw_val is not None:
-                    observed_values.append(_parse_bool_consent(raw_val))
-                elif ch_nested:
-                    observed_values.append(None)
-                explicit_sel = ch_nested.get("selection")
-                if explicit_sel is not None and str(explicit_sel).strip() != "":
-                    sel_raw_captured = str(explicit_sel).strip() if not isinstance(explicit_sel, bool) else ("true" if explicit_sel else "false")
-                elif raw_val is not None:
-                    sel_raw_captured = str(raw_val).strip() if not isinstance(raw_val, bool) else ("true" if raw_val else "false")
-                src_raw = ch_nested.get("source") or ch_nested.get("consent_source")
-                ts_raw = ch_nested.get("timestamp") or ch_nested.get("at") or ch_nested.get("consent_timestamp")
-                rev_raw = ch_nested.get("revoked_at")
-                perm_text_raw = ch_nested.get("permission_text") or ch_nested.get("consent_text") or ch_nested.get("disclaimer_text")
-                scope_raw = ch_nested.get("scope") or ch_nested.get("permission_scope")
-                if ch_nested.get("recorded_by"):
-                    recorded_by_val = str(ch_nested.get("recorded_by")).strip() or "telecrm_intake"
-                ev_raw = (
-                    ch_nested.get("evidence_reference")
-                    or ch_nested.get("evidence_ref")
-                    or ch_nested.get("proof_id")
-                    or ch_nested.get("consent_id")
-                    or ch_nested.get("form_submission_id")
-                    or ch_nested.get("proof_url")
-                )
-            elif ch_nested is not None:
-                observed_values.append(_parse_bool_consent(ch_nested))
-                sel_raw_captured = str(ch_nested).strip() if not isinstance(ch_nested, bool) else ("true" if ch_nested else "false")
+            for _, entry_val in ch_nested_entries:
+                if isinstance(entry_val, dict):
+                    raw_val = entry_val.get(
+                        "granted",
+                        entry_val.get("opt_in", entry_val.get("selection", entry_val.get("status"))),
+                    )
+                    if raw_val is not None and (not isinstance(raw_val, str) or raw_val.strip() != ""):
+                        observed_values.append(_parse_bool_consent(raw_val))
+                    elif entry_val and not observed_values:
+                        observed_values.append(None)
+                    explicit_sel = entry_val.get("selection")
+                    if sel_raw_captured is None:
+                        if explicit_sel is not None and str(explicit_sel).strip() != "":
+                            sel_raw_captured = str(explicit_sel).strip() if not isinstance(explicit_sel, bool) else ("true" if explicit_sel else "false")
+                        elif raw_val is not None and (not isinstance(raw_val, str) or raw_val.strip() != ""):
+                            sel_raw_captured = str(raw_val).strip() if not isinstance(raw_val, bool) else ("true" if raw_val else "false")
+                    src_raw = src_raw or entry_val.get("source") or entry_val.get("consent_source")
+                    if ts_raw is None or (isinstance(ts_raw, str) and not ts_raw.strip()):
+                        ts_raw = entry_val.get("timestamp") or entry_val.get("at") or entry_val.get("consent_timestamp")
+                    rev_raw = rev_raw or entry_val.get("revoked_at")
+                    perm_text_raw = perm_text_raw or entry_val.get("permission_text") or entry_val.get("consent_text") or entry_val.get("disclaimer_text")
+                    scope_raw = scope_raw or entry_val.get("scope") or entry_val.get("permission_scope")
+                    if entry_val.get("recorded_by") and recorded_by_val == "telecrm_intake":
+                        recorded_by_val = str(entry_val.get("recorded_by")).strip() or "telecrm_intake"
+                    ev_raw = ev_raw or (
+                        entry_val.get("evidence_reference")
+                        or entry_val.get("evidence_ref")
+                        or entry_val.get("proof_id")
+                        or entry_val.get("consent_id")
+                        or entry_val.get("form_submission_id")
+                        or entry_val.get("proof_url")
+                    )
+                elif entry_val is not None:
+                    observed_values.append(_parse_bool_consent(entry_val))
+                    if sel_raw_captured is None:
+                        sel_raw_captured = str(entry_val).strip() if not isinstance(entry_val, bool) else ("true" if entry_val else "false")
 
-            for container in (fields, custom_fields, form_data, meta_block, fb_block, raw):
+            for container in containers:
+                if not isinstance(container, dict):
+                    continue
                 for key in keys:
                     if key in container and container[key] is not None:
-                        observed_values.append(_parse_bool_consent(container[key]))
+                        v_raw = container[key]
+                        if isinstance(v_raw, str) and not v_raw.strip():
+                            continue
+                        observed_values.append(_parse_bool_consent(v_raw))
                         if sel_raw_captured is None:
-                            v_raw = container[key]
                             sel_raw_captured = str(v_raw).strip() if not isinstance(v_raw, bool) else ("true" if v_raw else "false")
 
             if not observed_values and isinstance(consented_channels, (list, tuple, set)):
@@ -1135,13 +1194,23 @@ class ConsentService:
                     recorded[channel] = existing.id
                 continue
 
-            # Explicit affirmative grant — requires genuine source and valid timestamp, and no active opt-out
+            # Explicit affirmative grant — requires genuine source, valid non-future timestamp,
+            # non-placeholder evidence_ref (if provided), and no active opt-out
             if not src_val or not ts_iso:
+                continue
+            if is_disallowed_consent_marker(src_val):
+                continue
+            if ev_val is not None and (
+                is_disallowed_consent_marker(ev_val)
+                or is_generated_fallback_evidence_ref(ev_val)
+            ):
                 continue
             if getattr(lead, "opted_out", False) or getattr(lead, "marketing_opted_out", False):
                 continue
 
             ts_dt = datetime.fromisoformat(ts_iso)
+            if ts_dt > datetime.now(tz=timezone.utc) + timedelta(minutes=5):
+                continue
             if existing is not None:
                 prev_ts = existing.consent_timestamp
                 if prev_ts and prev_ts.tzinfo is None:

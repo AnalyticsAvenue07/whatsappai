@@ -455,8 +455,25 @@ class TeleCRMSyncService:
                 email = email.strip().lower()
             source = self._extract_field(
                 fields, "source", "leadSource", "lead_source", "campaign",
-                default="telecrm"
+                default=""
             )
+            if not source and fields is not lead_data:
+                source = self._extract_field(
+                    lead_data, "source", "leadSource", "lead_source", "campaign",
+                    default=""
+                )
+            if not source:
+                for nested_key in ("form_data", "meta", "facebook"):
+                    nested_obj = fields.get(nested_key) if isinstance(fields.get(nested_key), dict) else lead_data.get(nested_key)
+                    if isinstance(nested_obj, dict):
+                        source = self._extract_field(
+                            nested_obj, "source", "leadSource", "lead_source", "campaign", "platform",
+                            default=""
+                        )
+                        if source:
+                            break
+            if not source:
+                source = "telecrm"
 
             # Status is at top level in Sync API
             status = (

@@ -537,33 +537,20 @@ class HistoricalTeleCRMCampaignService:
                     granted=True,
                     consent_source=src_clean,
                     consent_timestamp=ts_iso,
-                    evidence_ref=rec.evidence_reference or f"lead_consent_records:{rec.id}:{src_clean}",
+                    evidence_ref=rec.evidence_reference or None,
                 )
 
         # 3. Inspect imported TeleCRM lead.data / fields for documented channel consent
+        from app.utils.comm_utils import (
+            collect_nested_consent_entries,
+            collect_payload_containers,
+            is_disallowed_consent_marker,
+            is_generated_fallback_evidence_ref,
+        )
         raw_data = lead.data if isinstance(getattr(lead, "data", None), dict) else {}
-        if (
-            isinstance(raw_data.get("raw_payload"), dict)
-            and "fields" not in raw_data
-            and "consent" not in raw_data
-        ):
-            raw_data = raw_data["raw_payload"]
-        fields = raw_data.get("fields", {}) if isinstance(raw_data.get("fields"), dict) else {}
-        custom_fields = fields.get("custom_fields") if isinstance(fields.get("custom_fields"), dict) else (
-            raw_data.get("custom_fields") if isinstance(raw_data.get("custom_fields"), dict) else {}
-        )
-        form_data = raw_data.get("form_data") if isinstance(raw_data.get("form_data"), dict) else {}
-        meta_block = raw_data.get("meta") if isinstance(raw_data.get("meta"), dict) else {}
-        fb_block = raw_data.get("facebook") if isinstance(raw_data.get("facebook"), dict) else {}
-        containers = (
-            ("fields", fields),
-            ("custom_fields", custom_fields),
-            ("form_data", form_data),
-            ("meta", meta_block),
-            ("facebook", fb_block),
-            ("data", raw_data),
-        )
-        nested_consent = raw_data.get("consent", {}) if isinstance(raw_data.get("consent"), dict) else {}
+        named_containers, _ = collect_payload_containers(raw_data)
+        containers = tuple(named_containers)
+        nested_consent_entries = collect_nested_consent_entries(named_containers, channel)
 
         def _first_in_containers(*keys: str) -> Any:
             for _, c in containers:
@@ -603,7 +590,7 @@ class HistoricalTeleCRMCampaignService:
             src_str = str(src).strip() if src is not None and str(src).strip() else None
             return src_str, _parse_optional_timestamp(ts_raw), ts_raw
 
-        def _extract_evidence_ref(prefix: str, default_ref: str) -> str:
+        def _extract_evidence_ref(prefix: str, default_ref: Optional[str] = None) -> Optional[str]:
             aliases = [prefix] + (["wa"] if prefix == "whatsapp" else [])
             ev_val = _first_in_containers(
                 *(f"{pfx}_consent_evidence_reference" for pfx in aliases),
@@ -632,7 +619,7 @@ class HistoricalTeleCRMCampaignService:
             src_val: Optional[str],
             ts_iso_val: Optional[str],
             ts_raw_val: Any,
-            evidence_ref: str,
+            evidence_ref: Optional[str],
         ) -> ConsentEvaluation:
             # Reject invalid non-empty timestamp even when provenance is optional
             if ts_raw_val is not None and str(ts_raw_val).strip() != "" and not ts_iso_val:
@@ -642,8 +629,54 @@ class HistoricalTeleCRMCampaignService:
                     granted=False,
                     consent_source=src_val,
                     consent_timestamp=None,
-                    evidence_ref=f"{evidence_ref}:invalid_timestamp",
+                    evidence_ref=evidence_ref,
                     exclusion_reason="INVALID_CONSENT_TIMESTAMP",
+                )
+            if ts_iso_val:
+                try:
+                    ts_dt = datetime.fromisoformat(ts_iso_val)
+                    if ts_dt > datetime.now(tz=timezone.utc) + timedelta(minutes=5):
+                        return ConsentEvaluation(
+                            channel=channel,
+                            status="UNAVAILABLE_PENDING_REVIEW",
+                            granted=False,
+                            consent_source=src_val,
+                            consent_timestamp=ts_iso_val,
+                            evidence_ref=evidence_ref,
+                            exclusion_reason="FUTURE_CONSENT_TIMESTAMP",
+                        )
+                except ValueError:
+                    return ConsentEvaluation(
+                        channel=channel,
+                        status="UNAVAILABLE_PENDING_REVIEW",
+                        granted=False,
+                        consent_source=src_val,
+                        consent_timestamp=None,
+                        evidence_ref=evidence_ref,
+                        exclusion_reason="INVALID_CONSENT_TIMESTAMP",
+                    )
+            if src_val and is_disallowed_consent_marker(src_val):
+                return ConsentEvaluation(
+                    channel=channel,
+                    status="UNAVAILABLE_PENDING_REVIEW",
+                    granted=False,
+                    consent_source=src_val,
+                    consent_timestamp=ts_iso_val,
+                    evidence_ref=evidence_ref,
+                    exclusion_reason="INVALID_CONSENT_SOURCE",
+                )
+            if evidence_ref and (
+                is_disallowed_consent_marker(evidence_ref)
+                or is_generated_fallback_evidence_ref(evidence_ref)
+            ):
+                return ConsentEvaluation(
+                    channel=channel,
+                    status="UNAVAILABLE_PENDING_REVIEW",
+                    granted=False,
+                    consent_source=src_val,
+                    consent_timestamp=ts_iso_val,
+                    evidence_ref=None,
+                    exclusion_reason="INVALID_EVIDENCE_REFERENCE",
                 )
             if require_provenance:
                 if not src_val:
@@ -653,7 +686,7 @@ class HistoricalTeleCRMCampaignService:
                         granted=False,
                         consent_source=None,
                         consent_timestamp=ts_iso_val,
-                        evidence_ref=f"{evidence_ref}:missing_source",
+                        evidence_ref=evidence_ref,
                         exclusion_reason="MISSING_CONSENT_SOURCE",
                     )
                 if not ts_iso_val:
@@ -663,7 +696,7 @@ class HistoricalTeleCRMCampaignService:
                         granted=False,
                         consent_source=src_val,
                         consent_timestamp=None,
-                        evidence_ref=f"{evidence_ref}:missing_timestamp",
+                        evidence_ref=evidence_ref,
                         exclusion_reason="MISSING_CONSENT_TIMESTAMP",
                     )
             return ConsentEvaluation(
@@ -721,11 +754,11 @@ class HistoricalTeleCRMCampaignService:
             )
         )
         observed_parsed: List[Optional[bool]] = []
-        cn_val = nested_consent.get(channel)
-        if cn_val is not None:
+        for _, cn_val in nested_consent_entries:
             if isinstance(cn_val, dict):
                 raw_cn = cn_val.get("granted", cn_val.get("opt_in", cn_val.get("selection", cn_val.get("status"))))
-                observed_parsed.append(_parse_bool_consent(raw_cn) if raw_cn is not None else None)
+                if raw_cn is not None and (not isinstance(raw_cn, str) or raw_cn.strip() != ""):
+                    observed_parsed.append(_parse_bool_consent(raw_cn))
             else:
                 observed_parsed.append(_parse_bool_consent(cn_val))
         for _, container in containers:
@@ -733,7 +766,10 @@ class HistoricalTeleCRMCampaignService:
                 continue
             for key in channel_keys:
                 if key in container and container[key] is not None:
-                    observed_parsed.append(_parse_bool_consent(container[key]))
+                    val_k = container[key]
+                    if isinstance(val_k, str) and not val_k.strip():
+                        continue
+                    observed_parsed.append(_parse_bool_consent(val_k))
 
         if observed_parsed:
             if any(v is None for v in observed_parsed):
@@ -751,8 +787,8 @@ class HistoricalTeleCRMCampaignService:
                     exclusion_reason="CONFLICTING_CONSENT_SIGNALS",
                 )
 
-        # 3a. Nested consent.<channel>
-        channel_nested = nested_consent.get(channel)
+        # 3a. Nested consent.<channel> across all containers
+        channel_nested = nested_consent_entries[0][1] if nested_consent_entries else None
         if isinstance(channel_nested, dict):
             parsed = _parse_bool_consent(
                 channel_nested.get(
@@ -782,7 +818,7 @@ class HistoricalTeleCRMCampaignService:
                 or channel_nested.get("form_submission_id")
                 or channel_nested.get("proof_url")
             )
-            ev_ref_str = str(ev_nested).strip() if ev_nested is not None and str(ev_nested).strip() else f"lead.data.consent.{channel}"
+            ev_ref_str = str(ev_nested).strip() if ev_nested is not None and str(ev_nested).strip() else None
             if channel_nested.get("revoked_at") is not None:
                 return ConsentEvaluation(
                     channel=channel,
@@ -808,6 +844,7 @@ class HistoricalTeleCRMCampaignService:
         elif channel_nested is not None:
             parsed = _parse_bool_consent(channel_nested)
             src, ts_iso, ts_raw = _extract_meta(channel)
+            ev_ref = _extract_evidence_ref(channel, None)
             if parsed is False:
                 return ConsentEvaluation(
                     channel=channel,
@@ -815,11 +852,11 @@ class HistoricalTeleCRMCampaignService:
                     granted=False,
                     consent_source=src,
                     consent_timestamp=ts_iso,
-                    evidence_ref=f"lead.data.consent.{channel}",
+                    evidence_ref=ev_ref,
                     exclusion_reason="CHANNEL_CONSENT_DENIED",
                 )
             if parsed is True:
-                return _validate_data_grant(src, ts_iso, ts_raw, f"lead.data.consent.{channel}")
+                return _validate_data_grant(src, ts_iso, ts_raw, ev_ref)
 
         # 3b. Channel-specific flat keys in fields or raw_data
         channel_keys = (
@@ -871,10 +908,13 @@ class HistoricalTeleCRMCampaignService:
                 continue
             for key in channel_keys:
                 if key in container and container[key] is not None:
-                    parsed = _parse_bool_consent(container[key])
+                    val_k = container[key]
+                    if isinstance(val_k, str) and not val_k.strip():
+                        continue
+                    parsed = _parse_bool_consent(val_k)
                     src, ts_iso, ts_raw = _extract_meta(channel)
                     rev_iso = _extract_revoked_at(channel)
-                    ev_ref = _extract_evidence_ref(channel, f"lead.data.{container_name}.{key}")
+                    ev_ref = _extract_evidence_ref(channel, None)
                     if rev_iso is not None:
                         return ConsentEvaluation(
                             channel=channel,
@@ -882,7 +922,7 @@ class HistoricalTeleCRMCampaignService:
                             granted=False,
                             consent_source=src,
                             consent_timestamp=rev_iso or ts_iso,
-                            evidence_ref=f"{ev_ref}:revoked",
+                            evidence_ref=ev_ref,
                             exclusion_reason="CONSENT_REVOKED_OR_DENIED",
                         )
                     if parsed is False:
@@ -908,7 +948,7 @@ class HistoricalTeleCRMCampaignService:
                 granted=False,
                 consent_source=src,
                 consent_timestamp=flat_rev_iso,
-                evidence_ref=f"lead.data.{channel}_revoked_at",
+                evidence_ref=_extract_evidence_ref(channel, None),
                 exclusion_reason="CONSENT_REVOKED_OR_DENIED",
             )
 
@@ -917,7 +957,7 @@ class HistoricalTeleCRMCampaignService:
         if isinstance(consented_channels, (list, tuple, set)):
             normalized_channels = {str(c).strip().lower() for c in consented_channels}
             src, ts_iso, ts_raw = _extract_meta(channel)
-            ev_ref = _extract_evidence_ref(channel, "lead.data.consented_channels")
+            ev_ref = _extract_evidence_ref(channel, None)
             if channel in normalized_channels:
                 return _validate_data_grant(src, ts_iso, ts_raw, ev_ref)
             return ConsentEvaluation(
@@ -973,7 +1013,7 @@ class HistoricalTeleCRMCampaignService:
                     fd_consent.get("source"),
                     fd_consent.get("timestamp"),
                     fd_consent.get("timestamp_raw"),
-                    fd_consent.get("evidence_ref") or f"field_data.{channel}",
+                    fd_consent.get("evidence_ref"),
                 )
 
         # 4. Unavailable -> fail closed, leave suppressed pending review

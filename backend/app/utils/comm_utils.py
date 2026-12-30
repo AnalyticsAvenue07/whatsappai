@@ -389,6 +389,140 @@ def normalize_lead_source(raw_source: Optional[str], raw_payload: Optional[Dict]
     return "OTHER"
 
 
+DISALLOWED_CONSENT_MARKERS = frozenset({
+    "n/a", "na", "none", "null", "nil", "unknown", "tbd", "todo", "-", ".",
+    "auto", "auto_granted", "auto-granted", "inferred", "assumed", "implicit",
+    "default", "system_default", "manual_default", "phone_present",
+    "email_present", "no_opt_out", "absence_of_opt_out", "lead_source",
+    "test_fake", "placeholder",
+})
+
+_GENERATED_FALLBACK_EVIDENCE_PREFIXES = (
+    "lead.data.",
+    "field_data:",
+    "lead_consent_records:",
+)
+
+
+def is_disallowed_consent_marker(val: Optional[str]) -> bool:
+    """Return True if a consent provenance string is empty or a placeholder/inferred marker."""
+    if val is None:
+        return True
+    clean = str(val).strip()
+    if not clean:
+        return True
+    return clean.lower() in DISALLOWED_CONSENT_MARKERS
+
+
+def is_generated_fallback_evidence_ref(val: Optional[str]) -> bool:
+    """Return True if an evidence reference looks like a system-generated fallback, not real proof."""
+    if val is None:
+        return False
+    clean = str(val).strip().lower()
+    if not clean:
+        return False
+    return any(clean.startswith(pfx) for pfx in _GENERATED_FALLBACK_EVIDENCE_PREFIXES)
+
+
+def collect_payload_containers(
+    raw_payload: Optional[Dict],
+) -> tuple[List[tuple[str, Dict]], List[List]]:
+    """
+    Collect ordered `(container_name, dict)` containers and `field_data`/`form_fields`
+    arrays from a TeleCRM/webhook/manual payload without losing nested structures.
+
+    Handles:
+      - `raw_payload` wrapper dicts (such as `NormalisedLead.to_dict()`) even when
+        outer wrapper keys (e.g. `consent` added by `POST /leads/{id}/permissions`)
+        coexist with `raw_payload.fields`.
+      - Nested `fields`, `fields.custom_fields`, top-level `custom_fields`,
+        `fields.form_data`, `form_data`, `form_data.custom_fields`, `fields.meta`,
+        `meta`, `fields.facebook`, and `facebook` containers.
+      - `field_data`, `form_fields`, and list-shaped `custom_fields` inside any
+        of those containers.
+    """
+    if not isinstance(raw_payload, dict):
+        return [], []
+
+    outer = raw_payload
+    inner = raw_payload.get("raw_payload") if isinstance(raw_payload.get("raw_payload"), dict) else None
+    roots: List[tuple[str, Dict]] = []
+    if inner is not None:
+        roots.append(("outer", outer))
+        roots.append(("data", inner))
+    else:
+        roots.append(("data", outer))
+
+    containers: List[tuple[str, Dict]] = []
+    seen_ids: set[int] = set()
+
+    def _add(name: str, obj) -> None:
+        if isinstance(obj, dict) and id(obj) not in seen_ids:
+            seen_ids.add(id(obj))
+            containers.append((name, obj))
+
+    # Prefer outer explicit consent updates (e.g. recorded via API) before inner raw payload fields
+    if inner is not None:
+        _add("outer", outer)
+        if isinstance(outer.get("fields"), dict):
+            _add("outer.fields", outer["fields"])
+        if isinstance(outer.get("custom_fields"), dict):
+            _add("outer.custom_fields", outer["custom_fields"])
+        if isinstance(outer.get("form_data"), dict):
+            _add("outer.form_data", outer["form_data"])
+
+    target_root = inner if inner is not None else outer
+    fields = target_root.get("fields") if isinstance(target_root.get("fields"), dict) else {}
+    form_data = target_root.get("form_data") if isinstance(target_root.get("form_data"), dict) else {}
+    fields_form_data = fields.get("form_data") if isinstance(fields.get("form_data"), dict) else {}
+    meta_block = target_root.get("meta") if isinstance(target_root.get("meta"), dict) else {}
+    fields_meta = fields.get("meta") if isinstance(fields.get("meta"), dict) else {}
+    fb_block = target_root.get("facebook") if isinstance(target_root.get("facebook"), dict) else {}
+    fields_fb = fields.get("facebook") if isinstance(fields.get("facebook"), dict) else {}
+
+    _add("fields", fields)
+    _add("fields.custom_fields", fields.get("custom_fields"))
+    _add("custom_fields", target_root.get("custom_fields"))
+    _add("fields.form_data", fields_form_data)
+    _add("fields.form_data.custom_fields", fields_form_data.get("custom_fields"))
+    _add("form_data", form_data)
+    _add("form_data.custom_fields", form_data.get("custom_fields"))
+    _add("fields.meta", fields_meta)
+    _add("meta", meta_block)
+    _add("fields.facebook", fields_fb)
+    _add("facebook", fb_block)
+    _add("data", target_root)
+
+    form_lists: List[List] = []
+    seen_list_ids: set[int] = set()
+    for _, c in containers:
+        for list_key in ("field_data", "form_fields", "custom_fields"):
+            val = c.get(list_key)
+            if isinstance(val, list) and val and id(val) not in seen_list_ids:
+                seen_list_ids.add(id(val))
+                form_lists.append(val)
+
+    return containers, form_lists
+
+
+def collect_nested_consent_entries(
+    containers: List[tuple[str, Dict]],
+    channel: str,
+) -> List[tuple[str, object]]:
+    """Collect all non-empty `consent.<channel>` entries across ordered payload containers."""
+    entries: List[tuple[str, object]] = []
+    for c_name, c in containers:
+        consent_obj = c.get("consent")
+        if not isinstance(consent_obj, dict):
+            continue
+        if channel in consent_obj and consent_obj[channel] is not None:
+            val = consent_obj[channel]
+            if isinstance(val, str) and not val.strip():
+                continue
+            entries.append((f"{c_name}.consent.{channel}", val))
+    return entries
+
+
 def extract_field_data_channel_consent(
     raw_payload: Optional[Dict],
     channel: str,
@@ -407,6 +541,7 @@ def extract_field_data_channel_consent(
         "receive updates on WhatsApp", "agree to email updates").
       - Selection MUST be explicitly affirmative or explicitly negative.
       - Conflicting entries fail closed with `conflict=True` and `granted=False`.
+      - Never fabricates fallback evidence references (returns `evidence_ref=None` when absent).
     """
     norm_ch = str(channel or "").strip().lower()
     if norm_ch not in ("email", "whatsapp"):
@@ -414,36 +549,15 @@ def extract_field_data_channel_consent(
     if not isinstance(raw_payload, dict):
         return None
 
-    payload = raw_payload
-    if isinstance(payload.get("raw_payload"), dict) and "fields" not in payload and "consent" not in payload:
-        payload = payload["raw_payload"]
-
-    fields = payload.get("fields") if isinstance(payload.get("fields"), dict) else {}
-    form_data = payload.get("form_data") if isinstance(payload.get("form_data"), dict) else {}
-    meta_block = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
-    fb_block = payload.get("facebook") if isinstance(payload.get("facebook"), dict) else {}
-    custom_fields = fields.get("custom_fields") if isinstance(fields.get("custom_fields"), dict) else (
-        payload.get("custom_fields") if isinstance(payload.get("custom_fields"), dict) else {}
-    )
-    containers = [fields, custom_fields, form_data, meta_block, fb_block, payload]
-
-    form_fields_list = (
-        payload.get("field_data")
-        or fields.get("field_data")
-        or form_data.get("field_data")
-        or meta_block.get("field_data")
-        or fb_block.get("field_data")
-        or payload.get("form_fields")
-        or fields.get("form_fields")
-        or form_data.get("form_fields")
-        or (fields.get("custom_fields") if isinstance(fields.get("custom_fields"), list) else None)
-        or (payload.get("custom_fields") if isinstance(payload.get("custom_fields"), list) else None)
-        or []
-    )
-    if not isinstance(form_fields_list, list) or not form_fields_list:
+    named_containers, form_lists = collect_payload_containers(raw_payload)
+    containers = [c for _, c in named_containers]
+    form_fields_list: List[Dict] = []
+    for fl in form_lists:
+        form_fields_list.extend(fl)
+    if not form_fields_list:
         return None
 
-    source_norm = normalize_lead_source(raw_source, payload)
+    source_norm = normalize_lead_source(raw_source, raw_payload)
     fb_form_id = _extract_nested_value(
         containers, "fb_form_id", "facebook_form_id", "meta_form_id", "leadgen_form_id", "form_id"
     )
@@ -536,7 +650,7 @@ def extract_field_data_channel_consent(
             entry.get("evidence_reference")
             or entry.get("evidence_ref")
             or default_ev_ref
-            or (f"facebook_form:{str(fb_form_id).strip()}:{q_name}" if fb_form_id else f"field_data:{q_name}")
+            or None
         )
         matches.append({
             "granted": granted_val,
@@ -604,17 +718,8 @@ def extract_source_and_permission_metadata(
       - Never fabricates timestamps, sources, or permission texts.
     """
     payload = raw_payload if isinstance(raw_payload, dict) else {}
-    if isinstance(payload.get("raw_payload"), dict) and "fields" not in payload and "consent" not in payload:
-        payload = payload["raw_payload"]
-
-    fields = payload.get("fields") if isinstance(payload.get("fields"), dict) else {}
-    form_data = payload.get("form_data") if isinstance(payload.get("form_data"), dict) else {}
-    meta_block = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
-    fb_block = payload.get("facebook") if isinstance(payload.get("facebook"), dict) else {}
-    custom_fields = fields.get("custom_fields") if isinstance(fields.get("custom_fields"), dict) else (
-        payload.get("custom_fields") if isinstance(payload.get("custom_fields"), dict) else {}
-    )
-    containers = [fields, custom_fields, form_data, meta_block, fb_block, payload]
+    named_containers, form_lists = collect_payload_containers(payload)
+    containers = [c for _, c in named_containers]
 
     source_norm = normalize_lead_source(raw_source, payload)
 
@@ -635,7 +740,6 @@ def extract_source_and_permission_metadata(
     source_timestamp = _parse_iso_timestamp_safe(ts_raw)
 
     # Preserve permission evidence verbatim without fabricating consent
-    nested_consent = payload.get("consent") if isinstance(payload.get("consent"), dict) else {}
     evidence: Dict = {
         "lead_source": source_norm,
         "original_source": (raw_source or "").strip() or None,
@@ -649,19 +753,9 @@ def extract_source_and_permission_metadata(
     }
 
     # Inspect FB/IG field_data / form_fields / custom_fields arrays for exact question text & selection
-    form_fields_list = (
-        payload.get("field_data")
-        or fields.get("field_data")
-        or form_data.get("field_data")
-        or meta_block.get("field_data")
-        or fb_block.get("field_data")
-        or payload.get("form_fields")
-        or fields.get("form_fields")
-        or form_data.get("form_fields")
-        or (fields.get("custom_fields") if isinstance(fields.get("custom_fields"), list) else None)
-        or (payload.get("custom_fields") if isinstance(payload.get("custom_fields"), list) else None)
-        or []
-    )
+    form_fields_list: List[Dict] = []
+    for fl in form_lists:
+        form_fields_list.extend(fl)
     affirmative_tokens = {
         "true", "yes", "1", "opted_in", "granted", "consented", "approved",
         "agree", "agreed", "checked", "i agree", "i consent",
@@ -729,7 +823,8 @@ def extract_source_and_permission_metadata(
     # Per-channel evidence summary (strictly factual, no inference)
     for ch in ("email", "whatsapp"):
         ch_aliases = [ch] + (["wa"] if ch == "whatsapp" else [])
-        ch_nested = nested_consent.get(ch)
+        ch_nested_entries = collect_nested_consent_entries(named_containers, ch)
+        ch_nested = ch_nested_entries[0][1] if ch_nested_entries else None
         ch_granted_raw = None
         ch_text = None
         ch_src = None
@@ -737,26 +832,30 @@ def extract_source_and_permission_metadata(
         ch_ref = None
         ch_rev = None
         ch_scope = None
-        if isinstance(ch_nested, dict):
-            ch_granted_raw = ch_nested.get(
-                "granted",
-                ch_nested.get("opt_in", ch_nested.get("selection", ch_nested.get("status"))),
-            )
-            ch_text = ch_nested.get("permission_text") or ch_nested.get("consent_text") or ch_nested.get("disclaimer_text")
-            ch_src = ch_nested.get("source") or ch_nested.get("consent_source")
-            ch_ts = ch_nested.get("timestamp") or ch_nested.get("at") or ch_nested.get("consent_timestamp")
-            ch_rev = ch_nested.get("revoked_at")
-            ch_scope = ch_nested.get("scope") or ch_nested.get("permission_scope")
-            ch_ref = (
-                ch_nested.get("evidence_reference")
-                or ch_nested.get("evidence_ref")
-                or ch_nested.get("consent_evidence")
-                or ch_nested.get("proof_id")
-                or ch_nested.get("consent_id")
-                or ch_nested.get("form_submission_id")
-            )
-        elif ch_nested is not None:
-            ch_granted_raw = ch_nested
+        for _, entry_val in ch_nested_entries:
+            if isinstance(entry_val, dict):
+                if ch_granted_raw is None:
+                    ev_gr = entry_val.get(
+                        "granted",
+                        entry_val.get("opt_in", entry_val.get("selection", entry_val.get("status"))),
+                    )
+                    if ev_gr is not None and (not isinstance(ev_gr, str) or ev_gr.strip() != ""):
+                        ch_granted_raw = ev_gr
+                ch_text = ch_text or entry_val.get("permission_text") or entry_val.get("consent_text") or entry_val.get("disclaimer_text")
+                ch_src = ch_src or entry_val.get("source") or entry_val.get("consent_source")
+                ch_ts = ch_ts or entry_val.get("timestamp") or entry_val.get("at") or entry_val.get("consent_timestamp")
+                ch_rev = ch_rev or entry_val.get("revoked_at")
+                ch_scope = ch_scope or entry_val.get("scope") or entry_val.get("permission_scope")
+                ch_ref = ch_ref or (
+                    entry_val.get("evidence_reference")
+                    or entry_val.get("evidence_ref")
+                    or entry_val.get("consent_evidence")
+                    or entry_val.get("proof_id")
+                    or entry_val.get("consent_id")
+                    or entry_val.get("form_submission_id")
+                )
+            elif entry_val is not None and ch_granted_raw is None:
+                ch_granted_raw = entry_val
 
         if ch_granted_raw is None:
             key_names = (
@@ -824,6 +923,19 @@ def extract_source_and_permission_metadata(
 
         ch_ts_iso = _parse_iso_timestamp_safe(ch_ts)
         ch_rev_iso = _parse_iso_timestamp_safe(ch_rev)
+        ch_src_clean = str(ch_src).strip() if ch_src and str(ch_src).strip() else None
+        ch_ref_clean = str(ch_ref).strip() if ch_ref and str(ch_ref).strip() else None
+        src_invalid = ch_src_clean is not None and is_disallowed_consent_marker(ch_src_clean)
+        ref_invalid = ch_ref_clean is not None and (
+            is_disallowed_consent_marker(ch_ref_clean) or is_generated_fallback_evidence_ref(ch_ref_clean)
+        )
+        ts_is_future = False
+        if ch_ts_iso:
+            try:
+                from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+                ts_is_future = _dt.fromisoformat(ch_ts_iso) > _dt.now(tz=_tz.utc) + _td(minutes=5)
+            except Exception:
+                ts_is_future = True
         sel_str = str(ch_granted_raw).strip().lower() if ch_granted_raw is not None else None
         if fd_match is not None and fd_match.get("conflict"):
             sel_bool = False
@@ -836,11 +948,63 @@ def extract_source_and_permission_metadata(
         else:
             sel_bool = None
 
+        # Detect conflicts across nested consent containers and flat channel keys
+        has_cross_conflict = False
+        observed_bools: set[bool] = set()
+        for _, entry_val in ch_nested_entries:
+            rv = (
+                entry_val.get("granted", entry_val.get("opt_in", entry_val.get("selection", entry_val.get("status"))))
+                if isinstance(entry_val, dict)
+                else entry_val
+            )
+            if isinstance(rv, bool):
+                observed_bools.add(rv)
+            elif isinstance(rv, str) and rv.strip():
+                rl = rv.strip().lower()
+                if rl in affirmative_tokens:
+                    observed_bools.add(True)
+                elif rl in negative_tokens:
+                    observed_bools.add(False)
+        flat_key_names = (
+            (
+                "email_consent", "email_opt_in", "email_optin", "opt_in_email",
+                "marketing_email_consent", "consent_email", "email_marketing_consent",
+                "newsletter_consent", "email_permission", "email_consent_status",
+                "email_opt_in_status", "receive_email_updates",
+                "Email Consent", "Email Opt-In", "Email Opt-in", "Email Permission",
+            )
+            if ch == "email"
+            else (
+                "whatsapp_consent", "whatsapp_opt_in", "whatsapp_optin", "opt_in_whatsapp",
+                "wa_consent", "wa_opt_in", "wa_optin", "marketing_whatsapp_consent",
+                "consent_whatsapp", "whatsapp_marketing_consent", "whatsapp_permission",
+                "wa_permission", "whatsapp_consent_status", "wa_consent_status",
+                "whatsapp_opt_in_status", "wa_opt_in_status", "receive_whatsapp_updates",
+                "WhatsApp Consent", "WhatsApp Opt-In", "WhatsApp Opt-in", "WhatsApp Permission",
+            )
+        )
+        for c in containers:
+            if not isinstance(c, dict):
+                continue
+            for fk in flat_key_names:
+                if fk in c and c[fk] is not None:
+                    fv = c[fk]
+                    if isinstance(fv, bool):
+                        observed_bools.add(fv)
+                    elif isinstance(fv, str) and fv.strip():
+                        fl = fv.strip().lower()
+                        if fl in affirmative_tokens:
+                            observed_bools.add(True)
+                        elif fl in negative_tokens:
+                            observed_bools.add(False)
+        if True in observed_bools and False in observed_bools:
+            has_cross_conflict = True
+
         if ch_rev_iso is not None:
             classification = "REVOKED"
-        elif fd_match is not None and fd_match.get("conflict"):
+        elif (fd_match is not None and fd_match.get("conflict")) or has_cross_conflict:
             classification = "CONFLICTING"
-        elif sel_bool is True and ch_src and ch_ts_iso:
+        elif sel_bool is True and ch_src_clean and ch_ts_iso and not src_invalid and not ref_invalid and not ts_is_future:
             classification = "EXPLICIT_AGREEMENT"
         elif sel_bool is True:
             classification = "INCOMPLETE_PROVENANCE"
@@ -848,7 +1012,7 @@ def extract_source_and_permission_metadata(
             classification = "DENIED"
         elif evidence["enquiry_submitted"]:
             classification = "ENQUIRY_ONLY"
-        elif ch_granted_raw is not None:
+        elif ch_granted_raw is not None and (not isinstance(ch_granted_raw, str) or ch_granted_raw.strip() != ""):
             classification = "AMBIGUOUS"
         else:
             classification = "MISSING"
@@ -861,11 +1025,11 @@ def extract_source_and_permission_metadata(
         evidence["channels"][ch] = {
             "selection": ch_granted_raw if ch_granted_raw is None or isinstance(ch_granted_raw, (bool, int, float, str)) else str(ch_granted_raw),
             "permission_text": str(ch_text).strip() if ch_text else None,
-            "source": str(ch_src).strip() if ch_src else None,
+            "source": ch_src_clean,
             "timestamp": ch_ts_iso,
             "revoked_at": ch_rev_iso,
             "scope": scope_val,
-            "evidence_ref": str(ch_ref).strip() if ch_ref else None,
+            "evidence_ref": ch_ref_clean,
             "classification": classification,
         }
 

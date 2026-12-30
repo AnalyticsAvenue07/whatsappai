@@ -101,6 +101,7 @@ async def create_manual_lead(
                     "scope": p_val["scope"],
                     "evidence_ref": p_val["evidence_ref"],
                     "recorded_by": p_val["recorded_by"],
+                    **({"evidence_notes": p_val["evidence_notes"]} if p_val.get("evidence_notes") else {}),
                     **({"revoked_at": p_val["revoked_at"]} if p_val.get("revoked_at") else {}),
                 }
         evidence_input_data["consent"] = consent_block

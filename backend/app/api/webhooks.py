@@ -1124,16 +1124,10 @@ async def telecrm_webhook(
                     if ck in payload and ck not in incoming_raw:
                         incoming_raw[ck] = payload[ck]
 
-            existing_inner = existing_lead.data if isinstance(existing_lead.data, dict) else None
-            if (
-                isinstance(existing_inner, dict)
-                and isinstance(existing_inner.get("raw_payload"), dict)
-                and "fields" not in existing_inner
-                and "consent" not in existing_inner
-            ):
-                existing_inner = existing_inner["raw_payload"]
-
-            merged_raw = ConsentService.merge_preserving_consent_data(existing_inner, incoming_raw)
+            merged_raw = ConsentService.merge_preserving_consent_data(
+                existing_lead.data if isinstance(existing_lead.data, dict) else None,
+                incoming_raw,
+            )
             src_meta = extract_source_and_permission_metadata(
                 lead.source or existing_lead.source,
                 merged_raw if isinstance(merged_raw, dict) else incoming_raw,
