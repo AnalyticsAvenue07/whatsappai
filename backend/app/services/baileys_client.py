@@ -24,6 +24,10 @@ logger = logging.getLogger(__name__)
 _GROUP_JID_CACHE: Dict[str, Tuple[str, float]] = {}
 
 
+# Known placeholder/invalid group JID previously shipped as a fallback default
+_PLACEHOLDER_GROUP_JIDS = frozenset({"1203630248888@g.us"})
+
+
 @dataclass
 class BaileysResult:
     success: bool
@@ -41,27 +45,38 @@ class BaileysBridgeClient:
     def __init__(self, bridge_url: Optional[str] = None):
         self.bridge_url = (bridge_url or settings.WHATSAPP_BRIDGE_URL).rstrip("/")
 
-    async def _resolve_group_jid(self, group_name: str, client: httpx.AsyncClient) -> Optional[str]:
+    async def _resolve_group_jid(
+        self,
+        group_name: str,
+        client: httpx.AsyncClient,
+        *,
+        bypass_configured: bool = False,
+    ) -> Optional[str]:
         """Resolve WhatsApp group JID by group name from cache, config, or bridge /groups endpoint."""
         now = time.time()
         gn_clean = group_name.strip().lower()
 
         # Check in-memory cache (valid for 60s)
-        if group_name in _GROUP_JID_CACHE:
-            jid, cached_at = _GROUP_JID_CACHE[group_name]
-            if now - cached_at < 60.0 and jid:
+        if not bypass_configured and gn_clean in _GROUP_JID_CACHE:
+            jid, cached_at = _GROUP_JID_CACHE[gn_clean]
+            if now - cached_at < 60.0 and jid and jid not in _PLACEHOLDER_GROUP_JIDS:
                 return jid
 
-        # Check configured JIDs
-        if gn_clean in (settings.CRM_UPDATES_GROUP.strip().lower(), "crm updates", settings.CRM_UPDATES_GROUP_NAME.strip().lower()):
-            configured_jid = getattr(settings, "CRM_UPDATES_GROUP_JID", "")
-            if configured_jid and "@g.us" in configured_jid:
-                _GROUP_JID_CACHE[group_name] = (configured_jid, now)
-                return configured_jid
-        elif gn_clean in (settings.CRM_NEW_LEAD_GROUP.strip().lower(), "crm testing", settings.CRM_TESTING_GROUP_NAME.strip().lower()):
-            configured_jid = getattr(settings, "CRM_TESTING_GROUP_JID", "")
-            if configured_jid and "@g.us" in configured_jid:
-                _GROUP_JID_CACHE[group_name] = (configured_jid, now)
+        # Check configured JIDs (ignoring known placeholder fallback)
+        if not bypass_configured:
+            configured_jid = ""
+            if gn_clean in (settings.CRM_UPDATES_GROUP.strip().lower(), "crm updates", settings.CRM_UPDATES_GROUP_NAME.strip().lower()):
+                configured_jid = (getattr(settings, "CRM_UPDATES_GROUP_JID", "") or "").strip()
+            elif gn_clean in (settings.CRM_NEW_LEAD_GROUP.strip().lower(), "crm testing", settings.CRM_TESTING_GROUP_NAME.strip().lower()):
+                configured_jid = (getattr(settings, "CRM_TESTING_GROUP_JID", "") or "").strip()
+
+            if configured_jid in _PLACEHOLDER_GROUP_JIDS:
+                logger.warning(
+                    f"CRM_GROUP_JID_PLACEHOLDER_IGNORED | group_name={group_name} | "
+                    f"jid={configured_jid} | action=fallback_to_live_groups_lookup"
+                )
+            elif configured_jid and "@g.us" in configured_jid:
+                _GROUP_JID_CACHE[gn_clean] = (configured_jid, now)
                 return configured_jid
 
         # Fetch from bridge GET /groups
@@ -75,7 +90,7 @@ class BaileysBridgeClient:
                     if subj == gn_clean:
                         jid = g.get("id") or g.get("jid")
                         if jid:
-                            _GROUP_JID_CACHE[group_name] = (jid, now)
+                            _GROUP_JID_CACHE[gn_clean] = (jid, now)
                             return jid
         except Exception as e:
             logger.debug(f"Could not resolve group JID from bridge: {e}")
@@ -138,6 +153,20 @@ class BaileysBridgeClient:
                 )
 
                 response = await client.post(endpoint, json=payload, headers=headers)
+
+                # If a cached/configured JID returned 404 GROUP_NOT_FOUND, evict cache and retry once via live /groups lookup
+                if response.status_code == 404 and resolved_jid:
+                    gn_clean = group_name.strip().lower()
+                    _GROUP_JID_CACHE.pop(gn_clean, None)
+                    live_jid = await self._resolve_group_jid(group_name, client, bypass_configured=True)
+                    if live_jid and live_jid != resolved_jid:
+                        logger.warning(
+                            f"[{correlation_id}] CRM_GROUP_JID_REFRESHED | group_name={group_name} | "
+                            f"stale_jid={resolved_jid} | live_jid={live_jid}"
+                        )
+                        payload["group_jid"] = live_jid
+                        payload["groupId"] = live_jid
+                        response = await client.post(endpoint, json=payload, headers=headers)
 
                 if response.status_code == 200:
                     data = response.json()

@@ -559,11 +559,13 @@ function createBridge(options = {}) {
         if (!sock || !isConnected) {
             throw new Error('WhatsApp not connected');
         }
+        const target = String(name || '').trim().toLowerCase();
+        if (!target) return null;
         try {
             const groups = await sock.groupFetchAllParticipating();
             const groupList = Object.values(groups);
             for (const group of groupList) {
-                if (group.subject === name) {
+                if (String(group.subject || '').trim().toLowerCase() === target) {
                     return group.id;
                 }
             }
@@ -869,8 +871,8 @@ function createBridge(options = {}) {
                 ` | messageId=${result.key.id}` +
                 ` | chars=${message.length}`
             );
-            logInfo(`\n[WHATSAPP_DELIVERED] | correlation_id=${correlationId} | jid=${jid} | messageId=${result.key.id}`);
-            return { success: true, messageId: result.key.id };
+            logInfo(`\n[WHATSAPP_ACCEPTED] | correlation_id=${correlationId} | jid=${jid} | messageId=${result.key.id}`);
+            return { success: true, messageId: result.key.id, accepted: true };
         } catch (error) {
             logError(
                 `\n❌ [MESSAGE_FAILED]` +
@@ -1911,7 +1913,10 @@ function createBridge(options = {}) {
         });
 
         try {
-            const { to, message, group_name } = req.body;
+            const { to, message, group_name, group_jid, groupId: bodyGroupId } = req.body;
+            const requestedGroupJid = (typeof group_jid === 'string' && group_jid.endsWith('@g.us'))
+                ? group_jid.trim()
+                : ((typeof bodyGroupId === 'string' && bodyGroupId.endsWith('@g.us')) ? bodyGroupId.trim() : null);
 
             logStructured('SEND_PAYLOAD_PARSED', {
                 correlation_id: correlationId,
@@ -1961,28 +1966,43 @@ function createBridge(options = {}) {
             }
 
             let result;
-            if (group_name) {
+            if (group_name || requestedGroupJid) {
+                const lookupKey = String(group_name || requestedGroupJid).trim();
+                const cacheKey = lookupKey.toLowerCase();
                 logStructured('SEND_GROUP_RESOLUTION_START', {
                     correlation_id: correlationId,
                     queue_event_id: queueEventId,
-                    group_name: group_name
+                    group_name: group_name || null,
+                    requested_group_jid: requestedGroupJid || null,
                 });
 
-                let resolvedJid = resolvedGroupIds[group_name];
-                if (!resolvedJid) {
-                    resolvedJid = await resolveGroupByName(group_name);
-                    if (resolvedJid) {
-                        resolvedGroupIds[group_name] = resolvedJid;
-                        if (group_name === TARGET_GROUP_NAME) {
-                            groupId = resolvedJid;
+                let resolvedJid = resolvedGroupIds[cacheKey] || null;
+                if (!resolvedJid && requestedGroupJid) {
+                    try {
+                        const participating = await sock.groupFetchAllParticipating();
+                        if (participating && participating[requestedGroupJid]) {
+                            resolvedJid = requestedGroupJid;
+                        } else {
+                            logWarn(`⚠️ [GROUP_JID_STALE] Requested JID ${requestedGroupJid} not in participating groups; falling back to name lookup.`);
                         }
+                    } catch (lookupErr) {
+                        logError('[GROUP_JID_VERIFY_ERROR]', lookupErr.message);
+                    }
+                }
+                if (!resolvedJid && group_name) {
+                    resolvedJid = await resolveGroupByName(group_name);
+                }
+                if (resolvedJid) {
+                    resolvedGroupIds[cacheKey] = resolvedJid;
+                    if (group_name && group_name.trim().toLowerCase() === TARGET_GROUP_NAME.trim().toLowerCase()) {
+                        groupId = resolvedJid;
                     }
                 }
 
                 logStructured('SEND_GROUP_RESOLUTION_RESULT', {
                     correlation_id: correlationId,
                     queue_event_id: queueEventId,
-                    group_name: group_name,
+                    group_name: group_name || null,
                     resolved_jid: resolvedJid || null
                 });
 
@@ -1992,9 +2012,9 @@ function createBridge(options = {}) {
                         queue_event_id: queueEventId,
                         status: 404,
                         code: 'GROUP_NOT_FOUND',
-                        reason: `Group "${group_name}" not found.`
+                        reason: `Group "${lookupKey}" not found.`
                     });
-                    const body = { error: `Group "${group_name}" not found.`, code: 'GROUP_NOT_FOUND' };
+                    const body = { error: `Group "${lookupKey}" not found.`, code: 'GROUP_NOT_FOUND' };
                     logStructured('SEND_RESPONSE_SENT', {
                         correlation_id: correlationId,
                         queue_event_id: queueEventId,

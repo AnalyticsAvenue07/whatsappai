@@ -60,8 +60,16 @@ class EmailPacingScheduler:
     Manages enqueueing and background worker dispatch for welcome emails.
     """
 
-    def __init__(self, interval_minutes: int = 3, max_attempts: int = 3) -> None:
+    def __init__(
+        self,
+        interval_minutes: int = 3,
+        max_attempts: int = 3,
+        interval_seconds: Optional[int] = None,
+    ) -> None:
         self.interval_minutes: int = interval_minutes
+        self.interval_seconds: Optional[int] = (
+            max(0, int(interval_seconds)) if interval_seconds is not None else None
+        )
         self.max_attempts: int = max_attempts
         self._worker_task: Optional[asyncio.Task] = None
         self._stop_event: asyncio.Event = asyncio.Event()
@@ -162,6 +170,7 @@ class EmailPacingScheduler:
                 lead_id=db_lead_id,
                 correlation_id=correlation_id,
                 interval_minutes=self.interval_minutes,
+                interval_seconds=self.interval_seconds,
                 anchor_time=anchor_time,
             )
 
@@ -539,13 +548,18 @@ class EmailPacingScheduler:
 
             try:
                 # Send Email via EmailService before recording SMTP acceptance (SENT, never DELIVERED)
-                if settings.SMTP_HOST and settings.SMTP_USERNAME:
+                missing_smtp = [
+                    k for k in ("SMTP_HOST", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_FROM_EMAIL")
+                    if not getattr(settings, k, "")
+                ]
+                if not missing_smtp:
                     send_success = await _email_service.send_welcome_email(
                         name=lead_name,
                         email=email_addr,
                         source=lead_source,
                         created_date="",
                         lead_id=lead_id,
+                        retry_on_error=False,
                     )
                     last_outcome = None
                     if hasattr(_email_service, "get_last_outcome"):
@@ -564,7 +578,8 @@ class EmailPacingScheduler:
                             raise _PermanentEmailDispatchError(reason)
                         raise Exception(reason)
                 else:
-                    logger.warning(f"EMAIL_SKIPPED_SMTP_UNCONFIGURED | lead_id={lead_id}")
+                    unconf_reason = f"smtp_unconfigured:missing_{','.join(missing_smtp)}"
+                    logger.warning(f"EMAIL_SKIPPED_SMTP_UNCONFIGURED | lead_id={lead_id} | missing={missing_smtp}")
                     db_unconf = SessionLocal()
                     try:
                         ev_unconf = db_unconf.query(models.CommunicationEvent).filter(
@@ -573,15 +588,15 @@ class EmailPacingScheduler:
                         if ev_unconf:
                             ev_unconf.delivery_status = "FAILED"
                             ev_unconf.email_status = "FAILED"
-                            ev_unconf.failure_reason = "smtp_unconfigured"
+                            ev_unconf.failure_reason = unconf_reason
                             ev_unconf.failure_timestamp = datetime.now(tz=timezone.utc)
                         crud.update_email_pacing_status(
-                            db_unconf, item.id, status="FAILED", last_error="smtp_unconfigured"
+                            db_unconf, item.id, status="FAILED", last_error=unconf_reason
                         )
                         lead_unconf = crud.get_lead(db_unconf, lead_id)
                         if lead_unconf:
                             lead_unconf.email_status = "FAILED"
-                            lead_unconf.workflow_last_error = "smtp_unconfigured"
+                            lead_unconf.workflow_last_error = unconf_reason
                             lead_unconf.workflow_next_retry_at = None
                             db_unconf.commit()
                     finally:
@@ -844,8 +859,13 @@ _email_pacing_scheduler: Optional[EmailPacingScheduler] = None
 
 
 def get_email_pacing_scheduler() -> EmailPacingScheduler:
-    """Get the global EmailPacingScheduler singleton instance."""
+    """Get the global EmailPacingScheduler singleton instance (uses EMAIL_DISPATCH_INTERVAL_SECONDS, default 0s for 60s target)."""
     global _email_pacing_scheduler
     if _email_pacing_scheduler is None:
-        _email_pacing_scheduler = EmailPacingScheduler(interval_minutes=3, max_attempts=3)
+        delay_secs = int(getattr(settings, "EMAIL_DISPATCH_INTERVAL_SECONDS", 0))
+        _email_pacing_scheduler = EmailPacingScheduler(
+            interval_minutes=0,
+            interval_seconds=delay_secs,
+            max_attempts=3,
+        )
     return _email_pacing_scheduler

@@ -20,6 +20,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app import models, crud
+from app.config import settings
 from app.database import Base
 from app.services.email_pacing_scheduler import EmailPacingScheduler
 from app.services.outbound_queue import get_outbound_queue
@@ -30,6 +31,19 @@ test_engine = create_engine(TEST_DATABASE_URL, connect_args={"check_same_thread"
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
 
 
+def _explicit_email_consent(form_id: str = "email_pacing_test") -> dict:
+    """Explicit documented email opt-in payload for pacing/retry tests."""
+    ts = (datetime.now(tz=timezone.utc) - timedelta(minutes=5)).isoformat()
+    return {
+        "fields": {
+            "email_consent": True,
+            "email_consent_source": f"facebook_lead_form:{form_id}",
+            "email_consent_timestamp": ts,
+            "email_evidence_ref": f"ev_{form_id}",
+        }
+    }
+
+
 @pytest.fixture(autouse=True)
 def setup_db(monkeypatch):
     """Ensure clean test database tables before each test and patch SessionLocal."""
@@ -37,6 +51,13 @@ def setup_db(monkeypatch):
     Base.metadata.create_all(bind=test_engine)
     monkeypatch.setattr("app.database.SessionLocal", TestingSessionLocal)
     monkeypatch.setattr("app.services.email_pacing_scheduler.SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr(settings, "OUTBOUND_AUTOMATION_ENABLED", True)
+    monkeypatch.setattr(settings, "SMTP_HOST", "smtp.example.com")
+    monkeypatch.setattr(settings, "SMTP_PORT", 587)
+    monkeypatch.setattr(settings, "SMTP_TLS", True)
+    monkeypatch.setattr(settings, "SMTP_USERNAME", "crm@example.com")
+    monkeypatch.setattr(settings, "SMTP_PASSWORD", "test-pass")
+    monkeypatch.setattr(settings, "SMTP_FROM_EMAIL", "indconnect@analyticsavenue.in")
     yield
 
 
@@ -52,6 +73,7 @@ def test_scenario_1_single_lead_scheduling():
                 phone="919876543210",
                 email="user1@example.com",
                 historical_import=False,
+                data=_explicit_email_consent("sc1"),
             )
             db.add(lead)
             db.commit()
@@ -91,6 +113,7 @@ def test_scenario_2_and_3_ten_leads_sequential_spacing():
                     phone=f"91987654321{i % 10}",
                     email=f"user{i}@example.com",
                     historical_import=False,
+                    data=_explicit_email_consent(f"sc2_{i}"),
                 )
                 db.add(lead)
                 db.commit()
@@ -160,6 +183,7 @@ def test_scenario_5_smtp_failure_and_retry():
                 name="Test User Fail",
                 email="fail@example.com",
                 historical_import=False,
+                data=_explicit_email_consent("sc5"),
             )
             db.add(lead)
             db.commit()
@@ -199,7 +223,7 @@ def test_scenario_5_smtp_failure_and_retry():
 
 
 def test_scenario_6_historical_leads_ignored():
-    """Scenario 6: Historical leads (historical_import=True) -> Ignored / SKIPPED_HISTORICAL."""
+    """Scenario 6: Historical leads (historical_import=True) -> Ignored (not enqueued, never emailed)."""
     async def _run():
         db = TestingSessionLocal()
         try:
@@ -208,6 +232,7 @@ def test_scenario_6_historical_leads_ignored():
                 name="Historical Lead",
                 email="hist@example.com",
                 historical_import=True,
+                data=_explicit_email_consent("sc6_hist"),
             )
             db.add(lead)
             db.commit()
@@ -215,8 +240,9 @@ def test_scenario_6_historical_leads_ignored():
             scheduler = EmailPacingScheduler(interval_minutes=3)
             entry = scheduler.enqueue_lead(lead.id, correlation_id="req_sc6")
 
-            assert entry is not None
-            assert entry.status == "SKIPPED_HISTORICAL"
+            # Current safety contract: enqueue_lead refuses historical leads and returns None
+            assert entry is None
+            assert db.query(models.EmailPacingQueue).filter_by(lead_id=lead.id).count() == 0
 
             # Verify welcome_email_sent remains False
             db.refresh(lead)
@@ -242,6 +268,7 @@ def test_scenario_7_whatsapp_offline_email_independence():
                 name="WhatsApp Offline Lead",
                 email="wa_offline@example.com",
                 historical_import=False,
+                data=_explicit_email_consent("sc7"),
             )
             db.add(lead)
             db.commit()
@@ -284,6 +311,7 @@ def test_scenario_8_twenty_simultaneous_leads_no_duplicates():
                     phone=f"9197765432{i:02d}",
                     email=f"bulk{i}@example.com",
                     historical_import=False,
+                    data=_explicit_email_consent(f"sc8_{i}"),
                 )
                 db.add(lead)
                 db.commit()

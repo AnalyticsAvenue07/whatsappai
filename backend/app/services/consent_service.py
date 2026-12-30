@@ -786,11 +786,18 @@ class ConsentService:
                 and isinstance((getattr(lead, "data", None) or {}).get("consent"), dict)
                 else {}
             )
+            awaiting_perm = bool(not ev.granted and ev.status == "UNAVAILABLE_PENDING_REVIEW")
             return {
                 "channel": channel,
                 "granted": bool(ev.granted),
                 "status": state_detail,
                 "policy_status": ev.status,
+                "awaiting_permission": awaiting_perm,
+                "channel_state": (
+                    "ELIGIBLE"
+                    if ev.granted
+                    else ("AWAITING_PERMISSION" if awaiting_perm else state_detail)
+                ),
                 "reason": (ev.exclusion_reason or ev.status).lower() if not ev.granted else "consent_granted",
                 "selection": (
                     (getattr(rec, "selection", None) if rec else None)

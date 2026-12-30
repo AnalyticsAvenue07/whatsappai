@@ -776,6 +776,27 @@ class OnboardingWorkflow:
                 if not em_consent.allowed:
                     email_skip_reason = em_consent.reason
                     lead.email_status = "OPTED_OUT" if em_consent.status == "OPTED_OUT" else "SUPPRESSED"
+                    lead.email_error = em_consent.reason
+                    if em_consent.status == "UNAVAILABLE_PENDING_REVIEW":
+                        log_workflow_event(
+                            "WELCOME_EMAIL_AWAITING_PERMISSION",
+                            lead_id=lead.id,
+                            workflow_stage=lead.workflow_stage,
+                            channel="email",
+                            delivery_status=lead.email_status,
+                            failure_reason=em_consent.reason,
+                            request_id=req_id,
+                        )
+                    else:
+                        log_workflow_event(
+                            "WELCOME_EMAIL_SUPPRESSED_CONSENT",
+                            lead_id=lead.id,
+                            workflow_stage=lead.workflow_stage,
+                            channel="email",
+                            delivery_status=lead.email_status,
+                            failure_reason=em_consent.reason,
+                            request_id=req_id,
+                        )
                 else:
                     from app.services.email_pacing_scheduler import get_email_pacing_scheduler
                     email_entry = get_email_pacing_scheduler().enqueue_lead(lead.id, req_id)
@@ -1041,7 +1062,9 @@ class OnboardingWorkflow:
         if not wa_consent.allowed:
             lead.whatsapp_status = "OPTED_OUT" if wa_consent.status == "OPTED_OUT" else "SUPPRESSED"
             log_workflow_event(
-                "WELCOME_WHATSAPP_SUPPRESSED_CONSENT",
+                "WELCOME_WHATSAPP_AWAITING_PERMISSION"
+                if wa_consent.status == "UNAVAILABLE_PENDING_REVIEW"
+                else "WELCOME_WHATSAPP_SUPPRESSED_CONSENT",
                 lead_id=lead.id,
                 workflow_stage=lead.workflow_stage,
                 channel="whatsapp",
@@ -1296,6 +1319,52 @@ class OnboardingWorkflow:
             .all()
         )
 
+        detected_dt = getattr(lead, "first_seen_at", None) or getattr(lead, "created_at", None)
+        if detected_dt is not None and detected_dt.tzinfo is None:
+            detected_dt = detected_dt.replace(tzinfo=timezone.utc)
+        source_created_dt = getattr(lead, "source_timestamp", None) or getattr(lead, "created_at", None)
+        if source_created_dt is not None and source_created_dt.tzinfo is None:
+            source_created_dt = source_created_dt.replace(tzinfo=timezone.utc)
+
+        from app.services.consent_service import ConsentService
+        consent_summary = ConsentService.get_lead_consent_summary(db, lead)
+
+        def _delta_seconds(start_dt: Optional[datetime], end_dt: Optional[datetime]) -> Optional[float]:
+            if start_dt is None or end_dt is None:
+                return None
+            s = start_dt.replace(tzinfo=timezone.utc) if start_dt.tzinfo is None else start_dt
+            e = end_dt.replace(tzinfo=timezone.utc) if end_dt.tzinfo is None else end_dt
+            return round(max(0.0, (e - s).total_seconds()), 3)
+
+        def _display_status(
+            raw_status: Optional[str],
+            *,
+            awaiting_perm: bool = False,
+            provider_status: Optional[str] = None,
+        ) -> str:
+            st = str(raw_status or "").strip().upper()
+            if awaiting_perm and st in ("", "NOT_CREATED", "PENDING", "SUPPRESSED"):
+                return "AWAITING_PERMISSION"
+            if st == "READ":
+                return "READ"
+            if st == "DELIVERED":
+                return "DELIVERED"
+            if st in ("SENT", "ACCEPTED", "COMPLETED") or str(provider_status or "").lower() == "accepted":
+                return "ACCEPTED"
+            if st in ("RETRY_QUEUED", "RETRYING"):
+                return "RETRYING"
+            if st == "PROCESSING":
+                return "PROCESSING"
+            if st in ("QUEUED", "SCHEDULED"):
+                return "QUEUED"
+            if st in ("FAILED", "DEAD_LETTER", "UNCERTAIN_TIMEOUT", "QUEUE_ENQUEUE_FAILED"):
+                return "FAILED"
+            if st in ("OPTED_OUT", "SKIPPED_OPT_OUT"):
+                return "OPTED_OUT"
+            if st in ("SUPPRESSED", "SKIPPED", "SKIPPED_HISTORICAL", "CANCELLED"):
+                return "SUPPRESSED"
+            return "INGESTED"
+
         def _channel_info(
             channel_name: str,
             ev: Optional[models.CommunicationEvent],
@@ -1304,28 +1373,90 @@ class OnboardingWorkflow:
             attempts: int = 0,
             fallback_delivery: Optional[str] = None,
             fallback_err: Optional[str] = None,
+            queued_dt: Optional[datetime] = None,
         ) -> Dict[str, Any]:
             eff_sched = (ev.scheduled_at if ev and getattr(ev, "scheduled_at", None) else None) or scheduled_dt
+            eff_queued = queued_dt or (ev.created_at if ev and getattr(ev, "created_at", None) else None) or eff_sched
+            eff_sent = ev.sent_at if ev else None
+            eff_delivered = ev.delivered_at if ev else None
             eff_attempts = max(attempts or 0, (ev.retry_count or 0) if ev else 0)
+            eff_delivery_status = (ev.delivery_status if ev else fallback_delivery) or "NOT_CREATED"
+            ch_consent = consent_summary.get(channel_name) if channel_name in ("email", "whatsapp") else None
+            awaiting_perm = bool(ch_consent and ch_consent.get("awaiting_permission"))
+            eff_supp_reason = (ev.suppression_reason if ev and getattr(ev, "suppression_reason", None) else None) or (
+                ch_consent.get("reason") if (awaiting_perm and ch_consent) else None
+            )
+            eff_failure_reason = (ev.failure_reason if ev and ev.failure_reason else fallback_err)
+            if awaiting_perm and not eff_failure_reason and ch_consent:
+                eff_failure_reason = ch_consent.get("reason")
             return {
                 "lead_id": lead.id,
                 "workflow_stage": getattr(lead, "workflow_stage", WorkflowStage.CRM_RECEIVED.value),
                 "channel": channel_name,
+                "display_status": _display_status(
+                    eff_delivery_status,
+                    awaiting_perm=awaiting_perm,
+                    provider_status=ev.provider_status if ev else None,
+                ),
+                "awaiting_permission": awaiting_perm,
+                "queued_at": _utc_iso(eff_queued),
                 "scheduled_time": _utc_iso(eff_sched),
+                "accepted_at": _utc_iso(eff_sent),
                 "attempt_count": eff_attempts,
                 "provider_message_id": ev.wamid if ev else None,
                 "provider_acceptance_status": ev.provider_status if ev else None,
-                "delivery_status": (ev.delivery_status if ev else fallback_delivery) or "NOT_CREATED",
-                "failure_reason": (ev.failure_reason if ev and ev.failure_reason else fallback_err),
-                "suppression_reason": (ev.suppression_reason if ev and getattr(ev, "suppression_reason", None) else None),
-                "sent_at": _utc_iso(ev.sent_at) if ev else None,
-                "delivered_at": _utc_iso(ev.delivered_at) if ev else None,
+                "delivery_status": eff_delivery_status,
+                "failure_reason": eff_failure_reason,
+                "suppression_reason": eff_supp_reason,
+                "sent_at": _utc_iso(eff_sent),
+                "delivered_at": _utc_iso(eff_delivered),
                 "read_at": _utc_iso(ev.read_at) if ev else None,
+                "dispatch_latency_seconds": _delta_seconds(detected_dt, eff_queued),
+                "acceptance_latency_seconds": _delta_seconds(detected_dt, eff_sent),
             }
+
+        crm_info = _channel_info(
+            "crm_group",
+            crm_ev,
+            scheduled_dt=notif_q.created_at if notif_q else None,
+            queued_dt=notif_q.created_at if notif_q else None,
+            attempts=notif_q.attempts if notif_q else 0,
+            fallback_delivery=("SENT" if getattr(lead, "notification_sent", False) else (notif_q.status if notif_q else "NOT_CREATED")),
+            fallback_err=notif_q.error if notif_q else None,
+        )
+        email_info = _channel_info(
+            "email",
+            em_ev,
+            scheduled_dt=(email_q.scheduled_send_at if email_q else getattr(lead, "scheduled_email_time", None)),
+            queued_dt=(email_q.created_at if email_q else None),
+            attempts=(email_q.attempts if email_q else (getattr(lead, "email_attempts", 0) or 0)),
+            fallback_delivery=getattr(lead, "email_status", "NOT_CREATED"),
+            fallback_err=(email_q.last_error if email_q else getattr(lead, "email_error", None)),
+        )
+        wa_info = _channel_info(
+            "whatsapp",
+            wa_ev,
+            scheduled_dt=comm_q.next_eligible_send_at if comm_q else None,
+            queued_dt=(comm_q.created_at if comm_q else None),
+            attempts=comm_q.attempts if comm_q else 0,
+            fallback_delivery=getattr(lead, "whatsapp_status", "NOT_CREATED"),
+            fallback_err=comm_q.last_error if comm_q else None,
+        )
+        dispatch_latencies = [
+            c["dispatch_latency_seconds"]
+            for c in (crm_info, email_info, wa_info)
+            if c["dispatch_latency_seconds"] is not None
+            and c["display_status"] in ("QUEUED", "PROCESSING", "ACCEPTED", "DELIVERED", "READ")
+        ]
+        meets_60s = all(lat <= 60.0 for lat in dispatch_latencies) if dispatch_latencies else None
 
         return {
             "lead_id": lead.id,
             "external_lead_id": lead.lead_id,
+            "ingestion_status": "INGESTED",
+            "detected_at": _utc_iso(detected_dt),
+            "source_created_at": _utc_iso(source_created_dt),
+            "meets_60s_dispatch_target": meets_60s,
             "historical_import": bool(getattr(lead, "historical_import", False)),
             "email_status": getattr(lead, "email_status", "NOT_CREATED"),
             "whatsapp_status": getattr(lead, "whatsapp_status", "NOT_CREATED"),
@@ -1335,30 +1466,9 @@ class OnboardingWorkflow:
             "workflow_last_error": getattr(lead, "workflow_last_error", None),
             "workflow_next_retry_at": _utc_iso(getattr(lead, "workflow_next_retry_at", None)),
             "channels": {
-                "crm_notification": _channel_info(
-                    "crm_group",
-                    crm_ev,
-                    scheduled_dt=notif_q.created_at if notif_q else None,
-                    attempts=notif_q.attempts if notif_q else 0,
-                    fallback_delivery=("SENT" if getattr(lead, "notification_sent", False) else (notif_q.status if notif_q else "NOT_CREATED")),
-                    fallback_err=notif_q.error if notif_q else None,
-                ),
-                "welcome_email": _channel_info(
-                    "email",
-                    em_ev,
-                    scheduled_dt=(email_q.scheduled_send_at if email_q else getattr(lead, "scheduled_email_time", None)),
-                    attempts=(email_q.attempts if email_q else (getattr(lead, "email_attempts", 0) or 0)),
-                    fallback_delivery=getattr(lead, "email_status", "NOT_CREATED"),
-                    fallback_err=(email_q.last_error if email_q else getattr(lead, "email_error", None)),
-                ),
-                "welcome_whatsapp": _channel_info(
-                    "whatsapp",
-                    wa_ev,
-                    scheduled_dt=comm_q.next_eligible_send_at if comm_q else None,
-                    attempts=comm_q.attempts if comm_q else 0,
-                    fallback_delivery=getattr(lead, "whatsapp_status", "NOT_CREATED"),
-                    fallback_err=comm_q.last_error if comm_q else None,
-                ),
+                "crm_notification": crm_info,
+                "welcome_email": email_info,
+                "welcome_whatsapp": wa_info,
             },
             "followups": [
                 {

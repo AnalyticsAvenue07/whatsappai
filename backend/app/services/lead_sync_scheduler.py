@@ -1143,33 +1143,62 @@ class LeadSyncScheduler:
                     cutoff_dt = datetime.fromisoformat(cutoff_str)
                     if cutoff_dt.tzinfo is None:
                         cutoff_dt = cutoff_dt.replace(tzinfo=timezone.utc)
-                except Exception:
+                except Exception as cutoff_err:
+                    logger.warning(
+                        f"[{request_id}] FOLLOWUP_ACTIVATION_CUTOFF_INVALID | raw={cutoff_str!r} | "
+                        f"error={cutoff_err} | fallback=2026-08-26T11:30:00+00:00"
+                    )
                     cutoff_dt = datetime(2026, 8, 26, 11, 30, 0, tzinfo=timezone.utc)
 
-                lead_created = getattr(lead, "created_at", None)
-                if lead_created:
-                    if lead_created.tzinfo is None:
-                        lead_created = lead_created.replace(tzinfo=timezone.utc)
-                    created_before_cutoff = lead_created < cutoff_dt
-                else:
+                if cutoff_dt > now_utc and not is_historical_mode:
+                    logger.critical(
+                        f"[{request_id}] FOLLOWUP_ACTIVATION_CUTOFF_IN_FUTURE | "
+                        f"cutoff={cutoff_dt.isoformat()} | now={now_utc.isoformat()} | "
+                        f"action=ignore_future_cutoff_for_live_lead"
+                    )
                     created_before_cutoff = False
+                else:
+                    lead_created = getattr(lead, "created_at", None) or getattr(lead, "source_timestamp", None)
+                    if lead_created:
+                        if lead_created.tzinfo is None:
+                            lead_created = lead_created.replace(tzinfo=timezone.utc)
+                        created_before_cutoff = lead_created < cutoff_dt
+                    else:
+                        created_before_cutoff = False
 
                 status_raw = str(lead.status or "").strip().lower()
                 fresh_statuses = {"", "fresh", "fresh lead", "new", "new lead"}
                 non_fresh_status = bool(status_raw and status_raw not in fresh_statuses)
 
-                is_historical = (
-                    is_historical_mode
-                    or (settings.INITIAL_SYNC_SKIP_COMMUNICATION and is_historical_mode)
-                    or created_before_cutoff
-                    or non_fresh_status
-                    or (crud.get_sync_lock_state(db) == "INITIAL_IMPORT_LOCK")
-                )
+                sync_lock_active = False
+                sync_state_row = db.query(models.TeleCRMSyncState).filter(models.TeleCRMSyncState.id == 1).first()
+                if sync_state_row and getattr(sync_state_row, "lock_state", "LIVE_MODE") == "INITIAL_IMPORT_LOCK":
+                    if getattr(sync_state_row, "initial_sync_completed", False) and not is_historical_mode:
+                        logger.warning(
+                            f"[{request_id}] STALE_INITIAL_IMPORT_LOCK_CLEARED | "
+                            f"initial_sync_completed=True | action=reset_lock_state_to_LIVE_MODE"
+                        )
+                        sync_state_row.lock_state = "LIVE_MODE"
+                        db.commit()
+                    else:
+                        sync_lock_active = True
+
+                historical_reasons = []
+                if is_historical_mode:
+                    historical_reasons.append("is_historical_mode")
+                if created_before_cutoff:
+                    historical_reasons.append(f"created_before_cutoff({cutoff_dt.isoformat()})")
+                if non_fresh_status:
+                    historical_reasons.append(f"non_fresh_status({lead.status})")
+                if sync_lock_active:
+                    historical_reasons.append("initial_import_lock")
+
+                is_historical = bool(historical_reasons)
 
                 if is_historical:
                     logger.info(
                         f"[{request_id}] LEAD_CLASSIFIED | lead_id={lead.lead_id} | classification=HISTORICAL_LEAD | "
-                        f"status={lead.status or 'Fresh Lead'} | historical=True"
+                        f"status={lead.status or 'Fresh Lead'} | historical=True | reasons={','.join(historical_reasons)}"
                     )
                     new_lead = crud.create_historical_lead(
                         db,
@@ -1356,8 +1385,9 @@ class LeadSyncScheduler:
                                         wa_supp_ev.failure_reason = consent_res.reason
                                     db.commit()
                                     logger.info(
-                                        f"[{request_id}] CANDIDATE_WHATSAPP_SUPPRESSED | lead_id={new_lead.id} | "
-                                        f"status={supp_status} | reason={consent_res.reason}"
+                                        f"[{request_id}] "
+                                        f"{'CANDIDATE_WHATSAPP_AWAITING_PERMISSION' if consent_res.status == 'UNAVAILABLE_PENDING_REVIEW' else 'CANDIDATE_WHATSAPP_SUPPRESSED'} "
+                                        f"| lead_id={new_lead.id} | status={supp_status} | reason={consent_res.reason}"
                                     )
                                 else:
                                     tmpl_name = (
@@ -1461,6 +1491,13 @@ class LeadSyncScheduler:
                 # Broadcast WebSocket NEW_LEAD_RECEIVED event
                 await manager.send_new_lead_event(lead.to_dict())
 
+                dispatch_elapsed_s = round((datetime.now(tz=timezone.utc) - now_utc).total_seconds(), 3)
+                logger.info(
+                    f"[{request_id}] LEAD_DISPATCH_LATENCY | external_id={new_lead.lead_id} | db_id={new_lead.id} | "
+                    f"dispatch_elapsed_seconds={dispatch_elapsed_s} | within_60s_target={dispatch_elapsed_s <= 60.0} | "
+                    f"email_scheduled={onb_res.get('email_scheduled')} | email_status={new_lead.email_status} | "
+                    f"whatsapp_status={new_lead.whatsapp_status} | notification_sent={bool(new_lead.notification_sent)}"
+                )
                 logger.info(
                     f"[{request_id}] LEAD_INTAKE_SUCCESS | lead_id={new_lead.lead_id} | db_id={new_lead.id} | "
                     f"workflow_stage={new_lead.workflow_stage} | email_scheduled={onb_res.get('email_scheduled')} | "

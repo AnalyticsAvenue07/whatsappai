@@ -2967,14 +2967,20 @@ def enqueue_email_pacing_task(
     correlation_id: str,
     interval_minutes: int = 3,
     anchor_time: Optional[datetime] = None,
+    interval_seconds: Optional[int] = None,
 ) -> models.EmailPacingQueue:
     """
     Atomically enqueue a fresh lead into email_pacing_queue anchored to lead
     creation/acceptance time (plus sequential pacing across queued leads).
-    Scenario 1: 1 lead -> scheduled_send_at = anchor_time + 3 min.
-    Scenario 2: N simultaneous leads -> 3m, 6m, 9m, ...
+    When interval_seconds is provided (e.g. 0 for immediate 60s target dispatch),
+    it overrides interval_minutes.
     Historical leads (historical_import=True) are marked SKIPPED_HISTORICAL immediately.
     """
+    delay_delta = (
+        timedelta(seconds=max(0, int(interval_seconds)))
+        if interval_seconds is not None
+        else timedelta(minutes=interval_minutes)
+    )
     existing = db.query(models.EmailPacingQueue).filter(
         models.EmailPacingQueue.lead_id == lead_id
     ).first()
@@ -3015,7 +3021,7 @@ def enqueue_email_pacing_task(
                         last_sched = last_sched.replace(tzinfo=timezone.utc)
                     if last_sched > base_time:
                         base_time = last_sched
-                target_scheduled_at = base_time + timedelta(minutes=interval_minutes)
+                target_scheduled_at = base_time + delay_delta
                 existing.correlation_id = correlation_id
                 existing.status = "SCHEDULED"
                 existing.scheduled_send_at = target_scheduled_at
@@ -3100,7 +3106,7 @@ def enqueue_email_pacing_task(
         if last_sched > base_time:
             base_time = last_sched
 
-    target_scheduled_at = base_time + timedelta(minutes=interval_minutes)
+    target_scheduled_at = base_time + delay_delta
 
     entry = models.EmailPacingQueue(
         lead_id=lead_id,

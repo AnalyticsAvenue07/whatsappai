@@ -411,6 +411,7 @@ class EmailService:
         is_catchup_campaign: bool = False,
         cc_email: Optional[Union[str, List[str]]] = None,
         historical_campaign_id: Optional[str] = None,
+        retry_on_error: bool = True,
     ) -> bool:
         """
         Send the Analytics Avenue branded welcome email to a new lead.
@@ -424,10 +425,11 @@ class EmailService:
         lead_id      : Internal DB lead ID for context tracking.
         is_catchup_campaign : Whether this send is authorized under dedicated catch-up campaign mode.
         historical_campaign_id : Narrow campaign-scoped authorization for historical TeleCRM campaign.
+        retry_on_error : Retry transient SMTP errors internally (set False when called by a scheduler that owns retries).
 
         Returns
         -------
-        bool — True if delivered successfully, False on any failure.
+        bool — True if accepted by SMTP server, False on any failure.
         """
         self._clear_last_outcome(lead_id, email)
         result = await self.send_welcome_email_detailed(
@@ -439,7 +441,7 @@ class EmailService:
             is_catchup_campaign=is_catchup_campaign,
             cc_email=cc_email,
             historical_campaign_id=historical_campaign_id,
-            retry_on_error=True,
+            retry_on_error=retry_on_error,
         )
         return bool(result.get("success"))
 
@@ -475,18 +477,27 @@ class EmailService:
             return self._record_last_outcome(
                 lead_id,
                 email,
-                {"success": False, "status": "blocked", "reason": reason, "is_permanent": True, "is_timeout": False},
+                {"success": False, "status": "blocked", "reason": reason, "is_permanent": False, "is_timeout": False},
             )
 
-        if not self._smtp_configured:
+        missing_smtp = [
+            k for k in ("SMTP_HOST", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_FROM_EMAIL")
+            if not getattr(settings, k, "")
+        ]
+        if not self._smtp_configured or missing_smtp:
+            reason_code = (
+                f"smtp_not_configured:missing_{','.join(missing_smtp)}"
+                if missing_smtp
+                else "smtp_not_configured"
+            )
             logger.warning(
-                "EMAIL_SKIPPED | reason=smtp_not_configured | "
+                f"EMAIL_SKIPPED | reason={reason_code} | "
                 f"recipient_email={mask_email(email or '')}"
             )
             return self._record_last_outcome(
                 lead_id,
                 email,
-                {"success": False, "status": "skipped", "reason": "smtp_not_configured", "is_permanent": False, "is_timeout": False},
+                {"success": False, "status": "skipped", "reason": reason_code, "is_permanent": False, "is_timeout": False},
             )
 
         if not validate_email(email):
@@ -1046,19 +1057,30 @@ class EmailService:
     async def _smtp_send(self, message: MIMEMultipart) -> Any:
         """Connect to SMTP server and send the message with granular handshake logging and error handling."""
         host = settings.SMTP_HOST
-        port = settings.SMTP_PORT
+        port = int(settings.SMTP_PORT)
         username = settings.SMTP_USERNAME
         password = settings.SMTP_PASSWORD
-        use_starttls = bool(settings.SMTP_TLS)
+        smtp_tls_flag = bool(settings.SMTP_TLS)
+        # Port 465 uses implicit SSL/TLS; port 587 (or SMTP_TLS=true on non-465) uses STARTTLS;
+        # otherwise use plain SMTP (e.g. local relay on port 25/1025 with SMTP_TLS=false).
+        if port == 465:
+            use_tls = True
+            use_starttls = False
+        elif smtp_tls_flag:
+            use_tls = False
+            use_starttls = True
+        else:
+            use_tls = False
+            use_starttls = False
 
-        logger.info(f"SMTP_CONNECT | host={host} | port={port} | start_tls={use_starttls}")
+        logger.info(f"SMTP_CONNECT | host={host} | port={port} | use_tls={use_tls} | start_tls={use_starttls}")
 
         try:
             smtp = aiosmtplib.SMTP(
                 hostname=host,
                 port=port,
                 start_tls=use_starttls,
-                use_tls=not use_starttls,
+                use_tls=use_tls,
                 timeout=20,
             )
             await smtp.connect()

@@ -628,7 +628,9 @@ function OutreachBadge({ statusInfo, fallbackSent, fallbackStatus, consentInfo, 
             wordBreak: 'break-word',
           }}
         >
-          {resolved.isSuppressed
+          {consentInfo?.awaiting_permission || consentInfo?.channel_state === 'AWAITING_PERMISSION'
+            ? `AWAITING_PERMISSION: ${detailReason}`
+            : resolved.isSuppressed
             ? `Suppressed: ${detailReason}`
             : `Failure: ${detailReason}`}
           {statusInfo?.provider_error_code ? ` (Meta ${statusInfo.provider_error_code})` : ''}
@@ -1739,6 +1741,83 @@ function ConversationViewContent() {
                   sx={{ height: 18, fontSize: '0.62rem', fontWeight: 800, color: colors.primary.light, bgcolor: 'rgba(99,102,241,0.18)', border: `1px solid ${colors.borderGlow}` }}
                 />
               </Box>
+              {(workflowStatus.ingestion_status || workflowStatus.detected_at) && (
+                <Box sx={{ mb: 1.2, p: 0.9, borderRadius: 1.5, bgcolor: 'rgba(255,255,255,0.02)', border: `1px solid ${colors.borderGlow}` }}>
+                  <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <Typography variant="caption" sx={{ fontSize: '0.62rem', fontWeight: 700, color: colors.textSecondary }}>
+                      Ingestion: {workflowStatus.ingestion_status || 'INGESTED'}
+                    </Typography>
+                    {typeof workflowStatus.meets_60s_dispatch_target === 'boolean' && (
+                      <Chip
+                        size="small"
+                        label={workflowStatus.meets_60s_dispatch_target ? '≤60s Target Met' : '>60s Dispatch'}
+                        sx={{
+                          height: 17,
+                          fontSize: '0.58rem',
+                          fontWeight: 800,
+                          color: workflowStatus.meets_60s_dispatch_target ? colors.success.main : colors.warning.main,
+                          bgcolor: 'rgba(0,0,0,0.3)',
+                        }}
+                      />
+                    )}
+                  </Box>
+                  {workflowStatus.detected_at && (
+                    <Typography variant="caption" sx={{ display: 'block', fontSize: '0.6rem', color: colors.textMuted, mt: 0.25 }}>
+                      Detected: {fmtDateTime(workflowStatus.detected_at)}
+                    </Typography>
+                  )}
+                  {workflowStatus.channels && (
+                    <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.5, mt: 0.7 }}>
+                      {[
+                        ['CRM Group', workflowStatus.channels.crm_notification],
+                        ['Email', workflowStatus.channels.welcome_email],
+                        ['WhatsApp', workflowStatus.channels.welcome_whatsapp],
+                      ].map(([label, ch]) => {
+                        if (!ch) return null;
+                        const disp = ch.display_status || ch.delivery_status || 'INGESTED';
+                        const chColor =
+                          disp === 'DELIVERED' || disp === 'READ'
+                            ? colors.success.main
+                            : disp === 'ACCEPTED'
+                            ? '#34d399'
+                            : disp === 'FAILED'
+                            ? colors.error.light
+                            : disp === 'AWAITING_PERMISSION' || disp === 'SUPPRESSED' || disp === 'OPTED_OUT'
+                            ? colors.warning.main
+                            : colors.info.main;
+                        return (
+                          <Box key={label} sx={{ p: 0.6, borderRadius: 1, bgcolor: 'rgba(0,0,0,0.2)' }}>
+                            <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                              <Typography variant="caption" sx={{ fontSize: '0.6rem', fontWeight: 700, color: colors.textPrimary }}>
+                                {label}
+                              </Typography>
+                              <Typography variant="caption" sx={{ fontSize: '0.58rem', fontWeight: 800, fontFamily: 'monospace', color: chColor }}>
+                                {disp}
+                              </Typography>
+                            </Box>
+                            <Typography variant="caption" sx={{ display: 'block', fontSize: '0.58rem', color: colors.textMuted }}>
+                              {[
+                                ch.queued_at ? `Queued: ${fmtDateTime(ch.queued_at)}` : null,
+                                ch.accepted_at ? `Accepted: ${fmtDateTime(ch.accepted_at)}` : null,
+                                ch.delivered_at ? `Delivered: ${fmtDateTime(ch.delivered_at)}` : null,
+                                typeof ch.dispatch_latency_seconds === 'number' ? `Dispatch: ${ch.dispatch_latency_seconds}s` : null,
+                                ch.attempt_count > 0 ? `Retries: ${ch.attempt_count}` : null,
+                              ].filter(Boolean).join(' • ') || 'No dispatch timestamps yet'}
+                            </Typography>
+                            {(ch.failure_reason || ch.suppression_reason) && (
+                              <Typography variant="caption" sx={{ display: 'block', fontSize: '0.58rem', fontFamily: 'monospace', color: disp === 'FAILED' ? colors.error.light : colors.warning.main }}>
+                                {disp === 'AWAITING_PERMISSION'
+                                  ? `Awaiting permission: ${ch.suppression_reason || ch.failure_reason}`
+                                  : (ch.failure_reason || ch.suppression_reason)}
+                              </Typography>
+                            )}
+                          </Box>
+                        );
+                      })}
+                    </Box>
+                  )}
+                </Box>
+              )}
               {Array.isArray(workflowStatus.followups) && workflowStatus.followups.length > 0 ? (
                 <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.9 }}>
                   {workflowStatus.followups.map((fu) => {

@@ -51,9 +51,9 @@ class Settings:
         "https://app.telecrm.in/api/b1/enterprise/{enterprise_id}/lead/search",
     )
 
-    # How often (seconds) the scheduler polls TeleCRM
+    # How often (seconds) the scheduler polls TeleCRM (15s default for 60s dispatch target)
     TELECRM_PULL_INTERVAL_SECONDS: int = int(
-        os.getenv("TELECRM_PULL_INTERVAL_SECONDS", "30")
+        os.getenv("TELECRM_PULL_INTERVAL_SECONDS", "15")
     )
 
     # Number of leads to fetch per API page (confirmed TeleCRM Sync API max is 10)
@@ -115,7 +115,7 @@ class Settings:
     WHATSAPP_GROUP_NAME: str = os.getenv("WHATSAPP_GROUP_NAME", CRM_NEW_LEAD_GROUP)
     CRM_TESTING_GROUP_NAME: str = os.getenv("CRM_TESTING_GROUP_NAME", CRM_NEW_LEAD_GROUP)
     CRM_UPDATES_GROUP_NAME: str = os.getenv("CRM_UPDATES_GROUP_NAME", CRM_UPDATES_GROUP)
-    CRM_TESTING_GROUP_JID: str = os.getenv("CRM_TESTING_GROUP_JID", "1203630248888@g.us")
+    CRM_TESTING_GROUP_JID: str = os.getenv("CRM_TESTING_GROUP_JID", "")
     CRM_UPDATES_GROUP_JID: str = os.getenv("CRM_UPDATES_GROUP_JID", "")
 
     # ── Outbound Automation Safety Switch (Redeployment Safety) ───────
@@ -148,6 +148,7 @@ class Settings:
     # ── Lead Communication Queue Config ──────────────────────────────
     INITIAL_SYNC_SKIP_COMMUNICATION: bool = os.getenv("INITIAL_SYNC_SKIP_COMMUNICATION", "true").lower() == "true"
     COMMUNICATION_QUEUE_ENABLED: bool = os.getenv("COMMUNICATION_QUEUE_ENABLED", "true").lower() == "true"
+    EMAIL_DISPATCH_INTERVAL_SECONDS: int = int(os.getenv("EMAIL_DISPATCH_INTERVAL_SECONDS", "0"))
     COMMUNICATION_INTERVAL_MINUTES: int = int(os.getenv("COMMUNICATION_INTERVAL_MINUTES", "5"))
     COMMUNICATION_DELAY_MIN: int = int(os.getenv("COMMUNICATION_DELAY_MIN", "300"))
     COMMUNICATION_DELAY_MAX: int = int(os.getenv("COMMUNICATION_DELAY_MAX", "420"))
@@ -550,6 +551,11 @@ class Settings:
         """Log CRM group routing configuration for visibility."""
         import logging
         _logger = logging.getLogger(__name__)
+        if (self.CRM_TESTING_GROUP_JID or "").strip() == "1203630248888@g.us":
+            _logger.warning(
+                "⚠️  CRM_TESTING_GROUP_JID is set to legacy placeholder '1203630248888@g.us'. "
+                "Set the real WhatsApp group JID in .env or leave blank for live /groups lookup."
+            )
         _logger.info(
             f"🛡️  CRM Group Routing ACTIVE | "
             f"new_lead_group='{self.CRM_NEW_LEAD_GROUP}' | "
