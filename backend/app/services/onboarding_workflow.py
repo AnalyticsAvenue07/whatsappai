@@ -430,7 +430,7 @@ class OnboardingWorkflow:
         if cancel_blocked_queues and (has_reply or closed_or_handoff or opted_out):
             block_tag = reply_reason or ("closed_or_handoff" if closed_or_handoff else "opted_out")
             if cq and cq.status in ("PENDING", "PROCESSING") and not wa_accepted:
-                cq.status = "COMPLETED"
+                cq.status = "OPTED_OUT" if opted_out else "SUPPRESSED"
                 cq.last_error = f"suppressed:{block_tag}"
                 for ev in wa_evs:
                     if str(ev.delivery_status or "").upper() in ("QUEUED", "PENDING", "SCHEDULED", "RETRY_QUEUED"):
@@ -592,7 +592,17 @@ class OnboardingWorkflow:
             )
             .first()
         )
-        return q_item is not None
+        if q_item is not None:
+            # A legacy suppressed row marked COMPLETED with last_error='suppressed:...' did NOT dispatch a message
+            if (
+                q_item.status == "COMPLETED"
+                and str(q_item.last_error or "").startswith("suppressed:")
+                and not getattr(lead, "welcome_whatsapp_sent", False)
+                and getattr(lead, "greeting_delivered_at", None) is None
+            ):
+                return False
+            return True
+        return False
 
     @classmethod
     def _is_email_stage_blocking_whatsapp(cls, db: Session, lead: models.Lead) -> tuple[bool, str]:
@@ -649,10 +659,12 @@ class OnboardingWorkflow:
             # SKIPPED_OPT_OUT / SUPPRESSED / CANCELLED -> email channel suppressed independently
             return False, f"welcome_email_{st.lower()}"
 
-        # Check if lead has a valid email AND email consent (meaning email should be scheduled first)
+        # Check if lead has a valid email AND enquiry-response email eligibility (legacy sequential mode)
         if lead.email and validate_email(lead.email):
             from app.services.consent_service import evaluate_lead_consent
-            em_consent = evaluate_lead_consent(db, lead, "email", lead_id=lead.id)
+            em_consent = evaluate_lead_consent(
+                db, lead, "email", lead_id=lead.id, message_purpose="ENQUIRY_RESPONSE"
+            )
             if em_consent.allowed:
                 # Check if CommunicationEvent WELCOME_EMAIL failed
                 failed_em = (
@@ -772,7 +784,15 @@ class OnboardingWorkflow:
                 lead.email_status = "SKIPPED"
             else:
                 from app.services.consent_service import evaluate_lead_consent
-                em_consent = evaluate_lead_consent(db, lead, "email", lead_id=lead.id)
+                em_consent = evaluate_lead_consent(
+                    db, lead, "email", lead_id=lead.id, message_purpose="ENQUIRY_RESPONSE"
+                )
+                logger.info(
+                    f"[{req_id}] CHANNEL_AUTHORIZATION_RESOLVED | lead_id={lead.id} | "
+                    f"channel=email | purpose=ENQUIRY_RESPONSE | allowed={em_consent.allowed} | "
+                    f"status={em_consent.status} | reason={em_consent.reason} | "
+                    f"source={em_consent.consent_source or 'none'} | timestamp={_utc_iso(datetime.now(tz=timezone.utc))}"
+                )
                 if not em_consent.allowed:
                     email_skip_reason = em_consent.reason
                     lead.email_status = "OPTED_OUT" if em_consent.status == "OPTED_OUT" else "SUPPRESSED"
@@ -845,7 +865,7 @@ class OnboardingWorkflow:
                         if independent_mode
                         else f"{trigger_source}_email_inapplicable"
                     ),
-                    advance_stage=False,
+                    advance_stage=True,
                 )
                 whatsapp_scheduled = bool(wa_res.get("scheduled"))
 
@@ -854,6 +874,13 @@ class OnboardingWorkflow:
 
         notif_qid = getattr(notif_entry, "id", None)
         email_sched_at = getattr(email_entry, "scheduled_send_at", None)
+        logger.info(
+            f"[{req_id}] ONBOARDING_WORKFLOW_STARTED | lead_id={lead.id} | "
+            f"workflow_stage={lead.workflow_stage} | trigger_source={trigger_source} | "
+            f"crm_notification_queue_id={notif_qid if isinstance(notif_qid, int) else 'none'} | "
+            f"email_scheduled={email_scheduled} | whatsapp_scheduled={whatsapp_scheduled} | "
+            f"timestamp={_utc_iso(datetime.now(tz=timezone.utc))}"
+        )
         return {
             "status": "started",
             "lead_id": lead.id,
@@ -1059,6 +1086,17 @@ class OnboardingWorkflow:
         # Consent check (MARKETING template requires explicit WhatsApp consent)
         from app.services.consent_service import evaluate_lead_consent
         wa_consent = evaluate_lead_consent(db, lead, "whatsapp", lead_id=lead.id)
+        logger.info(
+            f"[{req_id}] CHANNEL_AUTHORIZATION_RESOLVED | lead_id={lead.id} | "
+            f"channel=whatsapp | purpose=MARKETING | allowed={wa_consent.allowed} | "
+            f"status={wa_consent.status} | reason={wa_consent.reason} | "
+            f"source={wa_consent.consent_source or 'none'} | timestamp={_utc_iso(datetime.now(tz=timezone.utc))}"
+        )
+        logger.info(
+            f"[{req_id}] WA_ELIGIBILITY_EVALUATED | lead_id={lead.id} | channel=whatsapp | "
+            f"allowed={wa_consent.allowed} | status={wa_consent.status} | reason={wa_consent.reason} | "
+            f"trigger_source={trigger_source}"
+        )
         if not wa_consent.allowed:
             lead.whatsapp_status = "OPTED_OUT" if wa_consent.status == "OPTED_OUT" else "SUPPRESSED"
             log_workflow_event(
@@ -1180,6 +1218,24 @@ class OnboardingWorkflow:
             priority=1,
         )
 
+        if q_entry is None:
+            if ev is not None:
+                ev.delivery_status = "QUEUE_ENQUEUE_FAILED"
+                ev.whatsapp_status = "QUEUE_ENQUEUE_FAILED"
+                ev.failure_reason = "lead_comm_queue_enqueue_returned_none"
+            lead.whatsapp_status = "FAILED"
+            db.commit()
+            log_workflow_event(
+                "WELCOME_WHATSAPP_ENQUEUE_FAILED",
+                lead_id=lead.id,
+                workflow_stage=lead.workflow_stage,
+                channel="whatsapp",
+                delivery_status="QUEUE_ENQUEUE_FAILED",
+                failure_reason="lead_comm_queue_enqueue_returned_none",
+                request_id=req_id,
+            )
+            return {"scheduled": False, "reason": "queue_enqueue_returned_none"}
+
         if advance_stage:
             cls.transition_stage(
                 db,
@@ -1195,6 +1251,17 @@ class OnboardingWorkflow:
         db.commit()
 
         q_id = getattr(q_entry, "id", None)
+        logger.info(
+            f"[{req_id}] WELCOME_WHATSAPP_QUEUED | lead_id={lead.id} | channel=whatsapp | "
+            f"queue_id={q_id} | event_id={ev.id if ev else None} | template_name={tmpl_name} | "
+            f"queue_state={getattr(q_entry, 'status', 'PENDING')} | correlation_id={correlation_id} | "
+            f"trigger_source={trigger_source} | timestamp={_utc_iso(now_utc)}"
+        )
+        logger.info(
+            f"[{req_id}] WA_JOB_CREATED | lead_id={lead.id} | channel=whatsapp | "
+            f"queue_id={q_id} | event_id={ev.id if ev else None} | template_name={tmpl_name} | "
+            f"correlation_id={correlation_id} | trigger_source={trigger_source}"
+        )
         return {
             "scheduled": True,
             "queue_id": q_id if isinstance(q_id, int) else None,
@@ -1276,7 +1343,7 @@ class OnboardingWorkflow:
         request_id: Optional[str] = None,
     ) -> str:
         """Transition lead to COMPLETED when follow-ups stop (reply, opt-out, closed status) or finish."""
-        return cls.transition_stage(
+        stage = cls.transition_stage(
             db,
             lead,
             WorkflowStage.COMPLETED,
@@ -1286,6 +1353,12 @@ class OnboardingWorkflow:
             failure_reason=reason if "opt" in reason or "closed" in reason else None,
             request_id=request_id,
         )
+        logger.info(
+            f"[{request_id or f'onb_{lead.id}'}] ONBOARDING_WORKFLOW_COMPLETED | lead_id={lead.id} | "
+            f"channel={channel} | workflow_stage={stage} | reason={reason} | "
+            f"timestamp={_utc_iso(datetime.now(tz=timezone.utc))}"
+        )
+        return stage
 
     @classmethod
     def get_workflow_status(cls, db: Session, lead_id: int) -> Optional[Dict[str, Any]]:
@@ -1389,15 +1462,40 @@ class OnboardingWorkflow:
             eff_failure_reason = (ev.failure_reason if ev and ev.failure_reason else fallback_err)
             if awaiting_perm and not eff_failure_reason and ch_consent:
                 eff_failure_reason = ch_consent.get("reason")
+            disp = _display_status(
+                eff_delivery_status,
+                awaiting_perm=awaiting_perm,
+                provider_status=ev.provider_status if ev else None,
+            )
+            awaiting_delivery = bool(
+                disp == "ACCEPTED" and not (ev.delivered_at if ev else None)
+            )
+            provider_label = (
+                "SMTP Accepted"
+                if (disp == "ACCEPTED" and channel_name == "email")
+                else ("Meta Accepted" if (disp == "ACCEPTED" and channel_name == "whatsapp") else disp)
+            )
+            actionable_reason = None
+            if awaiting_perm:
+                actionable_reason = (
+                    "WhatsApp opt-in field missing from campaign payload; add campaign WhatsApp permission mapping or record verified evidence."
+                    if channel_name == "whatsapp"
+                    else "Email marketing permission evidence missing; one-time enquiry response email is separate from recurring marketing."
+                )
+            elif disp == "OPTED_OUT":
+                actionable_reason = f"Recipient opted out ({eff_supp_reason or 'opt_out'}). Automated outreach is blocked."
+            elif disp == "FAILED" and eff_failure_reason:
+                actionable_reason = f"Provider failure: {eff_failure_reason}"
+            elif eff_supp_reason:
+                actionable_reason = eff_supp_reason
             return {
                 "lead_id": lead.id,
                 "workflow_stage": getattr(lead, "workflow_stage", WorkflowStage.CRM_RECEIVED.value),
                 "channel": channel_name,
-                "display_status": _display_status(
-                    eff_delivery_status,
-                    awaiting_perm=awaiting_perm,
-                    provider_status=ev.provider_status if ev else None,
-                ),
+                "display_status": disp,
+                "provider_display_status": provider_label,
+                "awaiting_delivery_confirmation": awaiting_delivery,
+                "actionable_reason": actionable_reason,
                 "awaiting_permission": awaiting_perm,
                 "queued_at": _utc_iso(eff_queued),
                 "scheduled_time": _utc_iso(eff_sched),
@@ -1597,8 +1695,10 @@ class OnboardingWorkflow:
                         )
 
                 # 2. Channel consent & welcome recovery (strictly without duplicates)
-                email_consent = evaluate_lead_consent(db, lead, "email")
-                wa_consent = evaluate_lead_consent(db, lead, "whatsapp")
+                email_consent = evaluate_lead_consent(
+                    db, lead, "email", lead_id=lead.id, message_purpose="ENQUIRY_RESPONSE"
+                )
+                wa_consent = evaluate_lead_consent(db, lead, "whatsapp", lead_id=lead.id)
 
                 if ev.get("email_accepted") or ev.get("email_uncertain"):
                     summary["already_protected_or_complete"]["email_already_accepted_or_uncertain"] += 1

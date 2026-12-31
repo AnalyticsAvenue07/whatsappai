@@ -48,6 +48,7 @@ def env(monkeypatch):
     monkeypatch.setattr(settings, "SMTP_USERNAME", "noreply@analyticsavenue.in")
     monkeypatch.setattr(settings, "SMTP_PASSWORD", "mock-password")
     monkeypatch.setattr(settings, "SMTP_FROM_EMAIL", "noreply@analyticsavenue.in")
+    monkeypatch.setattr(settings, "ENQUIRY_RESPONSE_EMAIL_ENABLED", False)
 
     oq = OutboundQueue()
     monkeypatch.setattr("app.services.outbound_queue.get_outbound_queue", lambda: oq)
@@ -134,10 +135,12 @@ async def test_new_lead_with_both_email_and_whatsapp_permission(env):
     # Both outbound email pacing queue & WhatsApp candidate queue populated
     ep = db.query(models.EmailPacingQueue).filter_by(lead_id=lead.id).first()
     assert ep is not None and ep.status == "SCHEDULED"
-    assert oq.get_candidate_queue_depth() == 1
-    queued_payload = oq._customer_queue[0][3]
-    assert queued_payload["template_name"] == "aa_freshlead_welcome_v1"
-    assert queued_payload["language_code"] == "en_US"
+    cq = db.query(models.LeadCommunicationQueue).filter_by(lead_id=lead.id).one()
+    assert cq.status == "PENDING"
+    assert cq.transport == "cloud_api"
+    wa_ev = db.query(models.CommunicationEvent).filter_by(lead_id=lead.id, channel="whatsapp", message_type="WELCOME_WHATSAPP").one()
+    assert wa_ev.template_name == "aa_freshlead_welcome_v1"
+    assert wa_ev.delivery_status == "QUEUED"
 
     # Internal CRM Testing notification preserved
     notif = db.query(models.LeadGroupNotificationQueue).filter_by(lead_id=lead.id).first()
@@ -204,7 +207,7 @@ async def test_new_lead_with_whatsapp_permission_only(env):
     assert lead.email_status == "SUPPRESSED"
     assert lead.whatsapp_status == "QUEUED"
     assert db.query(models.EmailPacingQueue).filter_by(lead_id=lead.id).first() is None
-    assert oq.get_candidate_queue_depth() == 1
+    assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=lead.id).one().status == "PENDING"
 
     status_snap = crud.get_lead_authoritative_outreach_status(db, lead.id)
     assert status_snap["welcome_email"]["status"] == "SUPPRESSED"
@@ -343,7 +346,7 @@ async def test_previously_suppressed_lead_gaining_permission_triggers_scheduling
     assert lead.email_status == "SCHEDULED"
     assert lead.whatsapp_status == "QUEUED"
     assert lead.workflow_stage == "WELCOME_WHATSAPP_SCHEDULED"
-    assert oq.get_candidate_queue_depth() == 1
+    assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=lead.id).one().status == "PENDING"
 
     # Verify old SUPPRESSED WA event stayed immutable and a new QUEUED event was created
     wa_evs = db.query(models.CommunicationEvent).filter_by(lead_id=lead.id, channel="whatsapp", message_type="WELCOME_WHATSAPP").all()
@@ -391,7 +394,15 @@ async def test_consent_portal_resumes_without_unique_constraint_collision(env):
     queued = _trigger_post_consent_queues(db, lead, res)
     assert queued["email_queued"] is True
     assert queued["whatsapp_queued"] is True
-    assert oq.get_candidate_queue_depth() == 1
+    cq = db.query(models.LeadCommunicationQueue).filter_by(lead_id=lead.id).one()
+    assert cq.status == "PENDING"
+    wa_evs = (
+        db.query(models.CommunicationEvent)
+        .filter_by(lead_id=lead.id, channel="whatsapp", message_type="WELCOME_WHATSAPP")
+        .all()
+    )
+    assert len(wa_evs) == 2
+    assert {e.delivery_status for e in wa_evs} == {"SUPPRESSED", "QUEUED"}
     db.close()
 
 
@@ -420,7 +431,7 @@ async def test_duplicate_telecrm_polling_never_sends_duplicate_welcomes(env):
     lead = crud.get_lead_by_external_id(db, "tc_dup_poll_01")
     assert db.query(models.EmailPacingQueue).filter_by(lead_id=lead.id).count() == 1
     assert db.query(models.LeadGroupNotificationQueue).filter_by(lead_id=lead.id).count() == 1
-    assert oq.get_candidate_queue_depth() == 1
+    assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=lead.id).count() == 1
     db.close()
 
 

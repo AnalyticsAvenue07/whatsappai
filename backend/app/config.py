@@ -199,6 +199,24 @@ class Settings:
     # Independent Email & WhatsApp onboarding (default True: email failure never blocks WA and vice versa)
     INDEPENDENT_CHANNEL_ONBOARDING: bool = os.getenv("INDEPENDENT_CHANNEL_ONBOARDING", "true").lower() == "true"
 
+    # Requested educational enquiry-response email (one-time WELCOME_EMAIL only).
+    # Recurring promotional / awareness sequences and Meta MARKETING WhatsApp templates
+    # always continue to require explicit marketing consent evidence.
+    ENQUIRY_RESPONSE_EMAIL_ENABLED: bool = os.getenv("ENQUIRY_RESPONSE_EMAIL_ENABLED", "true").lower() == "true"
+
+    # Optional comma/JSON list of extra TeleCRM custom field keys carrying genuine campaign opt-ins
+    CAMPAIGN_WHATSAPP_CONSENT_KEYS: List[str] = _parse_list(
+        os.getenv("CAMPAIGN_WHATSAPP_CONSENT_KEYS", "[]")
+    )
+    CAMPAIGN_EMAIL_CONSENT_KEYS: List[str] = _parse_list(
+        os.getenv("CAMPAIGN_EMAIL_CONSENT_KEYS", "[]")
+    )
+    # Derive factual consent_source / consent_timestamp ONLY when explicit affirmative consent
+    # is present alongside a genuine campaign form/source ID and submission timestamp in payload.
+    CAMPAIGN_AUTO_RESOLVE_PROVENANCE_FROM_SOURCE: bool = (
+        os.getenv("CAMPAIGN_AUTO_RESOLVE_PROVENANCE_FROM_SOURCE", "true").lower() == "true"
+    )
+
     # Configurable WhatsApp candidate greeting template details
     META_GREETING_TEMPLATE_NAME: str = os.getenv("META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
     META_GREETING_TEMPLATE_LANGUAGE: str = os.getenv("META_GREETING_TEMPLATE_LANGUAGE", "en_US")

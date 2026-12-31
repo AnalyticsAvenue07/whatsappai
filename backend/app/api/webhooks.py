@@ -648,60 +648,26 @@ async def _task_greeting_whatsapp(
             )
             return
 
-        # ── Send greeting via MetaTemplateRegistry ────────────────────────
-        from app.services.meta_template_registry import MetaTemplateRegistry
-        template_name = (
-            getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
-            or "aa_freshlead_welcome_v1"
-        ).strip()
-        spec, tmpl_params = MetaTemplateRegistry.extract_parameters_for_template(template_name, db_lead)
-        lang_code = getattr(settings, "META_GREETING_TEMPLATE_LANGUAGE", None) or spec.language
-        preflight_ok, preflight_reason = MetaTemplateRegistry.validate_preflight(
-            template_name=template_name,
-            language_code=lang_code,
-            params=tmpl_params,
-            stage=spec.stage,
-            lead_id=db_lead_id,
-            request_id=request_id,
+        from app.services.onboarding_workflow import OnboardingWorkflow
+        wa_sched = OnboardingWorkflow.schedule_welcome_whatsapp_for_lead(
+            db,
+            db_lead,
+            request_id=request_id or f"webhook_wa_{db_lead_id}",
+            trigger_source="telecrm_webhook_fallback",
+            advance_stage=True,
         )
-        if not preflight_ok:
-            logger.error(
-                f"[{request_id}] WELCOME_WHATSAPP_SKIPPED | reason=template_preflight_failed | "
-                f"detail={preflight_reason} | lead_id={lead.lead_id}"
-            )
-            return
-
-        consultant_name = tmpl_params[1] if len(tmpl_params) > 1 else ""
-        greeting_msg = _build_greeting_whatsapp(lead.name, consultant_name)
-        try:
-            from app.services.outbound_queue import get_outbound_queue, QueuePriority
-            payload = {
-                "phone": lead.phone,
-                "message": greeting_msg,
-                "welcome_whatsapp": True,
-                "lead_id": db_lead_id,
-                "template_name": template_name,
-                "template_params": tmpl_params,
-                "language_code": lang_code,
-                "message_version": "1.0",
-                "message_type": "template",
-            }
-            get_outbound_queue().push("whatsapp", payload, request_id, priority=QueuePriority.WELCOME_WHATSAPP)
+        if wa_sched.get("scheduled"):
             _webhook_health["last_successful_greeting_whatsapp"] = timestamp
             logger.info(
                 f"[{request_id}] WELCOME_WHATSAPP_QUEUED | "
                 f"lead_id={lead.lead_id} | "
-                f"phone={lead.phone} | "
-                f"template={template_name} | "
-                f"params={tmpl_params}"
+                f"queue_id={wa_sched.get('queue_id')} | "
+                f"template={wa_sched.get('template_name')}"
             )
-        except Exception:
-            logger.error(
-                f"[{request_id}] WHATSAPP_FAILED | "
-                f"lead_id={lead.lead_id} | "
-                f"phone={lead.phone} | "
-                f"timestamp={timestamp}\n"
-                + traceback.format_exc()
+        else:
+            logger.info(
+                f"[{request_id}] WELCOME_WHATSAPP_SKIPPED | "
+                f"reason={wa_sched.get('reason')} | lead_id={lead.lead_id}"
             )
 
     finally:
@@ -747,7 +713,9 @@ async def _task_greeting_email(
             return
 
         from app.services.consent_service import evaluate_lead_consent
-        consent_res = evaluate_lead_consent(db, db_lead, "email", lead_id=db_lead_id)
+        consent_res = evaluate_lead_consent(
+            db, db_lead, "email", lead_id=db_lead_id, message_purpose="ENQUIRY_RESPONSE"
+        )
         if not consent_res.allowed:
             logger.info(
                 f"[{request_id}] WELCOME_EMAIL_SKIPPED | reason={consent_res.reason} | "
@@ -1222,6 +1190,7 @@ async def telecrm_webhook(
             )
         elif settings.COMMUNICATION_QUEUE_ENABLED:
             from app.services.onboarding_workflow import OnboardingWorkflow
+            from app.services.lead_notification_scheduler import get_lead_notification_scheduler
             onb_res = OnboardingWorkflow.start_lead_onboarding(
                 db,
                 db_lead,
@@ -1229,14 +1198,18 @@ async def telecrm_webhook(
                 request_id=request_id,
                 trigger_source="telecrm_webhook",
             )
-            # Fire immediate internal CRM group notification cleanly (idempotent & lock-guarded)
+            # Dispatch internal CRM notification strictly via the durable LeadGroupNotificationQueue
+            # (prevents duplicate notifications racing against the legacy OutboundQueue helper).
+            if onb_res.get("notification_queue_id") is not None:
+                background_tasks.add_task(
+                    get_lead_notification_scheduler().dispatch_for_lead_now,
+                    db_lead_id,
+                )
             background_tasks.add_task(
-                _task_crm_notification,
-                lead,
+                manager.send_lead_update,
                 db_lead_id,
                 db_action,
-                telecrm_svc,
-                request_id,
+                lead.to_dict(),
             )
             logger.info(
                 "SEQUENTIAL_ONBOARDING_STARTED | "

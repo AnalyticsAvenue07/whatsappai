@@ -564,7 +564,11 @@ class EmailService:
                     else:
                         from app.services.consent_service import evaluate_lead_consent
                         consent_res = evaluate_lead_consent(
-                            eligibility_db, eligibility_lead, "email", lead_id=lead_id
+                            eligibility_db,
+                            eligibility_lead,
+                            "email",
+                            lead_id=lead_id,
+                            message_purpose="ENQUIRY_RESPONSE",
                         )
                         if not consent_res.allowed:
                             suppression_reason = consent_res.reason

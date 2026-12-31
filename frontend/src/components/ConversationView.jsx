@@ -621,18 +621,17 @@ function OutreachBadge({ statusInfo, fallbackSent, fallbackStatus, consentInfo, 
         <Typography
           variant="caption"
           sx={{
-            fontFamily: 'monospace',
             fontSize: '0.66rem',
             color: textColor,
-            opacity: 0.9,
+            opacity: 0.92,
             wordBreak: 'break-word',
           }}
         >
           {consentInfo?.awaiting_permission || consentInfo?.channel_state === 'AWAITING_PERMISSION'
-            ? `AWAITING_PERMISSION: ${detailReason}`
+            ? `Awaiting Permission: ${resolved.actionableReason || detailReason}`
             : resolved.isSuppressed
-            ? `Suppressed: ${detailReason}`
-            : `Failure: ${detailReason}`}
+            ? `Suppressed: ${resolved.actionableReason || detailReason}`
+            : `Failure: ${resolved.actionableReason || detailReason}`}
           {statusInfo?.provider_error_code ? ` (Meta ${statusInfo.provider_error_code})` : ''}
         </Typography>
       )}
@@ -665,7 +664,12 @@ function OutreachBadge({ statusInfo, fallbackSent, fallbackStatus, consentInfo, 
           variant="caption"
           sx={{ fontSize: '0.62rem', color: colors.textMuted }}
         >
-          {isEmailLabel && !statusInfo?.delivered_at ? 'SMTP Accepted' : 'Sent / Accepted'}: {fmtDateTime(statusInfo.sent_at)}
+          {isEmailLabel && !statusInfo?.delivered_at
+            ? 'SMTP Accepted (Awaiting delivery confirmation)'
+            : isWaLabel && !statusInfo?.delivered_at
+            ? 'Meta Accepted (Awaiting delivery confirmation)'
+            : 'Sent / Accepted'}
+          : {fmtDateTime(statusInfo.sent_at)}
         </Typography>
       )}
       {statusInfo?.delivered_at && (
@@ -1544,10 +1548,18 @@ function ConversationViewContent() {
     try {
       const res = await recordLeadPermissions(lead?.id || leadId, payload);
       const blocked = Array.isArray(res?.blocked_by_opt_out) && res.blocked_by_opt_out.includes(permChannel);
+      const preserved = Array.isArray(res?.preserved_revocations) && res.preserved_revocations.includes(permChannel);
+      const wasQueued = permChannel === 'whatsapp'
+        ? Boolean(res?.queued?.whatsapp_scheduled)
+        : Boolean(res?.queued?.email_scheduled);
       if (blocked) {
         toast.error(`Opt-out active for ${permChannel}; grant was blocked and no message was scheduled.`);
+      } else if (preserved) {
+        toast.error(`Existing newer revocation preserved for ${permChannel}; no message was scheduled.`);
+      } else if (wasQueued) {
+        toast.success(`Verified ${permChannel} permission evidence imported and outbound job queued.`);
       } else {
-        toast.success(`Verified ${permChannel} permission evidence imported.`);
+        toast.success(`Verified ${permChannel} permission evidence imported (no new job queued).`);
       }
       setPermDialogOpen(false);
       await Promise.all([loadLead(), loadTimeline(), loadConsentStatus(), loadWorkflowStatus()]);
@@ -1775,6 +1787,11 @@ function ConversationViewContent() {
                       ].map(([label, ch]) => {
                         if (!ch) return null;
                         const disp = ch.display_status || ch.delivery_status || 'INGESTED';
+                        const dispLabel = ch.provider_display_status || (
+                          disp === 'ACCEPTED'
+                            ? (label === 'Email' ? 'SMTP Accepted' : label === 'WhatsApp' ? 'Meta Accepted' : 'Accepted')
+                            : disp
+                        );
                         const chColor =
                           disp === 'DELIVERED' || disp === 'READ'
                             ? colors.success.main
@@ -1792,7 +1809,7 @@ function ConversationViewContent() {
                                 {label}
                               </Typography>
                               <Typography variant="caption" sx={{ fontSize: '0.58rem', fontWeight: 800, fontFamily: 'monospace', color: chColor }}>
-                                {disp}
+                                {dispLabel}{ch.awaiting_delivery_confirmation ? ' • Awaiting delivery confirmation' : ''}
                               </Typography>
                             </Box>
                             <Typography variant="caption" sx={{ display: 'block', fontSize: '0.58rem', color: colors.textMuted }}>
@@ -1804,11 +1821,13 @@ function ConversationViewContent() {
                                 ch.attempt_count > 0 ? `Retries: ${ch.attempt_count}` : null,
                               ].filter(Boolean).join(' • ') || 'No dispatch timestamps yet'}
                             </Typography>
-                            {(ch.failure_reason || ch.suppression_reason) && (
-                              <Typography variant="caption" sx={{ display: 'block', fontSize: '0.58rem', fontFamily: 'monospace', color: disp === 'FAILED' ? colors.error.light : colors.warning.main }}>
-                                {disp === 'AWAITING_PERMISSION'
-                                  ? `Awaiting permission: ${ch.suppression_reason || ch.failure_reason}`
-                                  : (ch.failure_reason || ch.suppression_reason)}
+                            {(ch.actionable_reason || ch.failure_reason || ch.suppression_reason) && (
+                              <Typography variant="caption" sx={{ display: 'block', fontSize: '0.58rem', color: disp === 'FAILED' ? colors.error.light : colors.warning.main }}>
+                                {ch.actionable_reason || (
+                                  disp === 'AWAITING_PERMISSION'
+                                    ? `Awaiting permission: ${ch.suppression_reason || ch.failure_reason}`
+                                    : (ch.failure_reason || ch.suppression_reason)
+                                )}
                               </Typography>
                             )}
                           </Box>
@@ -1885,20 +1904,23 @@ function ConversationViewContent() {
                   CHANNEL ELIGIBILITY & EVIDENCE
                 </Typography>
                 {!lead?.historical_import && (
+                  consentStatus?.email?.awaiting_permission ||
+                  consentStatus?.whatsapp?.awaiting_permission
+                ) && (
                   <Button
                     size="small"
                     variant="outlined"
-                    onClick={() => openPermissionImportDialog(consentStatus?.email?.granted ? 'whatsapp' : 'email')}
+                    onClick={() => openPermissionImportDialog(consentStatus?.whatsapp?.awaiting_permission ? 'whatsapp' : 'email')}
                     sx={{ height: 22, fontSize: '0.62rem', fontWeight: 700, px: 1, borderColor: colors.borderGlow, color: colors.primary.light, textTransform: 'none' }}
                   >
-                    Import Evidence
+                    Record Missing Evidence
                   </Button>
                 )}
               </Box>
               {['email', 'whatsapp'].map((ch) => {
                 const info = consentStatus[ch] || {};
                 const granted = Boolean(info.granted);
-                const stateText = granted ? 'ELIGIBLE' : (info.status || 'SUPPRESSED');
+                const stateText = granted ? 'ELIGIBLE' : (info.channel_state || info.status || 'SUPPRESSED');
                 const badgeColor = granted ? colors.success.main : colors.warning.main;
                 const evMeta = consentStatus?.permission_evidence?.channels?.[ch] || {};
                 const classification = info.classification || evMeta.classification;

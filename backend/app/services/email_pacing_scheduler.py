@@ -149,7 +149,18 @@ class EmailPacingScheduler:
                 return None
 
             from app.services.consent_service import evaluate_lead_consent
-            consent_res = evaluate_lead_consent(db, lead, "email", lead_id=db_lead_id)
+            consent_res = evaluate_lead_consent(
+                db, lead, "email", lead_id=db_lead_id, message_purpose="ENQUIRY_RESPONSE"
+            )
+            logger.info(
+                f"CHANNEL_AUTHORIZATION_RESOLVED | lead_id={db_lead_id} | correlation_id={correlation_id} | "
+                f"channel=email | purpose=ENQUIRY_RESPONSE | allowed={consent_res.allowed} | "
+                f"status={consent_res.status} | reason={consent_res.reason}"
+            )
+            logger.info(
+                f"EMAIL_ELIGIBILITY_EVALUATED | lead_id={db_lead_id} | correlation_id={correlation_id} | "
+                f"allowed={consent_res.allowed} | status={consent_res.status} | reason={consent_res.reason}"
+            )
             if not consent_res.allowed:
                 logger.info(
                     f"EMAIL_QUEUE_ENQUEUE_SKIPPED | db_id={db_lead_id} | "
@@ -177,6 +188,15 @@ class EmailPacingScheduler:
             now_iso = datetime.now(tz=timezone.utc).isoformat()
             sched_iso = entry.scheduled_send_at.isoformat() if entry.scheduled_send_at else "immediate"
 
+            logger.info(
+                f"WELCOME_EMAIL_QUEUED | lead_id={entry.lead_id} | queue_id={entry.id} | "
+                f"correlation_id={entry.correlation_id} | scheduled_time={sched_iso} | "
+                f"queue_state={entry.status} | timestamp={now_iso}"
+            )
+            logger.info(
+                f"EMAIL_JOB_CREATED | lead_id={entry.lead_id} | queue_id={entry.id} | "
+                f"correlation_id={entry.correlation_id} | scheduled_time={sched_iso} | status={entry.status}"
+            )
             logger.info(
                 f"EMAIL_TASK_CREATED | lead_id={entry.lead_id} | correlation_id={entry.correlation_id} | "
                 f"scheduled_time={sched_iso} | status={entry.status} | timestamp={now_iso}"
@@ -324,7 +344,32 @@ class EmailPacingScheduler:
                     logger.warning(f"EMAIL_LEAD_LOCK_BUSY | lead_id={lead_id} | worker_id={worker_id}")
                     return False
 
-                crud.update_email_pacing_status(db, item.id, status="PROCESSING", worker_id=worker_id, increment_attempts=True)
+                claimed_rows = (
+                    db.query(models.EmailPacingQueue)
+                    .filter(
+                        models.EmailPacingQueue.id == item.id,
+                        models.EmailPacingQueue.status.in_(["QUEUED", "SCHEDULED"]),
+                    )
+                    .update(
+                        {
+                            models.EmailPacingQueue.status: "PROCESSING",
+                            models.EmailPacingQueue.worker_id: worker_id,
+                            models.EmailPacingQueue.attempts: models.EmailPacingQueue.attempts + 1,
+                        },
+                        synchronize_session=False,
+                    )
+                )
+                db.commit()
+                if claimed_rows == 0:
+                    logger.info(
+                        f"EMAIL_JOB_ALREADY_CLAIMED | lead_id={lead_id} | queue_id={item.id} | "
+                        f"correlation_id={correlation_id} | worker_id={worker_id}"
+                    )
+                    return False
+                logger.info(
+                    f"EMAIL_JOB_PICKED_UP | lead_id={lead_id} | queue_id={item.id} | "
+                    f"correlation_id={correlation_id} | worker_id={worker_id} | attempt={((item.attempts or 0) + 1)}"
+                )
                 logger.info(f"EMAIL_TASK_PROCESSING | lead_id={lead_id} | correlation_id={correlation_id} | worker_id={worker_id}")
             finally:
                 db.close()
@@ -345,7 +390,9 @@ class EmailPacingScheduler:
                 from app.services.consent_service import evaluate_lead_consent
                 from app.services.onboarding_workflow import OnboardingWorkflow, WorkflowStage, log_workflow_event
 
-                consent_res = evaluate_lead_consent(db, db_lead, "email", lead_id=lead_id)
+                consent_res = evaluate_lead_consent(
+                    db, db_lead, "email", lead_id=lead_id, message_purpose="ENQUIRY_RESPONSE"
+                )
                 if not consent_res.allowed:
                     skip_status = "SKIPPED_OPT_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"
                     crud.update_email_pacing_status(
@@ -553,6 +600,15 @@ class EmailPacingScheduler:
                     if not getattr(settings, k, "")
                 ]
                 if not missing_smtp:
+                    logger.info(
+                        f"SMTP_SEND_STARTED | lead_id={lead_id} | correlation_id={correlation_id} | "
+                        f"recipient={mask_email(email_addr)} | smtp_host={getattr(settings, 'SMTP_HOST', '')} | "
+                        f"timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+                    )
+                    logger.info(
+                        f"EMAIL_PROVIDER_REQUEST | lead_id={lead_id} | correlation_id={correlation_id} | "
+                        f"recipient={mask_email(email_addr)} | smtp_host={getattr(settings, 'SMTP_HOST', '')}"
+                    )
                     send_success = await _email_service.send_welcome_email(
                         name=lead_name,
                         email=email_addr,
@@ -569,6 +625,12 @@ class EmailPacingScheduler:
 
                     if last_outcome and isinstance(last_outcome.get("message_id"), str):
                         provider_msg_id = last_outcome["message_id"]
+
+                    logger.info(
+                        f"EMAIL_PROVIDER_RESPONSE | lead_id={lead_id} | correlation_id={correlation_id} | "
+                        f"accepted={bool(send_success)} | status={(last_outcome or {}).get('status', 'unknown')} | "
+                        f"message_id={provider_msg_id or 'none'} | reason={(last_outcome or {}).get('reason') or 'none'}"
+                    )
 
                     if not send_success:
                         reason = (last_outcome or {}).get("reason") or "SMTP transmission returned False or was suppressed"
@@ -644,6 +706,12 @@ class EmailPacingScheduler:
                     db.close()
 
                 exec_time = time.time() - start_time
+                logger.info(
+                    f"SMTP_ACCEPTED | lead_id={lead_id} | correlation_id={correlation_id} | "
+                    f"comm_event_id={comm_event_id} | provider_message_id={provider_msg_id or 'none'} | "
+                    f"recipient={mask_email(email_addr)} | worker_id={worker_id} | "
+                    f"execution_time={exec_time:.2f}s | timestamp={now_accepted.isoformat()}"
+                )
                 logger.info(
                     f"EMAIL_SENT_SMTP_ACCEPTED | lead_id={lead_id} | correlation_id={correlation_id} | "
                     f"comm_event_id={comm_event_id} | provider_message_id={provider_msg_id or 'none'} | "

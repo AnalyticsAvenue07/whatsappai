@@ -63,6 +63,7 @@ def env(monkeypatch):
     Base.metadata.create_all(bind=engine)
 
     monkeypatch.setattr(settings, "OUTBOUND_AUTOMATION_ENABLED", True)
+    monkeypatch.setattr(settings, "ENQUIRY_RESPONSE_EMAIL_ENABLED", False)
     monkeypatch.setattr(settings, "INDEPENDENT_CHANNEL_ONBOARDING", True)
     monkeypatch.setattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
     monkeypatch.setattr(settings, "META_GREETING_TEMPLATE_LANGUAGE", "en_US")
@@ -123,6 +124,7 @@ def env(monkeypatch):
     fake_fu_sched = MagicMock()
     fake_fu_sched.wake.return_value = None
 
+    monkeypatch.setattr("app.services.lead_communication_queue.SessionLocal", TestingSession)
     db = TestingSession()
     db.add(models.TeleCRMSyncState(id=1, initial_sync_completed=True, lock_state="LIVE_MODE"))
     db.commit()
@@ -188,11 +190,17 @@ async def test_01_new_telecrm_lead_whatsapp_permission_only(env):
         await sched._process_lead(norm, is_historical_mode=False)
 
     assert len(env["email_sched"].enqueued) == 0
-    assert len(env["queue"].pushed) == 1
-    task_type, payload, _, _ = env["queue"].pushed[0]
-    assert task_type == "whatsapp"
-    assert payload["template_name"] == "aa_freshlead_welcome_v1"
-    assert payload["language_code"] == "en_US"
+    db_chk1 = env["Session"]()
+    try:
+        lead_chk1 = crud.get_lead_by_external_id(db_chk1, "tc_wa_only_01")
+        assert db_chk1.query(models.LeadCommunicationQueue).filter_by(lead_id=lead_chk1.id).one().status == "PENDING"
+        wa_ev1 = db_chk1.query(models.CommunicationEvent).filter_by(
+            lead_id=lead_chk1.id, channel="whatsapp", message_type="WELCOME_WHATSAPP"
+        ).one()
+        assert wa_ev1.template_name == "aa_freshlead_welcome_v1"
+        assert wa_ev1.delivery_status == "QUEUED"
+    finally:
+        db_chk1.close()
     env["notif"].dispatch_for_lead_now.assert_awaited_once()
 
     db = env["Session"]()
@@ -264,9 +272,17 @@ async def test_03_new_telecrm_lead_both_permissions(env):
         await sched._process_lead(norm, is_historical_mode=False)
 
     assert len(env["email_sched"].enqueued) == 1
-    assert len(env["queue"].pushed) == 1
-    assert env["queue"].pushed[0][1]["template_name"] == "aa_freshlead_welcome_v1"
-    assert env["queue"].pushed[0][1]["language_code"] == "en_US"
+    db_chk = env["Session"]()
+    try:
+        lead_chk = crud.get_lead_by_external_id(db_chk, "tc_both_03")
+        assert db_chk.query(models.LeadCommunicationQueue).filter_by(lead_id=lead_chk.id).one().status == "PENDING"
+        wa_ev = db_chk.query(models.CommunicationEvent).filter_by(
+            lead_id=lead_chk.id, channel="whatsapp", message_type="WELCOME_WHATSAPP"
+        ).one()
+        assert wa_ev.template_name == "aa_freshlead_welcome_v1"
+        assert wa_ev.delivery_status == "QUEUED"
+    finally:
+        db_chk.close()
     env["notif"].dispatch_for_lead_now.assert_awaited_once()
 
     db = env["Session"]()
@@ -467,7 +483,7 @@ async def test_07_nested_custom_fields_and_form_data_parsing(env):
         assert wa_ev.granted is True
         assert wa_ev.evidence_ref is None
         assert len(env["email_sched"].enqueued) == 1
-        assert len(env["queue"].pushed) == 1
+        assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=lead.id).one().status == "PENDING"
     finally:
         db.close()
 
@@ -498,7 +514,12 @@ async def test_08_duplicate_polling_no_duplicate_messages(env):
     assert first_is_new is True
     assert second_is_new is False
     assert len(env["email_sched"].enqueued) == 1
-    assert len(env["queue"].pushed) == 1
+    db_chk = env["Session"]()
+    try:
+        lead_chk = crud.get_lead_by_external_id(db_chk, "tc_dup_08")
+        assert db_chk.query(models.LeadCommunicationQueue).filter_by(lead_id=lead_chk.id).count() == 1
+    finally:
+        db_chk.close()
     env["notif"].dispatch_for_lead_now.assert_awaited_once()
 
 

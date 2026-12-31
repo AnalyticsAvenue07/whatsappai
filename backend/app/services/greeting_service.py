@@ -56,6 +56,7 @@ class GreetingDecision(str, enum.Enum):
     PERMANENT_RECIPIENT_FAILURE = "PERMANENT_RECIPIENT_FAILURE"
     QUEUED_ALREADY = "QUEUED_ALREADY"
     GREETING_QUEUED = "GREETING_QUEUED"
+    AWAITING_PERMISSION = "AWAITING_PERMISSION"
     OUTBOUND_DISABLED = "OUTBOUND_DISABLED"
 
     @property
@@ -76,6 +77,7 @@ class GreetingDecision(str, enum.Enum):
             "PERMANENT_RECIPIENT_FAILURE": "PERMANENT_RECIPIENT_FAILURE",
             "QUEUED_ALREADY": "GREETING_QUEUED",
             "GREETING_QUEUED": "GREETING_QUEUED",
+            "AWAITING_PERMISSION": "AWAITING_PERMISSION",
             "OUTBOUND_DISABLED": "OUTBOUND_DISABLED",
         }
         return mapping.get(self.value, self.value)
@@ -153,6 +155,8 @@ def ensure_fresh_lead_greeting(
     if not consent_res.allowed:
         if consent_res.status == "OPTED_OUT":
             return GreetingDecision.OPTED_OUT, None, consent_res.reason
+        if consent_res.status == "UNAVAILABLE_PENDING_REVIEW":
+            return GreetingDecision.AWAITING_PERMISSION, None, consent_res.reason
         return GreetingDecision.TERMINAL, None, f"consent_suppressed:{consent_res.reason}"
 
     # 6. Audit Existing WELCOME_WHATSAPP Communication Events
@@ -232,7 +236,7 @@ def ensure_fresh_lead_greeting(
         return GreetingDecision.RETRY_ELIGIBLE, failed_ev, f"retry_eligible_{classification.category.value}"
 
     # Check fresh status rule before marking SEND_NEW
-    fresh_statuses_lower = {"fresh", "fresh lead", "new"}
+    fresh_statuses_lower = {"", "fresh", "fresh lead", "new", "new lead"}
     if lead_status_lower not in fresh_statuses_lower:
         return GreetingDecision.TERMINAL, None, f"non_fresh_status_{lead.status}"
 
@@ -522,6 +526,7 @@ def get_fresh_greeting_eligibility_counts(db: Session) -> Dict[str, int]:
             "terminal": 0,
             "opt_out": 0,
             "invalid_phone": 0,
+            "awaiting_permission": 0,
             "retryable": 0,
             "source_population": source_population,
             "unique_leads": unique_population,
@@ -555,6 +560,7 @@ def get_fresh_greeting_eligibility_counts(db: Session) -> Dict[str, int]:
         "terminal": 0,
         "opt_out": 0,
         "invalid_phone": 0,
+        "awaiting_permission": 0,
         "retryable": 0,
         "missing": 0,
     }
@@ -567,6 +573,8 @@ def get_fresh_greeting_eligibility_counts(db: Session) -> Dict[str, int]:
             counts["invalid_phone"] += 1
         elif decision == GreetingDecision.OPTED_OUT:
             counts["opt_out"] += 1
+        elif decision == GreetingDecision.AWAITING_PERMISSION:
+            counts["awaiting_permission"] += 1
         elif decision == GreetingDecision.PERMANENT_RECIPIENT_FAILURE:
             counts["permanent_failure"] += 1
         elif decision in (GreetingDecision.TERMINAL, GreetingDecision.HANDOFF):
@@ -600,6 +608,7 @@ def get_fresh_greeting_eligibility_counts(db: Session) -> Dict[str, int]:
         + counts["terminal"]
         + counts["opt_out"]
         + counts["invalid_phone"]
+        + counts["awaiting_permission"]
         + counts["missing"]
     )
     excluded_count = max(0, unique_population - eligible_count)
@@ -617,6 +626,7 @@ def get_fresh_greeting_eligibility_counts(db: Session) -> Dict[str, int]:
         "terminal": counts["terminal"],
         "opt_out": counts["opt_out"],
         "invalid_phone": counts["invalid_phone"],
+        "awaiting_permission": counts["awaiting_permission"],
         "retryable": counts["retryable"],
         # Backward compatibility aliases
         "source_population": source_population,
@@ -644,6 +654,7 @@ def audit_fresh_greeting_eligibility(db: Session) -> Dict[str, int]:
         f"duplicate_rows_removed={counts['duplicate_rows_removed']} | "
         f"eligible={counts['eligible']} | "
         f"missing={counts['missing']} | "
+        f"awaiting_permission={counts.get('awaiting_permission', 0)} | "
         f"excluded={counts['excluded']} | "
         f"source_population={counts['source_population']}"
     )
@@ -724,6 +735,7 @@ def reconcile_fresh_lead_outreach_state(
         "terminal": 0,
         "opt_out": 0,
         "invalid_phone": 0,
+        "awaiting_permission": 0,
         "retryable_failure": 0,
         "skipped": 0,
         # Aggregate & Status Attributes
@@ -747,6 +759,7 @@ def reconcile_fresh_lead_outreach_state(
             "PERMANENT_RECIPIENT_FAILURE": 0,
             "TERMINAL": 0,
             "OPTED_OUT": 0,
+            "AWAITING_PERMISSION": 0,
             "MISSING_GREETING": 0,
         },
         "details": [],
@@ -840,6 +853,10 @@ def reconcile_fresh_lead_outreach_state(
             elif decision == GreetingDecision.OPTED_OUT:
                 summary["opt_out"] += 1
                 lead_detail["action"] = "opted_out_skipped"
+
+            elif decision == GreetingDecision.AWAITING_PERMISSION:
+                summary["awaiting_permission"] += 1
+                lead_detail["action"] = "awaiting_campaign_whatsapp_permission"
 
             elif decision == GreetingDecision.PERMANENT_RECIPIENT_FAILURE:
                 summary["permanent_failure"] += 1
@@ -953,6 +970,7 @@ def reconcile_fresh_lead_outreach_state(
             + summary["terminal"]
             + summary["opt_out"]
             + summary["invalid_phone"]
+            + summary["awaiting_permission"]
             + summary["retryable_failure"]
             + summary["skipped"]
         )

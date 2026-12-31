@@ -1597,7 +1597,14 @@ class OutboundQueue:
                     else:
                         from app.services.consent_service import evaluate_lead_consent
                         consent_ch = "email" if task_type == "email" else "whatsapp"
-                        consent_res = evaluate_lead_consent(db, event.lead, consent_ch, lead_id=event.lead_id)
+                        consent_purpose = (
+                            "ENQUIRY_RESPONSE"
+                            if (consent_ch == "email" and event.message_type == "WELCOME_EMAIL")
+                            else "MARKETING"
+                        )
+                        consent_res = evaluate_lead_consent(
+                            db, event.lead, consent_ch, lead_id=event.lead_id, message_purpose=consent_purpose
+                        )
                         if not consent_res.allowed:
                             supp_st = "OPTED_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"
                             event.delivery_status = supp_st
@@ -3442,7 +3449,10 @@ class OutboundQueue:
                 raise ValueError("OUTBOUND_AUTOMATION_DISABLED")
 
             from app.services.consent_service import evaluate_lead_consent
-            consent_res = evaluate_lead_consent(None, None, "email", lead_id=lead_id)
+            email_purpose = "MARKETING" if payload.get("is_status_email") else "ENQUIRY_RESPONSE"
+            consent_res = evaluate_lead_consent(
+                None, None, "email", lead_id=lead_id, message_purpose=email_purpose
+            )
             if not consent_res.allowed:
                 logger.warning(
                     f"[{request_id}] QUEUE_EMAIL_SUPPRESSED | lead_id={lead_id} | reason={consent_res.reason}"

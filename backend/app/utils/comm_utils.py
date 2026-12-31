@@ -403,6 +403,99 @@ _GENERATED_FALLBACK_EVIDENCE_PREFIXES = (
     "lead_consent_records:",
 )
 
+CHANNEL_CONSENT_FIELD_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "email": (
+        "email_consent", "email_opt_in", "email_optin", "opt_in_email",
+        "marketing_email_consent", "consent_email", "email_marketing_consent",
+        "newsletter_consent", "email_permission", "email_consent_status",
+        "email_opt_in_status", "receive_email_updates", "email_updates",
+        "consent_to_email", "contact_via_email", "i_agree_email",
+        "email_opt_in_checkbox", "allow_email", "email_communication_consent",
+        "Email Consent", "Email Opt-In", "Email Opt-in", "Email Permission",
+        "Email Updates", "Consent to Email",
+    ),
+    "whatsapp": (
+        "whatsapp_consent", "whatsapp_opt_in", "whatsapp_optin", "opt_in_whatsapp",
+        "wa_consent", "wa_opt_in", "wa_optin", "marketing_whatsapp_consent",
+        "consent_whatsapp", "whatsapp_marketing_consent", "whatsapp_permission",
+        "wa_permission", "whatsapp_consent_status", "wa_consent_status",
+        "whatsapp_opt_in_status", "wa_opt_in_status", "receive_whatsapp_updates",
+        "whatsapp_updates", "wa_updates", "consent_to_whatsapp",
+        "contact_via_whatsapp", "i_agree_whatsapp", "whatsapp_opt_in_checkbox",
+        "allow_whatsapp", "whatsapp_communication_consent", "receive_messages_on_whatsapp",
+        "i_agree_to_whatsapp",
+        "WhatsApp Consent", "WhatsApp Opt-In", "WhatsApp Opt-in", "WhatsApp Permission",
+        "WhatsApp Updates", "Consent to WhatsApp",
+    ),
+}
+
+_GENERIC_NON_CAMPAIGN_SOURCES = frozenset({
+    "", "unknown", "n/a", "na", "none", "null", "-", "telecrm", "tele crm", "crm", "manual", "manual entry",
+})
+
+
+def get_channel_consent_field_keys(channel: str) -> Tuple[str, ...]:
+    """Return built-in + env-configured TeleCRM field keys carrying explicit channel consent."""
+    norm_ch = str(channel or "").strip().lower()
+    base = list(CHANNEL_CONSENT_FIELD_ALIASES.get(norm_ch, ()))
+    try:
+        from app.config import settings
+        extra = (
+            getattr(settings, "CAMPAIGN_EMAIL_CONSENT_KEYS", None)
+            if norm_ch == "email"
+            else getattr(settings, "CAMPAIGN_WHATSAPP_CONSENT_KEYS", None)
+        )
+        if isinstance(extra, (list, tuple, set)):
+            for k in extra:
+                ks = str(k).strip()
+                if ks and ks not in base:
+                    base.append(ks)
+    except Exception:
+        pass
+    return tuple(base)
+
+
+def resolve_campaign_provenance_source(
+    raw_source: Optional[str],
+    raw_payload: Optional[Dict],
+    containers: List[Dict],
+) -> Optional[str]:
+    """
+    Derive a factual campaign provenance identifier ONLY when genuine campaign/form
+    metadata exists in the payload (never fabricates a placeholder source).
+    """
+    fb_fid = _extract_nested_value(
+        containers, "fb_form_id", "facebook_form_id", "meta_form_id", "leadgen_form_id", "form_id"
+    )
+    source_norm = normalize_lead_source(raw_source, raw_payload)
+    if fb_fid and str(fb_fid).strip():
+        fid_clean = str(fb_fid).strip()
+        if source_norm in ("FACEBOOK", "INSTAGRAM"):
+            return f"facebook_lead_form:{fid_clean}"
+        return f"campaign_form:{fid_clean}"
+
+    try:
+        from app.config import settings
+        allow_auto = bool(getattr(settings, "CAMPAIGN_AUTO_RESOLVE_PROVENANCE_FROM_SOURCE", True))
+    except Exception:
+        allow_auto = True
+    if not allow_auto:
+        return None
+
+    campaign_id = _extract_nested_value(
+        containers, "fb_campaign_id", "facebook_campaign_id", "meta_campaign_id",
+        "campaign_id", "utm_campaign_id", "ad_campaign_id", "utm_campaign", "campaign_name",
+    )
+    if campaign_id and str(campaign_id).strip():
+        cid_clean = str(campaign_id).strip()
+        src_tag = source_norm.lower() if source_norm not in ("UNKNOWN",) else "campaign"
+        return f"campaign_source:{src_tag}:{cid_clean}"
+
+    raw_src_clean = str(raw_source or "").strip().lower()
+    if source_norm in ("FACEBOOK", "INSTAGRAM", "WEBSITE") and raw_src_clean not in _GENERIC_NON_CAMPAIGN_SOURCES:
+        return f"campaign_source:{source_norm.lower()}:{raw_src_clean.replace(' ', '_')[:64]}"
+    return None
+
 
 def is_disallowed_consent_marker(val: Optional[str]) -> bool:
     """Return True if a consent provenance string is empty or a placeholder/inferred marker."""
@@ -565,17 +658,14 @@ def extract_field_data_channel_consent(
         containers,
         *(f"{p}_consent_source" for p in ([norm_ch] + (["wa"] if norm_ch == "whatsapp" else []))),
         "consent_source", "opt_in_source",
-    ) or (
-        f"facebook_lead_form:{str(fb_form_id).strip()}"
-        if (fb_form_id and source_norm in ("FACEBOOK", "INSTAGRAM"))
-        else None
-    )
+    ) or resolve_campaign_provenance_source(raw_source, raw_payload, containers)
     ch_aliases = [norm_ch] + (["wa"] if norm_ch == "whatsapp" else [])
     default_ts_raw = _extract_nested_value(
         containers,
         *(f"{p}_{s}" for p in ch_aliases for s in ("consent_timestamp", "consent_at")),
         "consent_timestamp", "consent_at", "opt_in_timestamp", "consent_given_at",
         "leadgen_created_time", "form_submitted_at", "source_timestamp",
+        "created_on", "createdAt", "created_at", "submitted_at",
     )
     default_ev_ref = _extract_nested_value(
         containers,
@@ -858,24 +948,7 @@ def extract_source_and_permission_metadata(
                 ch_granted_raw = entry_val
 
         if ch_granted_raw is None:
-            key_names = (
-                (
-                    "email_consent", "email_opt_in", "email_optin", "opt_in_email",
-                    "marketing_email_consent", "consent_email", "email_marketing_consent",
-                    "newsletter_consent", "email_permission", "email_consent_status",
-                    "email_opt_in_status", "receive_email_updates",
-                    "Email Consent", "Email Opt-In", "Email Opt-in", "Email Permission",
-                )
-                if ch == "email"
-                else (
-                    "whatsapp_consent", "whatsapp_opt_in", "whatsapp_optin", "opt_in_whatsapp",
-                    "wa_consent", "wa_opt_in", "wa_optin", "marketing_whatsapp_consent",
-                    "consent_whatsapp", "whatsapp_marketing_consent", "whatsapp_permission",
-                    "wa_permission", "whatsapp_consent_status", "wa_consent_status",
-                    "whatsapp_opt_in_status", "wa_opt_in_status", "receive_whatsapp_updates",
-                    "WhatsApp Consent", "WhatsApp Opt-In", "WhatsApp Opt-in", "WhatsApp Permission",
-                )
-            )
+            key_names = get_channel_consent_field_keys(ch)
             ch_granted_raw = _extract_nested_value(containers, *key_names)
         if not ch_text:
             ch_text = _extract_nested_value(
@@ -889,13 +962,15 @@ def extract_source_and_permission_metadata(
                 *(f"{p}_consent_source" for p in ch_aliases),
                 "consent_source", "opt_in_source",
             )
-            if not ch_src and fb_form_id and source_norm in ("FACEBOOK", "INSTAGRAM") and ch_granted_raw is not None:
-                ch_src = f"facebook_lead_form:{str(fb_form_id).strip()}"
+            if not ch_src and ch_granted_raw is not None:
+                ch_src = resolve_campaign_provenance_source(raw_source, payload, containers)
         if not ch_ts:
             ch_ts = _extract_nested_value(
                 containers,
                 *(f"{p}_{s}" for p in ch_aliases for s in ("consent_timestamp", "consent_at")),
                 "consent_timestamp", "consent_at", "opt_in_timestamp", "consent_given_at",
+                "leadgen_created_time", "form_submitted_at", "source_timestamp",
+                "created_on", "createdAt", "created_at", "submitted_at",
             )
         if not ch_rev:
             ch_rev = _extract_nested_value(
@@ -965,24 +1040,7 @@ def extract_source_and_permission_metadata(
                     observed_bools.add(True)
                 elif rl in negative_tokens:
                     observed_bools.add(False)
-        flat_key_names = (
-            (
-                "email_consent", "email_opt_in", "email_optin", "opt_in_email",
-                "marketing_email_consent", "consent_email", "email_marketing_consent",
-                "newsletter_consent", "email_permission", "email_consent_status",
-                "email_opt_in_status", "receive_email_updates",
-                "Email Consent", "Email Opt-In", "Email Opt-in", "Email Permission",
-            )
-            if ch == "email"
-            else (
-                "whatsapp_consent", "whatsapp_opt_in", "whatsapp_optin", "opt_in_whatsapp",
-                "wa_consent", "wa_opt_in", "wa_optin", "marketing_whatsapp_consent",
-                "consent_whatsapp", "whatsapp_marketing_consent", "whatsapp_permission",
-                "wa_permission", "whatsapp_consent_status", "wa_consent_status",
-                "whatsapp_opt_in_status", "wa_opt_in_status", "receive_whatsapp_updates",
-                "WhatsApp Consent", "WhatsApp Opt-In", "WhatsApp Opt-in", "WhatsApp Permission",
-            )
-        )
+        flat_key_names = get_channel_consent_field_keys(ch)
         for c in containers:
             if not isinstance(c, dict):
                 continue

@@ -197,7 +197,7 @@ class LeadCommunicationQueueService:
                             st_up = str(comm_ev_wa.delivery_status or "").upper()
                             if comm_ev_wa.wamid or st_up in ("SENT", "DELIVERED", "READ", "COMPLETED"):
                                 already_sent = True
-                            elif st_up == "UNCERTAIN_TIMEOUT":
+                            elif st_up == "UNCERTAIN_TIMEOUT" or (st_up == "PROCESSING" and (proc_item.attempts or 0) > 0):
                                 is_uncertain = True
 
                 if already_sent:
@@ -607,7 +607,33 @@ class LeadCommunicationQueueService:
                 )
                 return False
 
-            crud.update_communication_queue_status(db, item.id, status="PROCESSING", increment_attempts=True)
+            claimed_rows = (
+                db.query(models.LeadCommunicationQueue)
+                .filter(
+                    models.LeadCommunicationQueue.id == item.id,
+                    models.LeadCommunicationQueue.status == "PENDING",
+                )
+                .update(
+                    {
+                        models.LeadCommunicationQueue.status: "PROCESSING",
+                        models.LeadCommunicationQueue.attempts: models.LeadCommunicationQueue.attempts + 1,
+                        models.LeadCommunicationQueue.started_at: datetime.now(tz=timezone.utc),
+                    },
+                    synchronize_session=False,
+                )
+            )
+            db.commit()
+            if claimed_rows == 0:
+                logger.info(
+                    f"WA_JOB_ALREADY_CLAIMED | lead_id={lead_id} | queue_id={item.id} | "
+                    f"correlation_id={correlation_id} | worker_id={worker_id}"
+                )
+                DBLockManager.release_job_lock(db, lock_key)
+                return False
+            logger.info(
+                f"WA_JOB_PICKED_UP | lead_id={lead_id} | queue_id={item.id} | "
+                f"correlation_id={correlation_id} | worker_id={worker_id} | attempt={((item.attempts or 0) + 1)}"
+            )
             logger.info(
                 f"QUEUE_LOCKED | lead_id={lead_id} | correlation_id={correlation_id} | "
                 f"comm_event_id=None | retry_count={item.attempts} | queue_position={queue_position} | "
@@ -718,8 +744,7 @@ class LeadCommunicationQueueService:
                         f"worker_id={worker_id} | execution_time={exec_time:.2f}s | reason=created_before_recovery_watermark | timestamp={now_iso}"
                     )
                     # Channel isolation: route eligible recovery email strictly through EmailPacingScheduler
-                    # after validating explicit consent, provenance/timestamp, opt-outs, historical,
-                    # closed/handoff, and duplicate-send guards. Never send email directly from recovery worker.
+                    # after validating explicit opt-out/denial/historical/closed/duplicate-send guards.
                     should_enqueue_recovery_email = False
                     if (
                         db_lead is not None
@@ -735,11 +760,11 @@ class LeadCommunicationQueueService:
                         from app.services.consent_service import evaluate_lead_consent
                         from app.services.onboarding_workflow import OnboardingWorkflow
 
-                        em_consent = evaluate_lead_consent(db, db_lead, "email", lead_id=lead_id)
+                        em_consent = evaluate_lead_consent(
+                            db, db_lead, "email", lead_id=lead_id, message_purpose="ENQUIRY_RESPONSE"
+                        )
                         if (
                             em_consent.allowed
-                            and em_consent.consent_source
-                            and em_consent.consent_timestamp
                             and not OnboardingWorkflow.is_closed_or_handoff(db_lead)
                             and not OnboardingWorkflow._has_existing_email_send_or_queue(db, db_lead)
                         ):
@@ -997,6 +1022,10 @@ class LeadCommunicationQueueService:
                     from app.services.meta_template_registry import MetaTemplateRegistry
 
                     consent_res = evaluate_lead_consent(db, db_lead, "whatsapp", lead_id=lead_id)
+                    logger.info(
+                        f"WA_ELIGIBILITY_EVALUATED | lead_id={lead_id} | correlation_id={correlation_id} | "
+                        f"allowed={consent_res.allowed} | status={consent_res.status} | reason={consent_res.reason}"
+                    )
                     if not consent_res.allowed:
                         supp_status = "OPTED_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"
                         db_lead.whatsapp_status = supp_status
@@ -1013,7 +1042,7 @@ class LeadCommunicationQueueService:
                             if not comm_supp.wamid:
                                 comm_supp.sent_at = None
                         crud.update_communication_queue_status(
-                            db, item.id, status="COMPLETED", error=f"suppressed:{consent_res.reason}"
+                            db, item.id, status=supp_status, error=f"suppressed:{consent_res.reason}"
                         )
                         if consent_res.status == "OPTED_OUT" and (
                             getattr(db_lead, "opted_out", False) or getattr(db_lead, "marketing_opted_out", False)
@@ -1174,6 +1203,17 @@ class LeadCommunicationQueueService:
                     wa_client = get_whatsapp_client()
                     try:
                         import inspect
+                        logger.info(
+                            f"META_SEND_STARTED | lead_id={lead_id} | correlation_id={correlation_id} | "
+                            f"event_id={dispatch_payload.event_id} | template={dispatch_payload.template_name} | "
+                            f"language={dispatch_payload.language} | recipient={mask_phone(dispatch_payload.recipient)} | "
+                            f"timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+                        )
+                        logger.info(
+                            f"WA_PROVIDER_REQUEST | lead_id={lead_id} | correlation_id={correlation_id} | "
+                            f"event_id={dispatch_payload.event_id} | template={dispatch_payload.template_name} | "
+                            f"language={dispatch_payload.language} | recipient={mask_phone(dispatch_payload.recipient)}"
+                        )
                         send_tmpl = getattr(wa_client, "send_template", None)
                         if callable(send_tmpl) and inspect.iscoroutinefunction(send_tmpl):
                             meta_res = await wa_client.send_template(
@@ -1217,6 +1257,11 @@ class LeadCommunicationQueueService:
                             meta_res.get("status", "accepted")
                             if isinstance(meta_res, dict)
                             else (getattr(meta_res, "status", None) or "accepted")
+                        )
+                        logger.info(
+                            f"WA_PROVIDER_RESPONSE | lead_id={lead_id} | correlation_id={correlation_id} | "
+                            f"event_id={dispatch_payload.event_id} | provider_status={prov_status} | "
+                            f"wamid={wamid or 'none'}"
                         )
                         now_sent = datetime.now(tz=timezone.utc)
                         db_lead.welcome_whatsapp_sent = True
@@ -1311,6 +1356,12 @@ class LeadCommunicationQueueService:
                         crud.update_communication_queue_status(db, item.id, status="COMPLETED")
                         DBLockManager.release_job_lock(db, lock_key)
 
+                        logger.info(
+                            f"META_ACCEPTED | lead_id={lead_id} | correlation_id={correlation_id} | "
+                            f"event_id={dispatch_payload.event_id} | wamid={wamid or 'none'} | "
+                            f"provider_status={prov_status} | phone={mask_phone(clean_phone)} | "
+                            f"timestamp={now_sent.isoformat()}"
+                        )
                         logger.info(
                             f"GREETING_META_SUCCESS | lead_id={lead_id} | correlation_id={correlation_id} | "
                             f"wamid={wamid} | phone={mask_phone(clean_phone)}"

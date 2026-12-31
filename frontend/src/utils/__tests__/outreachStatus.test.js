@@ -14,6 +14,9 @@ describe('resolveChannelDisplayStatus', () => {
 
     expect(resolveChannelDisplayStatus('whatsapp', { status: 'QUEUED', sent: false }).label).toBe('Queued');
     expect(resolveChannelDisplayStatus('whatsapp', { status: 'SENT', sent: true }).label).toBe('Sent');
+    const waAccepted = resolveChannelDisplayStatus('whatsapp', { status: 'SENT', provider_status: 'accepted', wamid: 'wamid.123', sent: true });
+    expect(waAccepted.label).toBe('Meta Accepted');
+    expect(waAccepted.awaitingDeliveryConfirmation).toBe(true);
     expect(resolveChannelDisplayStatus('whatsapp', { status: 'DELIVERED', sent: true }).label).toBe('Delivered');
     expect(resolveChannelDisplayStatus('whatsapp', { status: 'READ', sent: true }).label).toBe('Read');
     expect(resolveChannelDisplayStatus('whatsapp', { status: 'DEAD_LETTER', sent: false }).label).toBe('Dead Letter');
@@ -35,6 +38,15 @@ describe('resolveChannelDisplayStatus', () => {
     expect(res.label).toBe('Suppressed');
     expect(res.isSuppressed).toBe(true);
     expect(res.reason).toBe('consent_evidence_unavailable_pending_review');
+    expect(res.actionableReason).toMatch(/Campaign WhatsApp opt-in/i);
+
+    const enquiryEmail = resolveChannelDisplayStatus(
+      'email',
+      { status: 'NOT_SENT', sent: false },
+      { consentInfo: { granted: false, enquiry_response_eligible: true, status: 'UNAVAILABLE_PENDING_REVIEW' } }
+    );
+    expect(enquiryEmail.label).toBe('Pending');
+    expect(enquiryEmail.isSuppressed).toBe(false);
 
     const optedOut = resolveChannelDisplayStatus(
       'email',

@@ -222,10 +222,14 @@ async def record_lead_permissions(
     non-opted-out channels without affecting the other channel.
     """
     import uuid
+    import logging
     from datetime import datetime, timezone
-    from app.services.consent_service import ConsentService
+    from app.services.consent_service import ConsentService, evaluate_lead_consent
     from app.services.onboarding_workflow import OnboardingWorkflow
     from app.utils.comm_utils import extract_source_and_permission_metadata, validate_email
+
+    perm_logger = logging.getLogger(__name__)
+    req_id = f"perm_{uuid.uuid4().hex[:10]}"
 
     lead = crud.get_lead(db, lead_id)
     if not lead:
@@ -258,6 +262,12 @@ async def record_lead_permissions(
     for ch, p_val in validated.items():
         if p_val is None:
             continue
+        perm_logger.info(
+            f"[{req_id}] PERMISSION_EVIDENCE_RECEIVED | lead_id={lead.id} | channel={ch} | "
+            f"requested_grant={p_val['granted']} | source={p_val['source']} | "
+            f"evidence_ref={p_val['evidence_ref']} | timestamp={p_val['timestamp']} | "
+            f"recorded_by={p_val['recorded_by']}"
+        )
         ts_dt = datetime.fromisoformat(p_val["timestamp"])
         rev_dt = datetime.fromisoformat(p_val["revoked_at"]) if p_val.get("revoked_at") else None
 
@@ -276,6 +286,10 @@ async def record_lead_permissions(
                 prev_ref = prev_ref.replace(tzinfo=timezone.utc)
             if p_val["granted"] and prev_ref is not None and ts_dt <= prev_ref:
                 preserved_revocations.append(ch)
+                perm_logger.info(
+                    f"[{req_id}] PERMISSION_REVOCATION_PRESERVED | lead_id={lead.id} | channel={ch} | "
+                    f"incoming_ts={p_val['timestamp']} | preserved_ref={prev_ref.isoformat()}"
+                )
                 continue
 
         # Never silently grant over active opt-out flags
@@ -337,14 +351,26 @@ async def record_lead_permissions(
         db.commit()
         db.refresh(lead)
 
+    # Reevaluate eligibility independently for each updated channel
+    for ch in recorded_channels:
+        eval_res = evaluate_lead_consent(db, lead, ch, lead_id=lead.id)
+        perm_logger.info(
+            f"[{req_id}] PERMISSION_ELIGIBILITY_REEVALUATED | lead_id={lead.id} | channel={ch} | "
+            f"allowed={eval_res.allowed} | status={eval_res.status} | reason={eval_res.reason} | "
+            f"blocked_by_opt_out={ch in blocked_by_opt_out}"
+        )
+
     # Automatically schedule any newly granted, eligible channel (respects OUTBOUND_AUTOMATION_ENABLED)
-    req_id = f"perm_{uuid.uuid4().hex[:10]}"
     queued = {"email_scheduled": False, "whatsapp_scheduled": False}
     from app.config import settings
     from app.services.onboarding_workflow import WorkflowStage
     if getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False) and not OnboardingWorkflow.is_closed_or_handoff(lead):
         if "email" in recorded_channels and effective_grants.get("email"):
-            if lead.email and validate_email(lead.email) and not OnboardingWorkflow._has_existing_email_send_or_queue(db, lead):
+            if not lead.email or not validate_email(lead.email):
+                perm_logger.info(f"[{req_id}] EMAIL_JOB_SKIPPED | lead_id={lead.id} | reason=missing_or_invalid_email")
+            elif OnboardingWorkflow._has_existing_email_send_or_queue(db, lead):
+                perm_logger.info(f"[{req_id}] EMAIL_JOB_SKIPPED | lead_id={lead.id} | reason=already_sent_or_queued")
+            else:
                 from app.services.email_pacing_scheduler import get_email_pacing_scheduler
                 ep = get_email_pacing_scheduler().enqueue_lead(lead.id, req_id)
                 queued["email_scheduled"] = ep is not None and getattr(ep, "status", None) in ("QUEUED", "SCHEDULED", "COMPLETED")
@@ -360,6 +386,14 @@ async def record_lead_permissions(
                         request_id=req_id,
                     )
                     db.commit()
+                    perm_logger.info(
+                        f"[{req_id}] EMAIL_JOB_CREATED | lead_id={lead.id} | channel=email | "
+                        f"queue_id={getattr(ep, 'id', None)} | status={getattr(ep, 'status', None)}"
+                    )
+                else:
+                    perm_logger.warning(
+                        f"[{req_id}] EMAIL_JOB_SKIPPED | lead_id={lead.id} | reason=enqueue_returned_none_or_inactive"
+                    )
         if "whatsapp" in recorded_channels and effective_grants.get("whatsapp"):
             wa_res = OnboardingWorkflow.schedule_welcome_whatsapp_for_lead(
                 db, lead, request_id=req_id, trigger_source="explicit_permission_recorded", advance_stage=False
@@ -375,6 +409,18 @@ async def record_lead_permissions(
                     delivery_status="QUEUED",
                     request_id=req_id,
                 )
+            else:
+                perm_logger.info(
+                    f"[{req_id}] WA_JOB_SKIPPED | lead_id={lead.id} | reason={wa_res.get('reason')}"
+                )
+    elif not getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
+        perm_logger.info(
+            f"[{req_id}] PERMISSION_DISPATCH_SKIPPED | lead_id={lead.id} | reason=outbound_automation_disabled"
+        )
+    else:
+        perm_logger.info(
+            f"[{req_id}] PERMISSION_DISPATCH_SKIPPED | lead_id={lead.id} | reason=closed_or_handoff"
+        )
 
     return {
         "lead_id": lead.id,

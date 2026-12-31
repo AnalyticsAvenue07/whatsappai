@@ -30,12 +30,50 @@ const CONSENT_SUPPRESSED_STATES = new Set([
   'INVALID_LEAD',
 ]);
 
+const HUMAN_REASON_MAP = {
+  consent_evidence_unavailable_pending_review:
+    'Campaign WhatsApp opt-in was not included in the TeleCRM payload. Enable opt-in field capture at the campaign source to dispatch automatically.',
+  missing_consent_source:
+    'Opt-in flag present without a valid campaign/form source identifier.',
+  missing_consent_timestamp:
+    'Opt-in flag present without a valid submission timestamp.',
+  channel_consent_denied:
+    'Recipient explicitly declined outreach on this channel.',
+  consent_revoked_or_denied:
+    'Permission was revoked or denied on this channel.',
+  global_opt_out:
+    'Recipient opted out of all automated messages.',
+  marketing_opt_out:
+    'Recipient opted out of marketing communications.',
+  email_unsubscribed:
+    'Recipient unsubscribed from emails.',
+  whatsapp_opted_out:
+    'Recipient opted out of WhatsApp messages.',
+  historical_import:
+    'Historical CRM import — automated outreach is permanently disabled.',
+};
+
+export function formatActionableReason(reason) {
+  if (!reason) return null;
+  const key = String(reason).trim().toLowerCase();
+  if (HUMAN_REASON_MAP[key]) return HUMAN_REASON_MAP[key];
+  if (key.startsWith('invalid_phone')) {
+    return `Phone number failed validation (${reason}). Fix the phone number to enable WhatsApp.`;
+  }
+  if (key.includes('missing_or_invalid_email') || key.includes('invalid email')) {
+    return 'Email address is missing or invalid.';
+  }
+  return reason;
+}
+
 /**
  * Resolve an authoritative UI display status for welcome_email / welcome_whatsapp / crm_notification.
  * Guarantees that:
  *  - Suppressed, opted-out, revoked, or consent-blocked channels NEVER render as merely "Pending".
  *  - Queued / Scheduled / Retry Queued / Processing are distinct from Pending.
- *  - Email SMTP acceptance ("SMTP Accepted") and WhatsApp acceptance ("Sent") are distinct from "Delivered" and "Read".
+ *  - Email SMTP acceptance ("SMTP Accepted") and WhatsApp acceptance ("Meta Accepted" / "Sent")
+ *    are distinct from "Delivered" and "Read".
+ *  - Awaiting delivery confirmation is explicitly exposed when accepted but not yet delivered.
  *  - Provider failures and uncertain timeouts render as "Failed" / "Dead Letter".
  */
 export function resolveChannelDisplayStatus(channel, statusInfo, options = {}) {
@@ -92,7 +130,9 @@ export function resolveChannelDisplayStatus(channel, statusInfo, options = {}) {
       reason = reason || 'historical_import';
     } else if (consentInfo && consentInfo.granted === false) {
       const cState = String(consentInfo.status || consentInfo.policy_status || '').toUpperCase();
-      if (CONSENT_SUPPRESSED_STATES.has(cState)) {
+      if (isEmail && consentInfo.enquiry_response_eligible) {
+        // One-time requested enquiry response email is eligible independently of marketing consent
+      } else if (CONSENT_SUPPRESSED_STATES.has(cState)) {
         raw = cState === 'OPTED_OUT' ? 'OPTED_OUT' : 'SUPPRESSED';
         reason = reason || consentInfo.reason || cState.toLowerCase();
       }
@@ -103,6 +143,7 @@ export function resolveChannelDisplayStatus(channel, statusInfo, options = {}) {
   let label = 'Pending';
   let category = 'pending';
 
+  let awaitingDeliveryConfirmation = false;
   if (isStaleQueued) {
     label = 'Stale (Not in Queue)';
     category = 'warning';
@@ -113,7 +154,17 @@ export function resolveChannelDisplayStatus(channel, statusInfo, options = {}) {
     label = 'Delivered';
     category = 'delivered';
   } else if (SENT_STATUSES.has(raw)) {
-    label = isEmail ? 'SMTP Accepted' : 'Sent';
+    const provStatus = String(statusInfo?.provider_status || '').toLowerCase();
+    const hasMetaId = Boolean(statusInfo?.wamid || statusInfo?.meta_message_id);
+    if (isEmail) {
+      label = 'SMTP Accepted';
+      awaitingDeliveryConfirmation = true;
+    } else if (isWa && (provStatus === 'accepted' || hasMetaId)) {
+      label = 'Meta Accepted';
+      awaitingDeliveryConfirmation = true;
+    } else {
+      label = 'Sent';
+    }
     category = 'sent';
   } else if (raw === 'PROCESSING' || queueState === 'PROCESSING_ACTIVE') {
     label = 'Processing';
@@ -146,6 +197,8 @@ export function resolveChannelDisplayStatus(channel, statusInfo, options = {}) {
     label,
     category,
     reason,
+    actionableReason: formatActionableReason(reason),
+    awaitingDeliveryConfirmation,
     isStaleQueued,
     isSuppressed: category === 'suppressed',
     isFailed: category === 'failed',

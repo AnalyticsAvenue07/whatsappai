@@ -197,10 +197,15 @@ def _hash_recipient(value: Optional[str]) -> Optional[str]:
 
 
 def _parse_bool_consent(val: Any) -> Optional[bool]:
-    """Return True if explicitly affirmative, False if explicitly negative, None if unknown/absent."""
+    """Return True if explicitly affirmative, False if explicitly negative, None if unknown/absent.
+
+    Safely handles booleans, 0/1 flags, strings, single/uniform checkbox arrays
+    (e.g. ['Yes'] / ['No']), and nested checkbox dicts (e.g. {'value': True}, {'checked': False}).
+    Empty arrays, mixed/conflicting arrays, and ambiguous strings return None (fail closed).
+    """
     if isinstance(val, bool):
         return val
-    if isinstance(val, (int, float)) and val in (0, 1):
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and val in (0, 1):
         return bool(val)
     if isinstance(val, str):
         clean = val.strip().lower()
@@ -208,6 +213,21 @@ def _parse_bool_consent(val: Any) -> Optional[bool]:
             return True
         if clean in _NEGATIVE_VALUES:
             return False
+        return None
+    if isinstance(val, (list, tuple, set)):
+        if not val:
+            return None
+        parsed_items = [_parse_bool_consent(x) for x in val]
+        if any(p is None for p in parsed_items):
+            return None
+        if True in parsed_items and False in parsed_items:
+            return None
+        return parsed_items[0]
+    if isinstance(val, dict):
+        for k in ("granted", "opt_in", "checked", "selected", "selection", "value", "status"):
+            if k in val and val[k] is not None:
+                return _parse_bool_consent(val[k])
+        return None
     return None
 
 
@@ -544,12 +564,15 @@ class HistoricalTeleCRMCampaignService:
         from app.utils.comm_utils import (
             collect_nested_consent_entries,
             collect_payload_containers,
+            get_channel_consent_field_keys,
             is_disallowed_consent_marker,
             is_generated_fallback_evidence_ref,
+            resolve_campaign_provenance_source,
         )
         raw_data = lead.data if isinstance(getattr(lead, "data", None), dict) else {}
         named_containers, _ = collect_payload_containers(raw_data)
         containers = tuple(named_containers)
+        plain_containers = [c for _, c in containers]
         nested_consent_entries = collect_nested_consent_entries(named_containers, channel)
 
         def _first_in_containers(*keys: str) -> Any:
@@ -568,11 +591,7 @@ class HistoricalTeleCRMCampaignService:
             if src is None or not str(src).strip():
                 src = _first_in_containers("consent_source", "opt_in_source")
             if src is None or not str(src).strip():
-                fb_fid = _first_in_containers("fb_form_id", "facebook_form_id", "meta_form_id", "leadgen_form_id", "form_id")
-                if fb_fid and str(fb_fid).strip():
-                    from app.utils.comm_utils import normalize_lead_source
-                    if normalize_lead_source(getattr(lead, "source", None), raw_data) in ("FACEBOOK", "INSTAGRAM"):
-                        src = f"facebook_lead_form:{str(fb_fid).strip()}"
+                src = resolve_campaign_provenance_source(getattr(lead, "source", None), raw_data, plain_containers)
             ts_raw = _first_in_containers(
                 *(f"{pfx}_consent_timestamp" for pfx in aliases),
                 *(f"{pfx}_consent_at" for pfx in aliases),
@@ -586,6 +605,10 @@ class HistoricalTeleCRMCampaignService:
                     "leadgen_created_time",
                     "form_submitted_at",
                     "source_timestamp",
+                    "created_on",
+                    "createdAt",
+                    "created_at",
+                    "submitted_at",
                 )
             src_str = str(src).strip() if src is not None and str(src).strip() else None
             return src_str, _parse_optional_timestamp(ts_raw), ts_raw
@@ -709,50 +732,7 @@ class HistoricalTeleCRMCampaignService:
             )
 
         # Detect conflicting or ambiguous consent signals across nested & flat TeleCRM keys
-        channel_keys = (
-            (
-                "email_consent",
-                "email_opt_in",
-                "email_optin",
-                "opt_in_email",
-                "marketing_email_consent",
-                "consent_email",
-                "email_marketing_consent",
-                "newsletter_consent",
-                "email_permission",
-                "email_consent_status",
-                "email_opt_in_status",
-                "receive_email_updates",
-                "Email Consent",
-                "Email Opt-In",
-                "Email Opt-in",
-                "Email Permission",
-            )
-            if channel == "email"
-            else (
-                "whatsapp_consent",
-                "whatsapp_opt_in",
-                "whatsapp_optin",
-                "opt_in_whatsapp",
-                "wa_consent",
-                "wa_opt_in",
-                "wa_optin",
-                "marketing_whatsapp_consent",
-                "consent_whatsapp",
-                "whatsapp_marketing_consent",
-                "whatsapp_permission",
-                "wa_permission",
-                "whatsapp_consent_status",
-                "wa_consent_status",
-                "whatsapp_opt_in_status",
-                "wa_opt_in_status",
-                "receive_whatsapp_updates",
-                "WhatsApp Consent",
-                "WhatsApp Opt-In",
-                "WhatsApp Opt-in",
-                "WhatsApp Permission",
-            )
-        )
+        channel_keys = get_channel_consent_field_keys(channel)
         observed_parsed: List[Optional[bool]] = []
         for _, cn_val in nested_consent_entries:
             if isinstance(cn_val, dict):
@@ -859,50 +839,7 @@ class HistoricalTeleCRMCampaignService:
                 return _validate_data_grant(src, ts_iso, ts_raw, ev_ref)
 
         # 3b. Channel-specific flat keys in fields or raw_data
-        channel_keys = (
-            (
-                "email_consent",
-                "email_opt_in",
-                "email_optin",
-                "opt_in_email",
-                "marketing_email_consent",
-                "consent_email",
-                "email_marketing_consent",
-                "newsletter_consent",
-                "email_permission",
-                "email_consent_status",
-                "email_opt_in_status",
-                "receive_email_updates",
-                "Email Consent",
-                "Email Opt-In",
-                "Email Opt-in",
-                "Email Permission",
-            )
-            if channel == "email"
-            else (
-                "whatsapp_consent",
-                "whatsapp_opt_in",
-                "whatsapp_optin",
-                "opt_in_whatsapp",
-                "wa_consent",
-                "wa_opt_in",
-                "wa_optin",
-                "marketing_whatsapp_consent",
-                "consent_whatsapp",
-                "whatsapp_marketing_consent",
-                "whatsapp_permission",
-                "wa_permission",
-                "whatsapp_consent_status",
-                "wa_consent_status",
-                "whatsapp_opt_in_status",
-                "wa_opt_in_status",
-                "receive_whatsapp_updates",
-                "WhatsApp Consent",
-                "WhatsApp Opt-In",
-                "WhatsApp Opt-in",
-                "WhatsApp Permission",
-            )
-        )
+        channel_keys = get_channel_consent_field_keys(channel)
         for container_name, container in containers:
             if not isinstance(container, dict):
                 continue

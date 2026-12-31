@@ -1003,7 +1003,20 @@ class LeadSyncScheduler:
                     # Idempotent consent check even if top-level lead columns were unchanged
                     if not getattr(existing_lead, "historical_import", False) and isinstance(lead.raw_payload, dict):
                         from app.services.consent_service import ConsentService
-                        ConsentService.sync_explicit_consent_from_payload(db, existing_lead, lead.raw_payload)
+                        from app.utils.comm_utils import extract_source_and_permission_metadata
+                        recorded_c = ConsentService.sync_explicit_consent_from_payload(db, existing_lead, lead.raw_payload)
+                        if recorded_c:
+                            merged_c = ConsentService.merge_preserving_consent_data(
+                                existing_lead.data if isinstance(existing_lead.data, dict) else None,
+                                lead.raw_payload,
+                            )
+                            src_meta_c = extract_source_and_permission_metadata(
+                                existing_lead.source,
+                                merged_c if isinstance(merged_c, dict) else lead.raw_payload,
+                            )
+                            existing_lead.data = merged_c if isinstance(merged_c, dict) else lead.raw_payload
+                            existing_lead.permission_evidence = src_meta_c.get("permission_evidence") or existing_lead.permission_evidence
+                            db.commit()
                     logger.debug(
                         f"LEAD_SYNC_SKIPPED_NO_CHANGES | lead_id={lead.lead_id}"
                     )
@@ -1030,7 +1043,9 @@ class LeadSyncScheduler:
                                     and not OnboardingWorkflow.is_closed_or_handoff(existing_lead)
                                     and not OnboardingWorkflow._has_existing_email_send_or_queue(db, existing_lead)
                                 ):
-                                    em_consent_ex = evaluate_lead_consent(db, existing_lead, "email", lead_id=existing_lead.id)
+                                    em_consent_ex = evaluate_lead_consent(
+                                        db, existing_lead, "email", lead_id=existing_lead.id, message_purpose="ENQUIRY_RESPONSE"
+                                    )
                                     if em_consent_ex.allowed:
                                         from app.services.email_pacing_scheduler import get_email_pacing_scheduler
                                         ep_entry = get_email_pacing_scheduler().enqueue_lead(existing_lead.id, exist_req_id)
@@ -1045,16 +1060,19 @@ class LeadSyncScheduler:
                                                 delivery_status="SCHEDULED",
                                                 request_id=exist_req_id,
                                             )
-                                        try:
-                                            crud.create_awareness_followup_sequence(
-                                                db,
-                                                lead_id=existing_lead.id,
-                                                lead_created_at=existing_lead.created_at or datetime.now(tz=timezone.utc),
-                                                window_start_hour=settings.AWARENESS_SEND_WINDOW_START_HOUR,
-                                                window_end_hour=settings.AWARENESS_SEND_WINDOW_END_HOUR,
-                                            )
-                                        except Exception:
-                                            pass
+                                        if evaluate_lead_consent(
+                                            db, existing_lead, "email", lead_id=existing_lead.id, message_purpose="MARKETING"
+                                        ).allowed:
+                                            try:
+                                                crud.create_awareness_followup_sequence(
+                                                    db,
+                                                    lead_id=existing_lead.id,
+                                                    lead_created_at=existing_lead.created_at or datetime.now(tz=timezone.utc),
+                                                    window_start_hour=settings.AWARENESS_SEND_WINDOW_START_HOUR,
+                                                    window_end_hour=settings.AWARENESS_SEND_WINDOW_END_HOUR,
+                                                )
+                                            except Exception:
+                                                pass
                                     else:
                                         desired_em_st = "OPTED_OUT" if em_consent_ex.status == "OPTED_OUT" else "SUPPRESSED"
                                         if str(getattr(existing_lead, "email_status", "") or "").upper() not in (
@@ -1072,29 +1090,37 @@ class LeadSyncScheduler:
                             enqueue_fresh_lead_greeting,
                             GreetingDecision,
                         )
+                        from app.services.onboarding_workflow import OnboardingWorkflow, WorkflowStage
                         decision, ev, reason = ensure_fresh_lead_greeting(existing_lead, db)
                         if decision in (GreetingDecision.SEND_NEW, GreetingDecision.RETRY_ELIGIBLE):
                             logger.info(
                                 f"[{exist_req_id}] EXISTING_LEAD_GREETING_ELIGIBLE | lead_id={existing_lead.id} | "
                                 f"external_id={lead.lead_id} | decision={decision.value} | reason={reason}"
                             )
-                            enq_ok = enqueue_fresh_lead_greeting(existing_lead, db, exist_req_id, decision, existing_event=ev)
-                            if enq_ok:
-                                try:
-                                    from app.services.onboarding_workflow import OnboardingWorkflow, WorkflowStage
-                                    existing_lead.whatsapp_status = "QUEUED"
-                                    OnboardingWorkflow.transition_stage(
-                                        db,
-                                        existing_lead,
-                                        WorkflowStage.WELCOME_WHATSAPP_SCHEDULED,
-                                        commit=True,
-                                        channel="whatsapp",
-                                        delivery_status="QUEUED",
-                                        request_id=exist_req_id,
-                                    )
-                                except Exception as wf_ex_err:
-                                    logger.warning(f"[{exist_req_id}] EXISTING_LEAD_WA_STAGE_WARN | lead_id={existing_lead.id} | err={wf_ex_err}")
-                        elif decision == GreetingDecision.OPTED_OUT or (
+                            wa_sched = OnboardingWorkflow.schedule_welcome_whatsapp_for_lead(
+                                db,
+                                existing_lead,
+                                request_id=exist_req_id,
+                                trigger_source="telecrm_sync_update",
+                                advance_stage=True,
+                            )
+                            if not wa_sched.get("scheduled") and decision == GreetingDecision.RETRY_ELIGIBLE:
+                                enq_ok = enqueue_fresh_lead_greeting(existing_lead, db, exist_req_id, decision, existing_event=ev)
+                                if enq_ok:
+                                    try:
+                                        existing_lead.whatsapp_status = "QUEUED"
+                                        OnboardingWorkflow.transition_stage(
+                                            db,
+                                            existing_lead,
+                                            WorkflowStage.WELCOME_WHATSAPP_SCHEDULED,
+                                            commit=True,
+                                            channel="whatsapp",
+                                            delivery_status="QUEUED",
+                                            request_id=exist_req_id,
+                                        )
+                                    except Exception as wf_ex_err:
+                                        logger.warning(f"[{exist_req_id}] EXISTING_LEAD_WA_STAGE_WARN | lead_id={existing_lead.id} | err={wf_ex_err}")
+                        elif decision in (GreetingDecision.OPTED_OUT, GreetingDecision.AWAITING_PERMISSION) or (
                             decision == GreetingDecision.TERMINAL and str(reason or "").startswith("consent_suppressed:")
                         ):
                             desired_wa_st = "OPTED_OUT" if decision == GreetingDecision.OPTED_OUT else "SUPPRESSED"
@@ -1227,6 +1253,18 @@ class LeadSyncScheduler:
                     return True
 
                 logger.info(
+                    f"[{request_id}] NEW_LEAD_DETECTED | external_id={lead.lead_id} | "
+                    f"source={lead.source or 'UNKNOWN'} | source_normalized={getattr(lead, 'source_normalized', None) or 'UNKNOWN'} | "
+                    f"phone={mask_phone(lead.phone)} | email={mask_email(lead.email)} | timestamp={now_utc.isoformat()}"
+                )
+                logger.info(
+                    f"[{request_id}] CAMPAIGN_SOURCE_IDENTIFIED | external_id={lead.lead_id} | "
+                    f"source_normalized={getattr(lead, 'source_normalized', None) or 'UNKNOWN'} | "
+                    f"campaign_id={getattr(lead, 'fb_campaign_id', None) or 'none'} | "
+                    f"form_id={getattr(lead, 'fb_form_id', None) or 'none'} | "
+                    f"ad_id={getattr(lead, 'fb_ad_id', None) or 'none'} | timestamp={now_utc.isoformat()}"
+                )
+                logger.info(
                     f"[{request_id}] LEAD_CLASSIFIED | lead_id={lead.lead_id} | classification=NEW_FRESH_LEAD | "
                     f"status={lead.status or 'Fresh Lead'} | historical=False"
                 )
@@ -1275,14 +1313,20 @@ class LeadSyncScheduler:
                         logger.warning(f"[{request_id}] CONSENT_LINK_CREATE_WARN | lead_id={new_lead.id} | err={link_err}")
 
                 logger.info(
+                    f"[{request_id}] NEW_LEAD_IMPORTED | external_id={lead.lead_id} | db_id={new_lead.id} | "
+                    f"source_normalized={getattr(new_lead, 'source_normalized', None) or 'UNKNOWN'} | "
+                    f"historical_import=False | timestamp={now_utc.isoformat()}"
+                )
+                logger.info(
                     f"[{request_id}] LEAD_IMPORTED | lead_id={lead.lead_id} | name={lead.name} | "
                     f"db_id={new_lead.id} | historical_import=False | communication_pending=True"
                 )
 
-                # Start durable sequential onboarding:
+                # Start durable independent onboarding:
                 # 1. Enqueue & immediately attempt internal CRM group notification (`Crm Testing`)
-                # 2. Schedule welcome email at ingestion_time + 3 minutes
-                # 3. Defer welcome WhatsApp strictly until email acceptance (unless email inapplicable/suppressed)
+                # 2. Schedule requested enquiry-response welcome email immediately (independent of WA)
+                # 3. Schedule approved Meta WhatsApp template in durable LeadCommunicationQueue
+                #    when campaign WhatsApp authorization is verified (eliminating in-memory split-brain)
                 from app.services.onboarding_workflow import OnboardingWorkflow
                 onb_res = OnboardingWorkflow.start_lead_onboarding(
                     db,
@@ -1290,7 +1334,7 @@ class LeadSyncScheduler:
                     raw_payload=lead.raw_payload,
                     request_id=request_id,
                     trigger_source="telecrm_sync",
-                    enqueue_whatsapp_if_email_inapplicable=False,
+                    enqueue_whatsapp_if_email_inapplicable=True,
                 )
 
                 # Immediately attempt internal CRM group notification when queued in LeadGroupNotificationQueue
@@ -1301,184 +1345,8 @@ class LeadSyncScheduler:
                     except Exception as notif_dispatch_err:
                         logger.warning(f"[{request_id}] LEAD_GROUP_NOTIF_IMMEDIATE_WARN | lead_id={new_lead.id} | error={notif_dispatch_err}")
 
-                # Enqueue immediate WhatsApp welcome independently (when INDEPENDENT_CHANNEL_ONBOARDING=True)
-                # or when email is inapplicable/consent-suppressed in legacy sequential mode.
+                # Ensure missing phone is explicitly marked SKIPPED (never left silently stuck)
                 if (
-                    (getattr(settings, "INDEPENDENT_CHANNEL_ONBOARDING", True) or not onb_res.get("email_scheduled"))
-                    and not onb_res.get("whatsapp_scheduled")
-                    and new_lead.phone
-                    and not getattr(new_lead, "historical_import", False)
-                    and getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False)
-                ):
-                    wa_event = None
-                    try:
-                        from app.models import CommunicationEvent
-                        from app.services.outbound_queue import get_outbound_queue, QueuePriority
-                        from app.services.consent_service import evaluate_lead_consent
-                        from app.services.meta_template_registry import MetaTemplateRegistry
-
-                        email_blocked, block_reason = OnboardingWorkflow._is_email_stage_blocking_whatsapp(db, new_lead)
-                        has_reply, reply_reason = OnboardingWorkflow.has_incoming_conversation_or_reply(db, new_lead)
-                        if email_blocked:
-                            logger.info(
-                                f"[{request_id}] CANDIDATE_WHATSAPP_DEFERRED | lead_id={new_lead.id} | reason={block_reason}"
-                            )
-                        elif OnboardingWorkflow.is_closed_or_handoff(new_lead):
-                            new_lead.whatsapp_status = "SUPPRESSED"
-                            db.commit()
-                            logger.info(
-                                f"[{request_id}] CANDIDATE_WHATSAPP_SUPPRESSED | lead_id={new_lead.id} | reason=closed_or_handoff"
-                            )
-                        elif has_reply:
-                            new_lead.whatsapp_status = "SUPPRESSED"
-                            db.commit()
-                            logger.info(
-                                f"[{request_id}] CANDIDATE_WHATSAPP_SUPPRESSED | lead_id={new_lead.id} | reason={reply_reason}"
-                            )
-                        elif OnboardingWorkflow._has_existing_whatsapp_send_or_queue(db, new_lead):
-                            logger.info(
-                                f"[{request_id}] CANDIDATE_WHATSAPP_SUPPRESSED | lead_id={new_lead.id} | reason=already_sent_or_queued"
-                            )
-                        else:
-                            from app.utils.comm_utils import validate_phone_number
-                            phone_ok, clean_wa_phone, phone_err = validate_phone_number(new_lead.phone)
-                            if not phone_ok:
-                                supp_reason = f"invalid_phone_number:{phone_err or 'invalid'}"
-                                new_lead.whatsapp_status = "SUPPRESSED"
-                                wa_supp_ev = (
-                                    db.query(CommunicationEvent)
-                                    .filter(
-                                        CommunicationEvent.lead_id == new_lead.id,
-                                        CommunicationEvent.channel == "whatsapp",
-                                        CommunicationEvent.message_type == "WELCOME_WHATSAPP",
-                                    )
-                                    .first()
-                                )
-                                if wa_supp_ev and str(wa_supp_ev.delivery_status or "").upper() not in ("SENT", "DELIVERED", "READ"):
-                                    wa_supp_ev.delivery_status = "SUPPRESSED"
-                                    wa_supp_ev.whatsapp_status = "SUPPRESSED"
-                                    wa_supp_ev.suppression_reason = supp_reason
-                                    wa_supp_ev.failure_reason = supp_reason
-                                db.commit()
-                                logger.info(
-                                    f"[{request_id}] CANDIDATE_WHATSAPP_SUPPRESSED | lead_id={new_lead.id} | "
-                                    f"reason={supp_reason}"
-                                )
-                            else:
-                                consent_res = evaluate_lead_consent(db, new_lead, "whatsapp", lead_id=new_lead.id)
-                                if not consent_res.allowed:
-                                    supp_status = "OPTED_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"
-                                    new_lead.whatsapp_status = supp_status
-                                    wa_supp_ev = (
-                                        db.query(CommunicationEvent)
-                                        .filter(
-                                            CommunicationEvent.lead_id == new_lead.id,
-                                            CommunicationEvent.channel == "whatsapp",
-                                            CommunicationEvent.message_type == "WELCOME_WHATSAPP",
-                                        )
-                                        .first()
-                                    )
-                                    if wa_supp_ev and str(wa_supp_ev.delivery_status or "").upper() not in ("SENT", "DELIVERED", "READ"):
-                                        wa_supp_ev.delivery_status = supp_status
-                                        wa_supp_ev.whatsapp_status = supp_status
-                                        wa_supp_ev.suppression_reason = consent_res.reason
-                                        wa_supp_ev.failure_reason = consent_res.reason
-                                    db.commit()
-                                    logger.info(
-                                        f"[{request_id}] "
-                                        f"{'CANDIDATE_WHATSAPP_AWAITING_PERMISSION' if consent_res.status == 'UNAVAILABLE_PENDING_REVIEW' else 'CANDIDATE_WHATSAPP_SUPPRESSED'} "
-                                        f"| lead_id={new_lead.id} | status={supp_status} | reason={consent_res.reason}"
-                                    )
-                                else:
-                                    tmpl_name = (
-                                        getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
-                                        or "aa_freshlead_welcome_v1"
-                                    ).strip()
-                                    spec, tmpl_params = MetaTemplateRegistry.extract_parameters_for_template(tmpl_name, new_lead)
-                                    preflight_ok, preflight_reason = MetaTemplateRegistry.validate_preflight(
-                                        template_name=tmpl_name,
-                                        language_code=spec.language,
-                                        params=tmpl_params,
-                                        stage=spec.stage,
-                                        lead_id=new_lead.id,
-                                        request_id=request_id,
-                                    )
-                                    if not preflight_ok:
-                                        new_lead.whatsapp_status = "FAILED"
-                                        db.commit()
-                                        raise ValueError(f"Meta template preflight failed: {preflight_reason}")
-
-                                    wa_event = crud.create_initial_communication_event(
-                                        db,
-                                        lead_id=new_lead.id,
-                                        channel="whatsapp",
-                                        message_type="WELCOME_WHATSAPP",
-                                        recipient=clean_wa_phone,
-                                        message=f"Template [{tmpl_name}]: {', '.join(str(p) for p in tmpl_params)}",
-                                        delivery_status="QUEUED",
-                                        template_name=tmpl_name,
-                                        template_params=tmpl_params,
-                                        message_version="1.0",
-                                        priority=1,
-                                        queue_lane="CUSTOMER_WHATSAPP_META",
-                                    )
-                                    event_id = wa_event.id if wa_event else None
-                                    correlation_id = f"fresh_welcome_{new_lead.id}"
-                                    idempotency_key = f"whatsapp:{new_lead.id}:greeting:{correlation_id}"
-
-                                    payload = {
-                                        "lead_id": new_lead.id,
-                                        "phone": clean_wa_phone,
-                                        "recipient": clean_wa_phone,
-                                        "name": new_lead.name,
-                                        "event_id": event_id,
-                                        "message_type": "template",
-                                        "welcome_whatsapp": True,
-                                        "template_name": tmpl_name,
-                                        "template_params": tmpl_params,
-                                        "language_code": spec.language,
-                                        "queue_lane": "CUSTOMER_WHATSAPP_META",
-                                        "correlation_id": correlation_id,
-                                        "idempotency_key": idempotency_key,
-                                    }
-
-                                    outbound_q = get_outbound_queue()
-                                    enqueue_ok = outbound_q.push(
-                                        "whatsapp",
-                                        payload,
-                                        correlation_id,
-                                        priority=QueuePriority.WELCOME_WHATSAPP,
-                                    )
-                                    if enqueue_ok:
-                                        new_lead.whatsapp_status = "QUEUED"
-                                        db.commit()
-                                        try:
-                                            from app.services.onboarding_workflow import OnboardingWorkflow, WorkflowStage
-                                            OnboardingWorkflow.transition_stage(
-                                                db,
-                                                new_lead,
-                                                WorkflowStage.WELCOME_WHATSAPP_SCHEDULED,
-                                                commit=True,
-                                                channel="whatsapp",
-                                                delivery_status="QUEUED",
-                                                request_id=request_id,
-                                            )
-                                        except Exception as wf_err:
-                                            logger.warning(f"[{request_id}] WORKFLOW_WA_STAGE_WARN | lead_id={new_lead.id} | err={wf_err}")
-                                    elif wa_event:
-                                        wa_event.delivery_status = "QUEUE_ENQUEUE_FAILED"
-                                        wa_event.failure_reason = "OutboundQueue.push rejected greeting enqueue"
-                                        db.commit()
-                    except Exception as wa_enqueue_err:
-                        logger.error(f"[{request_id}] CUSTOMER_GREETING_ENQUEUE_EXCEPTION | lead_id={new_lead.id} | error={wa_enqueue_err}")
-                        if wa_event:
-                            try:
-                                wa_event.delivery_status = "QUEUE_ENQUEUE_FAILED"
-                                wa_event.failure_reason = f"OutboundQueue.push exception: {wa_enqueue_err}"
-                                db.commit()
-                            except Exception:
-                                pass
-                elif (
                     not new_lead.phone
                     and not onb_res.get("whatsapp_scheduled")
                     and not getattr(new_lead, "historical_import", False)

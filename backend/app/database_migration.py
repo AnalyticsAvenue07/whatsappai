@@ -358,6 +358,23 @@ def apply_migrations(engine: Engine) -> None:
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_hist_campaign_events_next_retry_at ON historical_campaign_events(next_retry_at);"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_hist_campaign_events_sent_at ON historical_campaign_events(sent_at);"))
 
+            # Composite durable queue indexes for fast priority-ordered fresh-lead pickup (non-destructive)
+            try:
+                conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_comm_queue_status_priority_eligible "
+                    "ON lead_communication_queue(status, priority, next_eligible_send_at);"
+                ))
+                conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_email_pacing_status_scheduled "
+                    "ON email_pacing_queue(status, scheduled_send_at);"
+                ))
+                conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_group_notif_status_created "
+                    "ON lead_group_notification_queue(status, created_at);"
+                ))
+            except Exception as idx_err:
+                logger.warning(f"Optional durable queue composite index creation skipped: {idx_err}")
+
             conn.commit()
             logger.info("Database schema migrations completed successfully.")
     except Exception as e:

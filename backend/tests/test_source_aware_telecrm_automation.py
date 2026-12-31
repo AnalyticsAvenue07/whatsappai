@@ -191,7 +191,7 @@ async def test_01_facebook_lead_with_valid_email_and_wa_permission(env):
     assert lead.fb_campaign_id == "camp_12345"
     assert evaluate_lead_consent(db, lead, "email").allowed is True
     assert evaluate_lead_consent(db, lead, "whatsapp").allowed is True
-    assert oq.get_candidate_queue_depth() == 1
+    assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=lead.id).one().status == "PENDING"
     assert db.query(models.EmailPacingQueue).filter_by(lead_id=lead.id).first() is not None
     assert settings.OUTBOUND_AUTOMATION_ENABLED is True
     db.close()
@@ -255,7 +255,7 @@ async def test_03_facebook_lead_without_email(env):
     lead = crud.get_lead_by_external_id(db, "fb_03")
     assert db.query(models.EmailPacingQueue).filter_by(lead_id=lead.id).first() is None
     assert evaluate_lead_consent(db, lead, "whatsapp").allowed is True
-    assert oq.get_candidate_queue_depth() == 1
+    assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=lead.id).one().status == "PENDING"
     db.close()
 
 
@@ -372,8 +372,8 @@ async def test_08_invalid_phone_number_suppressed(env):
 
     db = TestingSession()
     lead = crud.get_lead_by_external_id(db, "bad_ph_08")
-    assert lead.whatsapp_status == "SUPPRESSED"
-    assert oq.get_candidate_queue_depth() == 0
+    assert lead.whatsapp_status in ("SKIPPED", "SUPPRESSED")
+    assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=lead.id).count() == 0
     assert db.query(models.EmailPacingQueue).filter_by(lead_id=lead.id).first() is not None
     db.close()
 

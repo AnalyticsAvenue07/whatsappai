@@ -199,6 +199,11 @@ class LeadNotificationScheduler:
         )
         db.add(queue_item)
         logger.info(
+            f"CRM_NOTIFICATION_QUEUED | lead_id={lead.id} | crm_lead_id={lead.lead_id} | "
+            f"group_name={target_group} | correlation_id={correlation_id} | "
+            f"transport=baileys | queue_state=PENDING | timestamp={datetime.now(tz=timezone.utc).isoformat()}"
+        )
+        logger.info(
             f"GROUP_NOTIFICATION_QUEUED | lead_id={lead.id} | crm_lead_id={lead.lead_id} | "
             f"group_name={target_group} | correlation_id={correlation_id} | transport=baileys"
         )
@@ -411,6 +416,12 @@ class LeadNotificationScheduler:
                     item.status = "SENT"
                     item.sent_at = now_stamp
                     item.error = None
+                logger.info(
+                    f"CRM_NOTIFICATION_SENT | lead_id={lead_db_id} | crm_lead_id={lead_crm_id} | "
+                    f"queue_id={queue_item_id} | correlation_id={correlation_id} | "
+                    f"group_name={group_name} | provider_message_id={provider_msg_id or 'none'} | "
+                    f"attempt={attempt_no} | timestamp={now_stamp.isoformat()}"
+                )
 
                 if event:
                     event.delivery_status = "SENT"

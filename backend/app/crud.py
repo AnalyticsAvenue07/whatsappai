@@ -323,6 +323,7 @@ def attach_outreach_statuses_batch(db: Session, leads: List[models.Lead]) -> Lis
                 return "SUPPRESSED", "consent_revoked_or_denied"
             if not (cr.consent_source and str(cr.consent_source).strip()) or cr.consent_timestamp is None:
                 return "SUPPRESSED", "missing_consent_provenance"
+            return None, None
         ev_ch = (
             (lead_obj.permission_evidence or {}).get("channels", {}).get(channel_name, {})
             if isinstance(getattr(lead_obj, "permission_evidence", None), dict)
@@ -338,6 +339,13 @@ def attach_outreach_statuses_batch(db: Session, leads: List[models.Lead]) -> Lis
         if cls_tag == "AMBIGUOUS":
             return "SUPPRESSED", "ambiguous_consent_value"
         if cls_tag in ("MISSING", "ENQUIRY_ONLY"):
+            from app.config import settings
+            if (
+                channel_name == "email"
+                and bool(getattr(settings, "ENQUIRY_RESPONSE_EMAIL_ENABLED", True))
+                and not getattr(lead_obj, "historical_import", False)
+            ):
+                return None, None
             return "SUPPRESSED", "consent_evidence_unavailable_pending_review"
         return None, None
 
@@ -1172,6 +1180,13 @@ def get_lead_authoritative_outreach_status(db: Session, lead_id: int) -> Dict[st
         if cls_tag == "AMBIGUOUS":
             return "SUPPRESSED", "ambiguous_consent_value"
         if cls_tag in ("MISSING", "ENQUIRY_ONLY"):
+            from app.config import settings
+            if (
+                channel_name == "email"
+                and bool(getattr(settings, "ENQUIRY_RESPONSE_EMAIL_ENABLED", True))
+                and not getattr(lead, "historical_import", False)
+            ):
+                return None, None
             return "SUPPRESSED", "consent_evidence_unavailable_pending_review"
         return None, None
 
@@ -2590,8 +2605,12 @@ def enqueue_lead_communication(
         models.LeadCommunicationQueue.lead_id == lead_id
     ).first()
     if existing:
+        is_legacy_suppressed_completed = (
+            existing.status == "COMPLETED"
+            and str(existing.last_error or "").startswith("suppressed:")
+        )
         if (
-            existing.status in ("SUPPRESSED", "CANCELLED", "SKIPPED_OPT_OUT")
+            (existing.status in ("SUPPRESSED", "CANCELLED", "SKIPPED_OPT_OUT") or is_legacy_suppressed_completed)
             and correlation_id.startswith("notif_greeting_")
         ):
             lead_obj = get_lead(db, lead_id)
@@ -2706,7 +2725,8 @@ def get_next_pending_communication(db: Session) -> Optional[models.LeadCommunica
             return processing_item
 
     # Step 1: Check Fresh Queue (priority=1) — Eligible fresh leads (highest priority)
-    fresh_item = (
+    is_pg = bool(db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql")
+    fresh_q = (
         db.query(models.LeadCommunicationQueue)
         .filter(
             models.LeadCommunicationQueue.status == "PENDING",
@@ -2717,13 +2737,15 @@ def get_next_pending_communication(db: Session) -> Optional[models.LeadCommunica
             ),
         )
         .order_by(models.LeadCommunicationQueue.id.asc())
-        .first()
     )
+    if is_pg:
+        fresh_q = fresh_q.with_for_update(skip_locked=True)
+    fresh_item = fresh_q.first()
     if fresh_item:
         return fresh_item
 
     # Step 2: Recovery Queue (priority >= 2) — Time-gated, lowest priority
-    return (
+    rec_q = (
         db.query(models.LeadCommunicationQueue)
         .filter(
             models.LeadCommunicationQueue.status == "PENDING",
@@ -2734,8 +2756,10 @@ def get_next_pending_communication(db: Session) -> Optional[models.LeadCommunica
             ),
         )
         .order_by(models.LeadCommunicationQueue.priority.asc(), models.LeadCommunicationQueue.id.asc())
-        .first()
     )
+    if is_pg:
+        rec_q = rec_q.with_for_update(skip_locked=True)
+    return rec_q.first()
 
 
 def update_communication_queue_status(
@@ -3002,7 +3026,9 @@ def enqueue_email_pacing_task(
             and not (getattr(lead, "welcome_email_sent", False) or has_sent_email(db, lead_id, "welcome", "2.0"))
         ):
             from app.services.consent_service import evaluate_lead_consent
-            if evaluate_lead_consent(db, lead, "email", lead_id=lead_id).allowed:
+            if evaluate_lead_consent(
+                db, lead, "email", lead_id=lead_id, message_purpose="ENQUIRY_RESPONSE"
+            ).allowed:
                 base_time = anchor_time if anchor_time is not None else now_utc
                 if base_time.tzinfo is None:
                     base_time = base_time.replace(tzinfo=timezone.utc)
@@ -3164,17 +3190,20 @@ def get_next_pending_email_task(db: Session) -> Optional[models.EmailPacingQueue
     Fetch the next scheduled email pacing task that is ready to execute.
     Ready criteria: status IN ('QUEUED', 'SCHEDULED') AND scheduled_send_at <= NOW().
     Ordered by scheduled_send_at ASC, id ASC.
+    Uses SELECT ... FOR UPDATE SKIP LOCKED on PostgreSQL for safe multi-worker pickup.
     """
     now_utc = datetime.now(tz=timezone.utc)
-    return (
+    q = (
         db.query(models.EmailPacingQueue)
         .filter(
             models.EmailPacingQueue.status.in_(["QUEUED", "SCHEDULED"]),
             models.EmailPacingQueue.scheduled_send_at <= now_utc,
         )
         .order_by(models.EmailPacingQueue.scheduled_send_at.asc(), models.EmailPacingQueue.id.asc())
-        .first()
     )
+    if db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
+        q = q.with_for_update(skip_locked=True)
+    return q.first()
 
 
 def get_earliest_scheduled_email_time(db: Session) -> Optional[datetime]:
@@ -3235,15 +3264,50 @@ def recover_in_flight_email_tasks(db: Session) -> int:
     for item in processing_items:
         lead = get_lead(db, item.lead_id)
         already_sent = False
+        is_uncertain = False
         if lead and lead.welcome_email_sent:
             already_sent = True
         elif has_sent_email(db, item.lead_id, "welcome", "2.0"):
             already_sent = True
+        else:
+            em_ev = (
+                db.query(models.CommunicationEvent)
+                .filter(
+                    models.CommunicationEvent.lead_id == item.lead_id,
+                    models.CommunicationEvent.channel == "email",
+                    models.CommunicationEvent.message_type == "WELCOME_EMAIL",
+                )
+                .order_by(models.CommunicationEvent.id.desc())
+                .first()
+            )
+            if em_ev is not None:
+                ev_st = str(em_ev.delivery_status or "").upper()
+                if em_ev.wamid or ev_st in ("SENT", "DELIVERED", "READ", "COMPLETED"):
+                    already_sent = True
+                elif ev_st == "UNCERTAIN_TIMEOUT" or (ev_st == "PROCESSING" and (item.attempts or 0) > 0):
+                    is_uncertain = True
 
         item.worker_id = None
         if already_sent:
             item.status = "COMPLETED"
             item.sent_at = item.sent_at or now_utc
+        elif is_uncertain:
+            item.status = "UNCERTAIN_TIMEOUT"
+            item.last_error = "restart_recovery_inflight_provider_outcome_unknown"
+            stuck_evs = (
+                db.query(models.CommunicationEvent)
+                .filter(
+                    models.CommunicationEvent.lead_id == item.lead_id,
+                    models.CommunicationEvent.channel == "email",
+                    models.CommunicationEvent.message_type == "WELCOME_EMAIL",
+                    models.CommunicationEvent.delivery_status == "PROCESSING",
+                )
+                .all()
+            )
+            for ev in stuck_evs:
+                ev.delivery_status = "UNCERTAIN_TIMEOUT"
+                ev.email_status = "UNCERTAIN_TIMEOUT"
+                ev.failure_reason = "restart_recovery_inflight_provider_outcome_unknown"
         else:
             item.status = "SCHEDULED"
             original_sched = item.scheduled_send_at

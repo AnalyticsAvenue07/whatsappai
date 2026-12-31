@@ -1007,6 +1007,11 @@ def _dispatch_status_update(
                                 )
                             else:
                                 logger.info(
+                                    f"[{request_id}] META_DELIVERED | lead_id={lead_id} | "
+                                    f"event_id={comm_event.id} | wamid={wamid} | provider_status={status_val} | "
+                                    f"timestamp={provider_dt.isoformat()}"
+                                )
+                                logger.info(
                                     f"[{request_id}] GREETING_DELIVERED | lead_id={lead_id} | "
                                     f"event_id={comm_event.id} | wamid={wamid} | provider_status={status_val}"
                                 )
@@ -1035,6 +1040,12 @@ def _dispatch_status_update(
                                     try:
                                         scheduled_res = FollowupScheduler.schedule_initial_followups(db, lead.id, lead.greeting_delivered_at, request_id)
                                         scheduled_fu_count = len(scheduled_res) if isinstance(scheduled_res, (list, tuple, set)) else int(scheduled_res or 0)
+                                        if scheduled_fu_count > 0:
+                                            logger.info(
+                                                f"[{request_id}] FOLLOWUP_SCHEDULED | lead_id={lead.id} | "
+                                                f"channel=whatsapp | count={scheduled_fu_count} | wamid={wamid} | "
+                                                f"timestamp={provider_dt.isoformat()}"
+                                            )
                                         get_followup_scheduler().wake()
                                     except Exception as fu_err:
                                         logger.error(f"[{request_id}] FAILED_TO_SCHEDULE_FOLLOWUPS_ON_DELIVERED | lead_id={lead.id} | error={fu_err}")

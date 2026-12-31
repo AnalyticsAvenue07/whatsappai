@@ -417,9 +417,33 @@ class ConsentService:
         "meta_form_id",
         "leadgen_form_id",
         "form_id",
+        "campaign_id",
+        "utm_campaign",
+        "utm_source",
         "leadgen_created_time",
         "form_submitted_at",
         "source_timestamp",
+        "email_updates",
+        "consent_to_email",
+        "contact_via_email",
+        "i_agree_email",
+        "email_opt_in_checkbox",
+        "allow_email",
+        "email_communication_consent",
+        "Email Updates",
+        "Consent to Email",
+        "whatsapp_updates",
+        "wa_updates",
+        "consent_to_whatsapp",
+        "contact_via_whatsapp",
+        "i_agree_whatsapp",
+        "whatsapp_opt_in_checkbox",
+        "allow_whatsapp",
+        "whatsapp_communication_consent",
+        "receive_messages_on_whatsapp",
+        "i_agree_to_whatsapp",
+        "WhatsApp Updates",
+        "Consent to WhatsApp",
     })
 
     @staticmethod
@@ -787,16 +811,27 @@ class ConsentService:
                 else {}
             )
             awaiting_perm = bool(not ev.granted and ev.status == "UNAVAILABLE_PENDING_REVIEW")
+            enquiry_resp_ok = False
+            if channel == "email":
+                enq_eval = evaluate_lead_consent(
+                    db, lead, "email", lead_id=lead.id, message_purpose="ENQUIRY_RESPONSE"
+                )
+                enquiry_resp_ok = bool(enq_eval.allowed)
             return {
                 "channel": channel,
                 "granted": bool(ev.granted),
+                "enquiry_response_eligible": enquiry_resp_ok,
                 "status": state_detail,
                 "policy_status": ev.status,
-                "awaiting_permission": awaiting_perm,
+                "awaiting_permission": awaiting_perm and not enquiry_resp_ok,
                 "channel_state": (
                     "ELIGIBLE"
                     if ev.granted
-                    else ("AWAITING_PERMISSION" if awaiting_perm else state_detail)
+                    else (
+                        "ENQUIRY_RESPONSE_ELIGIBLE"
+                        if enquiry_resp_ok
+                        else ("AWAITING_PERMISSION" if awaiting_perm else state_detail)
+                    )
                 ),
                 "reason": (ev.exclusion_reason or ev.status).lower() if not ev.granted else "consent_granted",
                 "selection": (
@@ -888,8 +923,10 @@ class ConsentService:
         from app.utils.comm_utils import (
             collect_nested_consent_entries,
             collect_payload_containers,
+            get_channel_consent_field_keys,
             is_disallowed_consent_marker,
             is_generated_fallback_evidence_ref,
+            resolve_campaign_provenance_source,
         )
 
         raw = payload if isinstance(payload, dict) else (lead.data if isinstance(getattr(lead, "data", None), dict) else {})
@@ -934,50 +971,7 @@ class ConsentService:
 
             ch_nested_entries = collect_nested_consent_entries(named_containers, channel)
             ch_nested = ch_nested_entries[0][1] if ch_nested_entries else None
-            keys = (
-                (
-                    "email_consent",
-                    "email_opt_in",
-                    "email_optin",
-                    "opt_in_email",
-                    "marketing_email_consent",
-                    "consent_email",
-                    "email_marketing_consent",
-                    "newsletter_consent",
-                    "email_permission",
-                    "email_consent_status",
-                    "email_opt_in_status",
-                    "receive_email_updates",
-                    "Email Consent",
-                    "Email Opt-In",
-                    "Email Opt-in",
-                    "Email Permission",
-                )
-                if channel == "email"
-                else (
-                    "whatsapp_consent",
-                    "whatsapp_opt_in",
-                    "whatsapp_optin",
-                    "opt_in_whatsapp",
-                    "wa_consent",
-                    "wa_opt_in",
-                    "wa_optin",
-                    "marketing_whatsapp_consent",
-                    "consent_whatsapp",
-                    "whatsapp_marketing_consent",
-                    "whatsapp_permission",
-                    "wa_permission",
-                    "whatsapp_consent_status",
-                    "wa_consent_status",
-                    "whatsapp_opt_in_status",
-                    "wa_opt_in_status",
-                    "receive_whatsapp_updates",
-                    "WhatsApp Consent",
-                    "WhatsApp Opt-In",
-                    "WhatsApp Opt-in",
-                    "WhatsApp Permission",
-                )
-            )
+            keys = get_channel_consent_field_keys(channel)
 
             observed_values: list[Optional[bool]] = []
             src_raw: Any = None
@@ -1079,11 +1073,9 @@ class ConsentService:
                 if src_raw is None or not str(src_raw).strip():
                     src_raw = _first_val("consent_source", "opt_in_source")
                 if src_raw is None or not str(src_raw).strip():
-                    fb_fid = _first_val("fb_form_id", "facebook_form_id", "meta_form_id", "leadgen_form_id", "form_id")
-                    if fb_fid and str(fb_fid).strip():
-                        from app.utils.comm_utils import normalize_lead_source
-                        if normalize_lead_source(getattr(lead, "source", None), raw) in ("FACEBOOK", "INSTAGRAM"):
-                            src_raw = f"facebook_lead_form:{str(fb_fid).strip()}"
+                    src_raw = resolve_campaign_provenance_source(
+                        getattr(lead, "source", None), raw, list(containers)
+                    )
             src_val = str(src_raw).strip() if src_raw is not None and str(src_raw).strip() else None
 
             if ts_raw is None:
@@ -1100,6 +1092,10 @@ class ConsentService:
                         "leadgen_created_time",
                         "form_submitted_at",
                         "source_timestamp",
+                        "created_on",
+                        "createdAt",
+                        "created_at",
+                        "submitted_at",
                     )
             ts_iso = _parse_optional_timestamp(ts_raw)
 
@@ -1246,6 +1242,11 @@ class ConsentService:
                 selection=sel_raw_captured,
                 permission_text=perm_text_raw,
                 permission_scope=scope_raw or f"marketing_{channel}",
+            )
+            logger.info(
+                f"CONSENT_EVIDENCE_RECEIVED | lead_id={lead.id} | channel={channel} | "
+                f"granted=True | source={src_val} | evidence_ref={ev_val or 'none'} | "
+                f"recorded_by={recorded_by_val} | consent_record_id={rec.id}"
             )
             recorded[channel] = rec.id
 
@@ -1655,6 +1656,32 @@ class ConsentService:
                     reason="web_consent_portal_declined" if not granted else "lead_opted_out",
                 )
 
+        existing_data = dict(lead.data) if isinstance(getattr(lead, "data", None), dict) else {}
+        consent_block = dict(existing_data.get("consent")) if isinstance(existing_data.get("consent"), dict) else {}
+        for ch, granted in decisions.items():
+            effective_grant = bool(granted) and not getattr(lead, "opted_out", False)
+            consent_block[ch] = {
+                "granted": effective_grant,
+                "selection": "checked" if granted else "unchecked",
+                "permission_text": portal_texts[ch],
+                "source": "web_consent_portal",
+                "timestamp": now_utc.isoformat(),
+                "scope": f"marketing_{ch}",
+                "evidence_ref": ev_ref,
+                "recorded_by": "lead_self_service",
+                **({"revoked_at": now_utc.isoformat()} if not effective_grant else {}),
+            }
+            logger.info(
+                f"CONSENT_EVIDENCE_RECEIVED | lead_id={lead.id} | channel={ch} | "
+                f"granted={effective_grant} | source=web_consent_portal | "
+                f"evidence_ref={ev_ref} | recorded_by=lead_self_service"
+            )
+        existing_data["consent"] = consent_block
+        lead.data = existing_data
+        from app.utils.comm_utils import extract_source_and_permission_metadata
+        meta = extract_source_and_permission_metadata(getattr(lead, "source", None), existing_data)
+        lead.permission_evidence = meta.get("permission_evidence")
+
         token_row.consumed_at = now_utc
         token_row.submission_id = submission_id
         token_row.revocation_token_hash = rev_hash
@@ -2058,11 +2085,20 @@ def evaluate_lead_consent(
     *,
     lead_id: Optional[int] = None,
     message_type: Optional[str] = None,
+    message_purpose: str = "MARKETING",
     is_operational_group: bool = False,
     recipient: Optional[str] = None,
     group_name: Optional[str] = None,
 ) -> ConsentDecision:
-    """Unified consent check wrapping ConsentService & HistoricalTeleCRMCampaignService."""
+    """Unified consent check wrapping ConsentService & HistoricalTeleCRMCampaignService.
+
+    `message_purpose`:
+      - "MARKETING" (default): requires explicit affirmative consent with genuine source & timestamp.
+        Used for all recurring sequences, newsletters, campaigns, and Meta MARKETING WhatsApp templates.
+      - "ENQUIRY_RESPONSE": ONLY valid for the one-time welcome email answering a genuinely fresh
+        educational enquiry (`channel="email"`, `historical_import=False`, non-opted-out, no explicit
+        denial/revocation/conflict). Never fabricates LeadConsentRecord rows.
+    """
     norm_channel = normalize_consent_channel(
         channel,
         message_type=message_type,
@@ -2168,6 +2204,28 @@ def evaluate_lead_consent(
 
         ev = ConsentService.evaluate_channel_consent(active_db, lead, norm_channel, require_provenance=True)
         if not ev.granted:
+            purpose_norm = str(message_purpose or "MARKETING").strip().upper()
+            if purpose_norm == "ENQUIRY_RESPONSE" and norm_channel == "email":
+                from app.config import settings
+                if (
+                    bool(getattr(settings, "ENQUIRY_RESPONSE_EMAIL_ENABLED", True))
+                    and not getattr(lead, "historical_import", False)
+                    and ev.status == "UNAVAILABLE_PENDING_REVIEW"
+                    and str(ev.exclusion_reason or "").upper() in ("", "CONSENT_EVIDENCE_UNAVAILABLE_PENDING_REVIEW")
+                ):
+                    return ConsentDecision(
+                        allowed=True,
+                        channel="email",
+                        status="ENQUIRY_RESPONSE_ELIGIBLE",
+                        reason="requested_enquiry_response",
+                        consent_source="fresh_enquiry_response",
+                        consent_timestamp=_parse_optional_timestamp(
+                            getattr(lead, "source_timestamp", None)
+                            or getattr(lead, "first_seen_at", None)
+                            or getattr(lead, "created_at", None)
+                        ),
+                        evidence_ref="fresh_educational_enquiry_response",
+                    )
             return ConsentDecision(
                 allowed=False,
                 channel=norm_channel,
