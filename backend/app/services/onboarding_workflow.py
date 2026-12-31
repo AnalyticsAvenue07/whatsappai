@@ -1084,7 +1084,10 @@ class OnboardingWorkflow:
             return {"scheduled": False, "reason": "already_sent_or_queued"}
 
         # Consent check (MARKETING template requires explicit WhatsApp consent)
-        from app.services.consent_service import evaluate_lead_consent
+        # For explicitly registered pre-authorized test contacts, resolve genuine
+        # authorization reference/scope/timestamp (strict E.164 match, preserves opt-outs/revocations).
+        from app.services.consent_service import ConsentService, evaluate_lead_consent
+        ConsentService.sync_preauthorized_whatsapp_test_contact(db, lead, request_id=req_id)
         wa_consent = evaluate_lead_consent(db, lead, "whatsapp", lead_id=lead.id)
         logger.info(
             f"[{req_id}] CHANNEL_AUTHORIZATION_RESOLVED | lead_id={lead.id} | "
@@ -1206,6 +1209,9 @@ class OnboardingWorkflow:
             ev.scheduled_at = now_utc
 
         lead.whatsapp_status = "QUEUED"
+        # Persist the QUEUED CommunicationEvent and lead status BEFORE waking the
+        # background queue worker so it never observes a queue row without its event.
+        db.commit()
 
         # Enqueue into durable LeadCommunicationQueue (priority=1, task_category="GREETING")
         correlation_id = f"notif_greeting_{lead.id}"

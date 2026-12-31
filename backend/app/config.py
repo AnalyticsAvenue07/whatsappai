@@ -217,6 +217,13 @@ class Settings:
         os.getenv("CAMPAIGN_AUTO_RESOLVE_PROVENANCE_FROM_SOURCE", "true").lower() == "true"
     )
 
+    # Pre-authorized WhatsApp test contacts (JSON array of objects containing:
+    # phone (E.164), authorization_ref, scope, authorized_at (ISO-8601), optional authorized_by/source/permission_text).
+    # Empty by default (fail closed). Never grants authorization to unrelated contacts.
+    PREAUTHORIZED_WHATSAPP_TEST_CONTACTS: str = os.getenv(
+        "PREAUTHORIZED_WHATSAPP_TEST_CONTACTS", "[]"
+    )
+
     # Configurable WhatsApp candidate greeting template details
     META_GREETING_TEMPLATE_NAME: str = os.getenv("META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
     META_GREETING_TEMPLATE_LANGUAGE: str = os.getenv("META_GREETING_TEMPLATE_LANGUAGE", "en_US")
@@ -647,6 +654,19 @@ class Settings:
                 f"🔒 HISTORICAL_TELECRM_CAMPAIGN_ENABLED=false: Historical TeleCRM campaign "
                 f"({self.HISTORICAL_TELECRM_CAMPAIGN_ID}) is DISABLED."
             )
+
+        try:
+            from app.services.consent_service import ConsentService
+            from app.utils.comm_utils import mask_phone
+            preauth_contacts = ConsentService.get_preauthorized_whatsapp_test_contacts()
+            if preauth_contacts:
+                masked = [mask_phone(c["phone_e164"]) for c in preauth_contacts]
+                _logger.info(
+                    f"✅ PREAUTHORIZED_WHATSAPP_TEST_CONTACTS loaded | count={len(preauth_contacts)} | "
+                    f"phones={masked}"
+                )
+        except Exception as preauth_err:
+            _logger.warning(f"⚠️  PREAUTHORIZED_WHATSAPP_TEST_CONTACTS validation failed: {preauth_err}")
 
 
     def __init__(self, **values) -> None:

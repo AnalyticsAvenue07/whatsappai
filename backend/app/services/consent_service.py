@@ -1253,6 +1253,418 @@ class ConsentService:
         return recorded
 
     @classmethod
+    def get_preauthorized_whatsapp_test_contacts(cls) -> list[Dict[str, Any]]:
+        """
+        Parse and strictly validate explicitly registered pre-authorized WhatsApp test
+        contacts from `settings.PREAUTHORIZED_WHATSAPP_TEST_CONTACTS`.
+
+        Each entry MUST be an object containing genuine provenance fields:
+          - phone (validated & normalized to E.164 via format_e164_phone)
+          - authorization_ref (non-placeholder, non-fallback reference string)
+          - scope (non-placeholder scope referencing 'whatsapp'/'wa', never email-only)
+          - authorized_at (valid non-future ISO-8601 timestamp)
+        Optional:
+          - authorized_by (defaults to 'admin_config')
+          - source (defaults to 'admin_preauthorized_test_contact')
+          - permission_text (factual description referencing authorization_ref)
+
+        Fails closed: invalid JSON, bare phone strings lacking provenance, placeholder
+        markers, future timestamps, cross-channel scopes, and conflicting duplicate
+        E.164 entries are rejected.
+        """
+        import json as _json
+        from app.config import settings
+        from app.utils.comm_utils import (
+            format_e164_phone,
+            is_generated_fallback_evidence_ref,
+            mask_phone,
+            validate_phone_number,
+        )
+
+        raw_cfg = getattr(settings, "PREAUTHORIZED_WHATSAPP_TEST_CONTACTS", "[]")
+        if raw_cfg is None or (isinstance(raw_cfg, str) and not raw_cfg.strip()):
+            return []
+
+        if isinstance(raw_cfg, str):
+            try:
+                parsed = _json.loads(raw_cfg)
+            except (_json.JSONDecodeError, TypeError) as err:
+                logger.error(f"PREAUTH_TEST_CONTACT_CONFIG_INVALID | error={err}")
+                return []
+        elif isinstance(raw_cfg, (list, tuple)):
+            parsed = list(raw_cfg)
+        else:
+            logger.error(
+                f"PREAUTH_TEST_CONTACT_CONFIG_INVALID | type={type(raw_cfg).__name__}"
+            )
+            return []
+
+        if not isinstance(parsed, list):
+            logger.error("PREAUTH_TEST_CONTACT_CONFIG_INVALID | expected_json_array")
+            return []
+
+        by_e164: Dict[str, Dict[str, Any]] = {}
+        conflicting_phones: set[str] = set()
+        now_utc = datetime.now(tz=timezone.utc)
+
+        for idx, item in enumerate(parsed):
+            if not isinstance(item, dict):
+                logger.warning(
+                    f"PREAUTH_TEST_CONTACT_REJECTED | index={idx} | "
+                    "reason=missing_authorization_ref_or_timestamp"
+                )
+                continue
+
+            raw_phone = item.get("phone")
+            is_valid, clean_digits, phone_err = validate_phone_number(
+                str(raw_phone) if raw_phone is not None else ""
+            )
+            if not is_valid:
+                logger.warning(
+                    f"PREAUTH_TEST_CONTACT_REJECTED | index={idx} | "
+                    f"reason=invalid_phone:{phone_err}"
+                )
+                continue
+            phone_e164 = format_e164_phone(clean_digits)
+
+            auth_ref = str(
+                item.get("authorization_ref")
+                or item.get("evidence_ref")
+                or item.get("evidence_reference")
+                or item.get("reference")
+                or ""
+            ).strip()
+            if cls._is_placeholder_value(auth_ref) or is_generated_fallback_evidence_ref(auth_ref):
+                logger.warning(
+                    f"PREAUTH_TEST_CONTACT_REJECTED | index={idx} | phone={mask_phone(phone_e164)} | "
+                    "reason=invalid_or_missing_authorization_ref"
+                )
+                continue
+
+            scope = str(item.get("scope") or "").strip()
+            scope_low = scope.lower()
+            if cls._is_placeholder_value(scope):
+                logger.warning(
+                    f"PREAUTH_TEST_CONTACT_REJECTED | index={idx} | phone={mask_phone(phone_e164)} | "
+                    "reason=missing_scope"
+                )
+                continue
+            if ("email" in scope_low or "e-mail" in scope_low) and ("whatsapp" not in scope_low and "wa" not in scope_low):
+                logger.warning(
+                    f"PREAUTH_TEST_CONTACT_REJECTED | index={idx} | phone={mask_phone(phone_e164)} | "
+                    f"reason=cross_channel_scope:{scope}"
+                )
+                continue
+            if "whatsapp" not in scope_low and not re.search(r"\bwa\b|wa_", scope_low):
+                logger.warning(
+                    f"PREAUTH_TEST_CONTACT_REJECTED | index={idx} | phone={mask_phone(phone_e164)} | "
+                    f"reason=scope_must_reference_whatsapp:{scope}"
+                )
+                continue
+
+            ts_raw = (
+                item.get("authorized_at")
+                or item.get("consent_timestamp")
+                or item.get("timestamp")
+            )
+            ts_iso = _parse_optional_timestamp(ts_raw)
+            if not ts_iso:
+                logger.warning(
+                    f"PREAUTH_TEST_CONTACT_REJECTED | index={idx} | phone={mask_phone(phone_e164)} | "
+                    "reason=invalid_or_missing_authorized_at"
+                )
+                continue
+            ts_dt = datetime.fromisoformat(ts_iso)
+            if ts_dt > now_utc + timedelta(minutes=5):
+                logger.warning(
+                    f"PREAUTH_TEST_CONTACT_REJECTED | index={idx} | phone={mask_phone(phone_e164)} | "
+                    "reason=future_authorized_at"
+                )
+                continue
+
+            raw_src = item.get("source")
+            src = str(raw_src).strip() if raw_src is not None and str(raw_src).strip() else "admin_preauthorized_test_contact"
+            if cls._is_placeholder_value(src):
+                logger.warning(
+                    f"PREAUTH_TEST_CONTACT_REJECTED | index={idx} | phone={mask_phone(phone_e164)} | "
+                    "reason=invalid_source"
+                )
+                continue
+
+            raw_by = item.get("authorized_by")
+            auth_by = str(raw_by).strip() if raw_by is not None and str(raw_by).strip() else "admin_config"
+            if cls._is_placeholder_value(auth_by):
+                logger.warning(
+                    f"PREAUTH_TEST_CONTACT_REJECTED | index={idx} | phone={mask_phone(phone_e164)} | "
+                    "reason=invalid_authorized_by"
+                )
+                continue
+
+            raw_text = item.get("permission_text")
+            perm_text = (
+                str(raw_text).strip()
+                if raw_text is not None and str(raw_text).strip()
+                else f"Explicitly pre-authorized WhatsApp test contact ({auth_ref})."
+            )
+
+            entry = {
+                "phone_e164": phone_e164,
+                "phone_digits": clean_digits,
+                "authorization_ref": auth_ref,
+                "scope": scope,
+                "authorized_at": ts_dt,
+                "authorized_at_iso": ts_iso,
+                "authorized_by": auth_by,
+                "source": src,
+                "permission_text": perm_text,
+            }
+
+            if phone_e164 in by_e164:
+                prev = by_e164[phone_e164]
+                if (
+                    prev["authorization_ref"] != auth_ref
+                    or prev["scope"] != scope
+                    or prev["authorized_at_iso"] != ts_iso
+                ):
+                    conflicting_phones.add(phone_e164)
+                    logger.warning(
+                        f"PREAUTH_TEST_CONTACT_REJECTED | phone={mask_phone(phone_e164)} | "
+                        "reason=conflicting_duplicate_entries"
+                    )
+                continue
+
+            by_e164[phone_e164] = entry
+
+        for conflict_phone in conflicting_phones:
+            by_e164.pop(conflict_phone, None)
+
+        return list(by_e164.values())
+
+    @classmethod
+    def match_preauthorized_whatsapp_test_contact(
+        cls,
+        phone: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Match a phone number strictly by normalized E.164 format against validated
+        pre-authorized WhatsApp test contacts. Never matches substrings or wildcards.
+        """
+        if not phone:
+            return None
+        from app.utils.comm_utils import format_e164_phone, validate_phone_number
+
+        is_valid, clean_digits, _ = validate_phone_number(phone)
+        if not is_valid:
+            return None
+        target_e164 = format_e164_phone(clean_digits)
+        for entry in cls.get_preauthorized_whatsapp_test_contacts():
+            if entry["phone_e164"] == target_e164:
+                return entry
+        return None
+
+    @classmethod
+    def sync_preauthorized_whatsapp_test_contact(
+        cls,
+        db: Session,
+        lead: Optional[models.Lead],
+        *,
+        request_id: Optional[str] = None,
+    ) -> Optional[models.LeadConsentRecord]:
+        """
+        Automatically persist a genuine WhatsApp LeadConsentRecord ONLY when a fresh,
+        non-historical, non-opted-out lead matches an explicitly pre-authorized test
+        contact by exact normalized E.164 phone number.
+
+        Safety invariants:
+          - Never touches email consent (WhatsApp only).
+          - Never overrides lead opt-outs, marketing opt-outs, or WhatsApp opt-outs.
+          - Never overrides existing LeadConsentRecord grants, denials, or revocations.
+          - Preserves opt-outs and post-authorization revocations from other leads with
+            the same normalized E.164 phone number.
+          - Never overrides explicit denials, revocations, or conflicts in lead payload.
+          - Never fabricates authorization references, scopes, or timestamps.
+          - Strictly idempotent on repeated calls.
+        """
+        if not lead or not getattr(lead, "id", None):
+            return None
+        if getattr(lead, "historical_import", False):
+            return None
+        if getattr(lead, "deleted", False) or getattr(lead, "is_duplicate", False):
+            return None
+
+        entry = cls.match_preauthorized_whatsapp_test_contact(getattr(lead, "phone", None))
+        if entry is None:
+            return None
+
+        from app.utils.comm_utils import format_e164_phone, mask_phone
+        req_prefix = f"[{request_id}] " if request_id else ""
+        phone_e164 = entry["phone_e164"]
+        clean_digits = entry["phone_digits"]
+        auth_dt: datetime = entry["authorized_at"]
+
+        # 1. Preserve opt-outs on the target lead itself
+        if (
+            getattr(lead, "opted_out", False)
+            or getattr(lead, "marketing_opted_out", False)
+            or getattr(lead, "whatsapp_opted_out", False)
+        ):
+            logger.info(
+                f"{req_prefix}PREAUTH_TEST_CONTACT_BLOCKED_OPT_OUT | lead_id={lead.id} | "
+                f"phone={mask_phone(phone_e164)} | reason=lead_opted_out"
+            )
+            return None
+
+        # 2. Never overwrite any existing WhatsApp LeadConsentRecord (grant, denial, or revocation)
+        existing_rec = (
+            db.query(models.LeadConsentRecord)
+            .filter(
+                models.LeadConsentRecord.lead_id == lead.id,
+                models.LeadConsentRecord.channel == "whatsapp",
+            )
+            .order_by(models.LeadConsentRecord.id.desc())
+            .first()
+        )
+        if existing_rec is not None:
+            if existing_rec.revoked_at is not None or not existing_rec.consent_granted:
+                logger.info(
+                    f"{req_prefix}PREAUTH_TEST_CONTACT_BLOCKED_REVOKED | lead_id={lead.id} | "
+                    f"phone={mask_phone(phone_e164)} | reason=existing_consent_revoked_or_denied"
+                )
+            return None
+
+        # 3. Preserve opt-outs and post-authorization revocations on other leads with same E.164 phone
+        phone_variants = {clean_digits, phone_e164}
+        if len(clean_digits) == 12 and clean_digits.startswith("91"):
+            phone_variants.add(clean_digits[2:])
+            phone_variants.add(f"0{clean_digits[2:]}")
+        sibling_leads = (
+            db.query(models.Lead)
+            .filter(
+                models.Lead.id != lead.id,
+                models.Lead.phone.in_(list(phone_variants)),
+            )
+            .all()
+        )
+        for sib in sibling_leads:
+            if getattr(sib, "deleted", False):
+                continue
+            if format_e164_phone(getattr(sib, "phone", None)) != phone_e164:
+                continue
+            if (
+                getattr(sib, "opted_out", False)
+                or getattr(sib, "marketing_opted_out", False)
+                or getattr(sib, "whatsapp_opted_out", False)
+            ):
+                logger.info(
+                    f"{req_prefix}PREAUTH_TEST_CONTACT_BLOCKED_OPT_OUT | lead_id={lead.id} | "
+                    f"sibling_lead_id={sib.id} | phone={mask_phone(phone_e164)} | "
+                    "reason=contact_opted_out_on_existing_lead"
+                )
+                return None
+            sib_rec = (
+                db.query(models.LeadConsentRecord)
+                .filter(
+                    models.LeadConsentRecord.lead_id == sib.id,
+                    models.LeadConsentRecord.channel == "whatsapp",
+                )
+                .order_by(models.LeadConsentRecord.id.desc())
+                .first()
+            )
+            if sib_rec is not None and (sib_rec.revoked_at is not None or not sib_rec.consent_granted):
+                sib_ref = sib_rec.revoked_at or sib_rec.consent_timestamp
+                if sib_ref is None:
+                    logger.info(
+                        f"{req_prefix}PREAUTH_TEST_CONTACT_BLOCKED_REVOKED | lead_id={lead.id} | "
+                        f"sibling_lead_id={sib.id} | phone={mask_phone(phone_e164)} | "
+                        "reason=contact_revoked_without_timestamp"
+                    )
+                    return None
+                if sib_ref.tzinfo is None:
+                    sib_ref = sib_ref.replace(tzinfo=timezone.utc)
+                if sib_ref >= auth_dt:
+                    logger.info(
+                        f"{req_prefix}PREAUTH_TEST_CONTACT_BLOCKED_REVOKED | lead_id={lead.id} | "
+                        f"sibling_lead_id={sib.id} | phone={mask_phone(phone_e164)} | "
+                        f"revoked_at={sib_ref.isoformat()} | authorized_at={auth_dt.isoformat()}"
+                    )
+                    return None
+
+        # 4. Never override explicit payload denial, revocation, or conflicting signals
+        curr_eval = HistoricalTeleCRMCampaignService.evaluate_channel_consent(
+            db, lead, "whatsapp", require_provenance=True
+        )
+        if (
+            curr_eval.status != "UNAVAILABLE_PENDING_REVIEW"
+            or str(curr_eval.exclusion_reason or "").upper() not in ("", "CONSENT_EVIDENCE_UNAVAILABLE_PENDING_REVIEW")
+        ):
+            logger.info(
+                f"{req_prefix}PREAUTH_TEST_CONTACT_SKIPPED | lead_id={lead.id} | "
+                f"phone={mask_phone(phone_e164)} | status={curr_eval.status} | "
+                f"reason={curr_eval.exclusion_reason}"
+            )
+            return None
+
+        # 5. Persist genuine LeadConsentRecord with exact configured provenance
+        rec = HistoricalTeleCRMCampaignService.record_consent(
+            db=db,
+            lead_id=lead.id,
+            channel="whatsapp",
+            consent_granted=True,
+            consent_source=entry["source"],
+            consent_timestamp=auth_dt,
+            evidence_reference=entry["authorization_ref"],
+            recorded_by=entry["authorized_by"],
+            selection="preauthorized_test_contact",
+            permission_text=entry["permission_text"],
+            permission_scope=entry["scope"],
+        )
+
+        # 6. Mirror factual provenance into lead.permission_evidence (preserving email & metadata)
+        pe = dict(lead.permission_evidence) if isinstance(getattr(lead, "permission_evidence", None), dict) else {}
+        pe_channels = dict(pe.get("channels")) if isinstance(pe.get("channels"), dict) else {}
+        pe_channels["whatsapp"] = {
+            "selection": "preauthorized_test_contact",
+            "permission_text": entry["permission_text"],
+            "source": entry["source"],
+            "timestamp": entry["authorized_at_iso"],
+            "revoked_at": None,
+            "scope": entry["scope"],
+            "evidence_ref": entry["authorization_ref"],
+            "recorded_by": entry["authorized_by"],
+            "classification": "EXPLICIT_AGREEMENT",
+        }
+        pe["channels"] = pe_channels
+        lead.permission_evidence = pe
+
+        db.add(
+            models.AuditLog(
+                event_type="PREAUTHORIZED_TEST_CONTACT_MATCHED",
+                lead_id=lead.id,
+                phone=phone_e164,
+                details={
+                    "channel": "whatsapp",
+                    "scope": entry["scope"],
+                    "authorization_ref": entry["authorization_ref"],
+                    "authorized_at": entry["authorized_at_iso"],
+                    "authorized_by": entry["authorized_by"],
+                    "source": entry["source"],
+                    "consent_record_id": rec.id,
+                },
+                severity="info",
+            )
+        )
+        db.commit()
+        db.refresh(lead)
+
+        logger.info(
+            f"{req_prefix}PREAUTHORIZED_TEST_CONTACT_AUTHORIZED | lead_id={lead.id} | "
+            f"phone={mask_phone(phone_e164)} | auth_ref={entry['authorization_ref']} | "
+            f"scope={entry['scope']} | authorized_at={entry['authorized_at_iso']} | "
+            f"authorized_by={entry['authorized_by']} | consent_record_id={rec.id}"
+        )
+        return rec
+
+    @classmethod
     def revoke_consent(
         cls,
         db: Session,

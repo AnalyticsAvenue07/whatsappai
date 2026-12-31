@@ -1085,6 +1085,11 @@ class LeadSyncScheduler:
                             except Exception as ex_em_err:
                                 logger.error(f"EXISTING_LEAD_EMAIL_RECONCILE_ERROR | lead_id={existing_lead.id} | error={ex_em_err}")
 
+                        from app.services.consent_service import ConsentService
+                        ConsentService.sync_preauthorized_whatsapp_test_contact(
+                            db, existing_lead, request_id=exist_req_id
+                        )
+
                         from app.services.greeting_service import (
                             ensure_fresh_lead_greeting,
                             enqueue_fresh_lead_greeting,

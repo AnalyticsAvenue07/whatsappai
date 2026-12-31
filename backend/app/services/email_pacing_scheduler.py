@@ -241,6 +241,8 @@ class EmailPacingScheduler:
 
             try:
                 # Step 2: Fetch next ready item
+                # Clear wake_event BEFORE querying so concurrent enqueue_lead() calls are never missed.
+                self._wake_event.clear()
                 db = SessionLocal()
                 next_item = None
                 earliest_next_sched = None
@@ -261,12 +263,11 @@ class EmailPacingScheduler:
                             f"waiting_seconds={int(wait_secs)}"
                         )
                         try:
-                            await asyncio.wait_for(self._stop_event.wait(), timeout=min(wait_secs, 10.0))
+                            await asyncio.wait_for(self._wake_event.wait(), timeout=min(wait_secs, 10.0))
                         except asyncio.TimeoutError:
                             pass
                     else:
                         logger.debug(f"EMAIL_QUEUE_IDLE | worker_id={worker_id}")
-                        self._wake_event.clear()
                         try:
                             await asyncio.wait_for(self._wake_event.wait(), timeout=10.0)
                         except asyncio.TimeoutError:

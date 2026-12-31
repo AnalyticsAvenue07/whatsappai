@@ -265,6 +265,8 @@ class LeadCommunicationQueueService:
                     was_paused_health = False
 
                 # Step 3: Fetch next queue item by Priority (Priority 1 = Fresh Lead, Priority 2 = Recovery)
+                # Clear wake_event BEFORE querying so concurrent enqueue_lead() calls are never missed.
+                self._wake_event.clear()
                 db = SessionLocal()
                 next_item = None
                 earliest_next_eligible = None
@@ -277,6 +279,8 @@ class LeadCommunicationQueueService:
 
                 if not next_item:
                     if earliest_next_eligible:
+                        if earliest_next_eligible.tzinfo is None:
+                            earliest_next_eligible = earliest_next_eligible.replace(tzinfo=timezone.utc)
                         wait_secs = max(0.0, (earliest_next_eligible - datetime.now(tz=timezone.utc)).total_seconds())
                         logger.info(
                             f"QUEUE_TIME_GATED | lead_id=None | comm_event_id=None | retry_count=0 | "
@@ -285,7 +289,7 @@ class LeadCommunicationQueueService:
                             f"waiting_seconds={int(wait_secs)} | timestamp={datetime.now(tz=timezone.utc).isoformat()}"
                         )
                         try:
-                            await asyncio.wait_for(self._stop_event.wait(), timeout=min(wait_secs, 15.0))
+                            await asyncio.wait_for(self._wake_event.wait(), timeout=min(wait_secs, 15.0))
                         except asyncio.TimeoutError:
                             pass
                     else:
@@ -294,7 +298,6 @@ class LeadCommunicationQueueService:
                             f"queue_position=0 | worker_id={worker_id} | execution_time=0.0s | "
                             f"depth=0 | timestamp={datetime.now(tz=timezone.utc).isoformat()}"
                         )
-                        self._wake_event.clear()
                         try:
                             await asyncio.wait_for(self._wake_event.wait(), timeout=15.0)
                         except asyncio.TimeoutError:
