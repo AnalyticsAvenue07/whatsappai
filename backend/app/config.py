@@ -194,7 +194,9 @@ class Settings:
 
     # Standalone Consent Capture Portal Settings (TeleCRM-independent)
     CONSENT_LINK_TTL_HOURS: int = int(os.getenv("CONSENT_LINK_TTL_HOURS", "72"))
-    CONSENT_PORTAL_BASE_URL: str = os.getenv("CONSENT_PORTAL_BASE_URL", "")
+    CONSENT_PORTAL_BASE_URL: str = os.getenv(
+        "CONSENT_PORTAL_BASE_URL", "https://184-193-154-249.sslip.io"
+    )
 
     # Independent Email & WhatsApp onboarding (default True: email failure never blocks WA and vice versa)
     INDEPENDENT_CHANNEL_ONBOARDING: bool = os.getenv("INDEPENDENT_CHANNEL_ONBOARDING", "true").lower() == "true"
@@ -244,6 +246,13 @@ class Settings:
     # Empty by default (fail closed). NOT required for ordinary eligible production leads.
     PREAUTHORIZED_WHATSAPP_TEST_CONTACTS: str = os.getenv(
         "PREAUTHORIZED_WHATSAPP_TEST_CONTACTS", "[]"
+    )
+
+    # Optional genuinely non-promotional UTILITY acknowledgement template (must be approved
+    # on Meta WABA as category=UTILITY before configuring). Empty by default so promotional
+    # MARKETING templates (aa_freshlead_welcome_v1) are never bypassed by enquiry-only auth.
+    META_ACKNOWLEDGEMENT_TEMPLATE_NAME: str = os.getenv(
+        "META_ACKNOWLEDGEMENT_TEMPLATE_NAME", ""
     )
 
     # Configurable WhatsApp candidate greeting template details

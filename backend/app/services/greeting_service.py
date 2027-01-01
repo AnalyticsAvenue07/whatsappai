@@ -149,10 +149,11 @@ def ensure_fresh_lead_greeting(
     if getattr(lead, "historical_import", False):
         return GreetingDecision.TERMINAL, None, "historical_import_skipped"
 
-    # 5b. Centralized WhatsApp Authorization Check (one-time welcome acknowledgement)
-    from app.services.consent_service import evaluate_lead_consent
+    # 5b. Centralized WhatsApp Authorization Check (derived strictly from template category)
+    from app.services.consent_service import evaluate_lead_consent, resolve_whatsapp_template_purpose
+    wa_purpose = resolve_whatsapp_template_purpose()
     consent_res = evaluate_lead_consent(
-        db, lead, "whatsapp", lead_id=lead.id, message_purpose="WELCOME_ACKNOWLEDGEMENT"
+        db, lead, "whatsapp", lead_id=lead.id, message_purpose=wa_purpose
     )
     if not consent_res.allowed:
         if consent_res.status == "OPTED_OUT":
@@ -297,11 +298,12 @@ def enqueue_fresh_lead_greeting(
         return False
 
     # Re-enforce centralized WhatsApp authorization immediately prior to enqueue
-    from app.services.consent_service import evaluate_lead_consent
+    from app.services.consent_service import evaluate_lead_consent, resolve_whatsapp_template_purpose
     from app.services.meta_template_registry import MetaTemplateRegistry
 
+    wa_purpose = resolve_whatsapp_template_purpose()
     consent_res = evaluate_lead_consent(
-        db, lead, "whatsapp", lead_id=lead.id, message_purpose="WELCOME_ACKNOWLEDGEMENT"
+        db, lead, "whatsapp", lead_id=lead.id, message_purpose=wa_purpose
     )
     if not consent_res.allowed:
         logger.info(

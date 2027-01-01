@@ -411,7 +411,12 @@ class ConsentService:
         "meta",
         "facebook",
         "fb_campaign_id",
+        "fb_campaign",
         "fb_ad_id",
+        "fb_ad",
+        "ad_set_id",
+        "ad_set_name",
+        "captured_on",
         "fb_form_id",
         "facebook_form_id",
         "meta_form_id",
@@ -876,13 +881,17 @@ class ConsentService:
                     enq_status = enq_eval.status
                     enq_reason = enq_eval.reason
             elif channel == "whatsapp":
-                enq_eval = evaluate_lead_consent(
-                    db, lead, "whatsapp", lead_id=lead.id, message_purpose="WELCOME_ACKNOWLEDGEMENT"
-                )
-                enquiry_resp_ok = bool(enq_eval.allowed)
-                if enquiry_resp_ok:
-                    enq_status = enq_eval.status
-                    enq_reason = enq_eval.reason
+                from app.config import settings
+                wa_tmpl = (getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1") or "aa_freshlead_welcome_v1").strip()
+                enq_purpose = resolve_whatsapp_template_purpose(wa_tmpl)
+                if enq_purpose != "MARKETING":
+                    enq_eval = evaluate_lead_consent(
+                        db, lead, "whatsapp", lead_id=lead.id, message_purpose=enq_purpose
+                    )
+                    enquiry_resp_ok = bool(enq_eval.allowed)
+                    if enquiry_resp_ok:
+                        enq_status = enq_eval.status
+                        enq_reason = enq_eval.reason
             return {
                 "channel": channel,
                 "granted": bool(ev.granted),
@@ -1422,7 +1431,8 @@ class ConsentService:
         from `settings.CAMPAIGN_LEVEL_WHATSAPP_AUTHORIZATIONS`.
 
         Each entry MUST be an object containing:
-          - At least one exact match key: `form_id`, `campaign_id`, or `campaign_source`
+          - At least one exact match key: `form_id`, `campaign_id`, `fb_campaign`,
+            `ad_set_id`, `ad_set_name`, `fb_ad`, or `campaign_source`
           - `authorization_ref` (non-placeholder, non-fallback reference string)
           - `scope` (general business communication / marketing / whatsapp / enquiry_response;
             never email-only)
@@ -1474,7 +1484,15 @@ class ConsentService:
                 continue
 
             match_pairs: list[tuple[str, str]] = []
-            for key_name in ("form_id", "campaign_id", "campaign_source"):
+            for key_name in (
+                "form_id",
+                "campaign_id",
+                "fb_campaign",
+                "ad_set_id",
+                "ad_set_name",
+                "fb_ad",
+                "campaign_source",
+            ):
                 val = item.get(key_name)
                 if val is not None and str(val).strip() and not cls._is_placeholder_value(str(val)):
                     match_pairs.append((key_name, str(val).strip().lower()))
@@ -1608,7 +1626,24 @@ class ConsentService:
         )
         lead_campaign_ids = _collect_vals(
             getattr(lead, "fb_campaign_id", None),
-            "fb_campaign_id", "facebook_campaign_id", "meta_campaign_id", "campaign_id", "utm_campaign_id", "ad_campaign_id",
+            "fb_campaign_id", "facebook_campaign_id", "meta_campaign_id",
+            "campaign_id", "fb_campaign", "utm_campaign_id", "ad_campaign_id",
+        )
+        lead_fb_campaigns = _collect_vals(
+            getattr(lead, "fb_campaign_id", None),
+            "fb_campaign", "fb_campaign_id", "facebook_campaign_id", "campaign_name",
+        )
+        lead_ad_set_ids = _collect_vals(
+            None,
+            "ad_set_id", "adset_id",
+        )
+        lead_ad_set_names = _collect_vals(
+            None,
+            "ad_set_name", "adset_name",
+        )
+        lead_fb_ads = _collect_vals(
+            getattr(lead, "fb_ad_id", None),
+            "fb_ad", "fb_ad_id", "facebook_ad_id", "ad_id",
         )
         lead_sources = _collect_vals(
             getattr(lead, "source", None),
@@ -1621,6 +1656,10 @@ class ConsentService:
         lead_map = {
             "form_id": lead_form_ids,
             "campaign_id": lead_campaign_ids,
+            "fb_campaign": lead_fb_campaigns,
+            "ad_set_id": lead_ad_set_ids,
+            "ad_set_name": lead_ad_set_names,
+            "fb_ad": lead_fb_ads,
             "campaign_source": lead_sources,
         }
         for entry in entries:
@@ -3158,6 +3197,45 @@ def _looks_like_personal_phone(target: Optional[str]) -> bool:
     if raw.replace("+", "").replace("-", "").replace(" ", "").isdigit() and 8 <= len(digits) <= 15:
         return True
     return False
+
+
+def is_non_promotional_acknowledgement_template(template_name: Optional[str]) -> bool:
+    """
+    Return True ONLY when *template_name* is an approved Meta template classified as
+    non-promotional UTILITY in MetaTemplateRegistry (never `aa_freshlead_welcome_v1`
+    or `aa_freshlead_welcome_v2`, which are MARKETING and contain promotional content).
+    """
+    tmpl_clean = (template_name or "").strip()
+    if not tmpl_clean:
+        return False
+    if tmpl_clean in ("aa_freshlead_welcome_v1", "aa_freshlead_welcome_v2"):
+        return False
+    from app.services.meta_template_registry import MetaTemplateRegistry
+    spec = MetaTemplateRegistry.get_spec_by_meta_name(tmpl_clean)
+    if not spec:
+        return False
+    return (
+        str(spec.status or "").strip().upper() == "APPROVED"
+        and str(spec.category or "").strip().upper() == "UTILITY"
+    )
+
+
+def resolve_whatsapp_template_purpose(template_name: Optional[str] = None) -> str:
+    """
+    Return the authoritative authorization purpose for a WhatsApp template:
+      - "ENQUIRY_RESPONSE" ONLY for a genuinely non-promotional APPROVED UTILITY template.
+      - "MARKETING" for `aa_freshlead_welcome_v1`, `aa_freshlead_welcome_v2`, and all
+        promotional/MARKETING templates (never bypassed by enquiry-only authorization).
+    """
+    from app.config import settings
+    effective_name = (
+        template_name
+        if template_name is not None and str(template_name).strip()
+        else (getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1") or "aa_freshlead_welcome_v1")
+    )
+    if is_non_promotional_acknowledgement_template(effective_name):
+        return "ENQUIRY_RESPONSE"
+    return "MARKETING"
 
 
 def evaluate_lead_consent(

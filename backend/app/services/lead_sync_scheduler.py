@@ -1016,6 +1016,8 @@ class LeadSyncScheduler:
                             )
                             existing_lead.data = merged_c if isinstance(merged_c, dict) else lead.raw_payload
                             existing_lead.permission_evidence = src_meta_c.get("permission_evidence") or existing_lead.permission_evidence
+                            if not existing_lead.fb_campaign_id and src_meta_c.get("fb_campaign_id"):
+                                existing_lead.fb_campaign_id = src_meta_c.get("fb_campaign_id")
                             db.commit()
                     logger.debug(
                         f"LEAD_SYNC_SKIPPED_NO_CHANGES | lead_id={lead.lead_id}"

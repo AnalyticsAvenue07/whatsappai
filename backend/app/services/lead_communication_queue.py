@@ -115,9 +115,10 @@ class LeadCommunicationQueueService:
                 return None
 
             if correlation_id.startswith("notif_greeting_"):
-                from app.services.consent_service import evaluate_lead_consent
+                from app.services.consent_service import evaluate_lead_consent, resolve_whatsapp_template_purpose
+                wa_purpose = resolve_whatsapp_template_purpose()
                 wa_consent = evaluate_lead_consent(
-                    db, lead, "whatsapp", lead_id=db_lead_id, message_purpose="WELCOME_ACKNOWLEDGEMENT"
+                    db, lead, "whatsapp", lead_id=db_lead_id, message_purpose=wa_purpose
                 )
                 if not wa_consent.allowed:
                     logger.info(
@@ -1026,12 +1027,14 @@ class LeadCommunicationQueueService:
                     from app.services.consent_service import evaluate_lead_consent
                     from app.services.meta_template_registry import MetaTemplateRegistry
 
+                    from app.services.consent_service import resolve_whatsapp_template_purpose
+                    wa_purpose = resolve_whatsapp_template_purpose()
                     consent_res = evaluate_lead_consent(
-                        db, db_lead, "whatsapp", lead_id=lead_id, message_purpose="WELCOME_ACKNOWLEDGEMENT"
+                        db, db_lead, "whatsapp", lead_id=lead_id, message_purpose=wa_purpose
                     )
                     logger.info(
                         f"WA_ELIGIBILITY_EVALUATED | lead_id={lead_id} | correlation_id={correlation_id} | "
-                        f"purpose=WELCOME_ACKNOWLEDGEMENT | allowed={consent_res.allowed} | "
+                        f"purpose={wa_purpose} | allowed={consent_res.allowed} | "
                         f"status={consent_res.status} | reason={consent_res.reason}"
                     )
                     if not consent_res.allowed:

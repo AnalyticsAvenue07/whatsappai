@@ -491,7 +491,7 @@ class TeleCRMSyncService:
             created_at: Optional[datetime] = None
             updated_at: Optional[datetime] = None
 
-            for ts_key in ("created_on", "createdAt", "created_at", "createDate"):
+            for ts_key in ("created_on", "captured_on", "createdAt", "created_at", "createDate"):
                 val = fields.get(ts_key)
                 if val is None or val == "":
                     val = lead_data.get(ts_key)

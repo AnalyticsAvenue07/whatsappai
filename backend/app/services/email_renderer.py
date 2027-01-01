@@ -926,7 +926,11 @@ def build_whatsapp_continuation_links(lead_id: Optional[int]) -> Optional[Dict[s
     from app import crud
     from app.config import settings
     from app.database import SessionLocal
-    from app.services.consent_service import ConsentService, evaluate_lead_consent
+    from app.services.consent_service import (
+        ConsentService,
+        evaluate_lead_consent,
+        resolve_whatsapp_template_purpose,
+    )
     from app.utils.comm_utils import normalize_phone
 
     db = SessionLocal()
@@ -944,8 +948,9 @@ def build_whatsapp_continuation_links(lead_id: Optional[int]) -> Optional[Dict[s
         ):
             return None
 
+        wa_purpose = resolve_whatsapp_template_purpose()
         wa_eval = evaluate_lead_consent(
-            db, lead, "whatsapp", lead_id=lead.id, message_purpose="WELCOME_ACKNOWLEDGEMENT"
+            db, lead, "whatsapp", lead_id=lead.id, message_purpose=wa_purpose
         )
         if wa_eval.allowed:
             return None

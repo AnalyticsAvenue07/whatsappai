@@ -381,6 +381,11 @@ async def get_consent_capture_page(
     return HTMLResponse(
         status_code=200,
         content=_render_portal_html(title="Communication Preferences", body_html=body),
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+            "X-Robots-Tag": "noindex, nofollow",
+        },
     )
 
 

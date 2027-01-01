@@ -1083,23 +1083,33 @@ class OnboardingWorkflow:
             )
             return {"scheduled": False, "reason": "already_sent_or_queued"}
 
-        # Consent check: one-time welcome acknowledgement (`aa_freshlead_welcome_v1`)
-        # supports channel-specific opt-in, general business communication permission
-        # (Meta policy: WhatsApp-specific checkbox not required), verified campaign-level
-        # authorization, documented enquiry-response authorization, or existing
-        # customer-initiated WhatsApp conversation. Optional test-contact allowlist
-        # remains supported as a testing mechanism only.
-        from app.services.consent_service import ConsentService, evaluate_lead_consent
+        # Consent check: derive authoritative purpose from the actual Meta template category.
+        # Promotional MARKETING templates (`aa_freshlead_welcome_v1` / `aa_freshlead_welcome_v2`)
+        # strictly require MARKETING authorization (explicit WhatsApp opt-in, genuine general
+        # business communication permission per Meta policy, or verified non-enquiry-only
+        # campaign-level permission). Enquiry-response-only auth is ONLY allowed for a
+        # genuinely non-promotional APPROVED UTILITY acknowledgement template.
+        from app.services.consent_service import (
+            ConsentService,
+            evaluate_lead_consent,
+            resolve_whatsapp_template_purpose,
+        )
         ConsentService.sync_verified_campaign_authorization(db, lead, request_id=req_id)
         ConsentService.sync_preauthorized_whatsapp_test_contact(db, lead, request_id=req_id)
+        wa_tmpl_name = (
+            getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
+            or "aa_freshlead_welcome_v1"
+        ).strip()
+        wa_purpose = resolve_whatsapp_template_purpose(wa_tmpl_name)
         wa_consent = evaluate_lead_consent(
-            db, lead, "whatsapp", lead_id=lead.id, message_purpose="WELCOME_ACKNOWLEDGEMENT"
+            db, lead, "whatsapp", lead_id=lead.id, message_purpose=wa_purpose
         )
         logger.info(
             f"[{req_id}] CHANNEL_AUTHORIZATION_RESOLVED | lead_id={lead.id} | "
-            f"channel=whatsapp | purpose=WELCOME_ACKNOWLEDGEMENT | allowed={wa_consent.allowed} | "
-            f"status={wa_consent.status} | reason={wa_consent.reason} | "
-            f"source={wa_consent.consent_source or 'none'} | timestamp={_utc_iso(datetime.now(tz=timezone.utc))}"
+            f"channel=whatsapp | template={wa_tmpl_name} | purpose={wa_purpose} | "
+            f"allowed={wa_consent.allowed} | status={wa_consent.status} | "
+            f"reason={wa_consent.reason} | source={wa_consent.consent_source or 'none'} | "
+            f"timestamp={_utc_iso(datetime.now(tz=timezone.utc))}"
         )
         logger.info(
             f"[{req_id}] WA_ELIGIBILITY_EVALUATED | lead_id={lead.id} | channel=whatsapp | "

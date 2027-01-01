@@ -138,14 +138,14 @@ class CommunicationAdmissionController:
             return AdmissionResult(allowed=True, reason="QUEUE_ADMISSION_PASSED")
 
         # Rule 3b: Centralized channel-specific marketing consent & opt-out enforcement
-        from app.services.consent_service import evaluate_lead_consent
+        from app.services.consent_service import evaluate_lead_consent, resolve_whatsapp_template_purpose
 
         channels_to_check = ("whatsapp", "email") if channel == "all" else (channel,)
         for ch in channels_to_check:
             purpose = (
                 "ENQUIRY_RESPONSE"
                 if (ch == "email" and channel == "email")
-                else ("WELCOME_ACKNOWLEDGEMENT" if (ch == "whatsapp" and channel == "whatsapp") else "MARKETING")
+                else (resolve_whatsapp_template_purpose() if ch == "whatsapp" else "MARKETING")
             )
             consent_res = evaluate_lead_consent(db, lead, ch, lead_id=lead_id, message_purpose=purpose)
             if not consent_res.allowed:

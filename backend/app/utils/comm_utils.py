@@ -357,7 +357,12 @@ def normalize_lead_source(raw_source: Optional[str], raw_payload: Optional[Dict]
         # Detect Facebook/Instagram leadgen metadata if source text is generic/missing
         has_fb_meta = any(
             (fields.get(k) or raw_payload.get(k))
-            for k in ("fb_campaign_id", "facebook_campaign_id", "fb_ad_id", "facebook_ad_id", "fb_form_id", "facebook_form_id", "leadgen_form_id")
+            for k in (
+                "fb_campaign_id", "facebook_campaign_id", "fb_campaign",
+                "fb_ad_id", "facebook_ad_id", "fb_ad",
+                "ad_set_id", "adset_id", "ad_set_name",
+                "fb_form_id", "facebook_form_id", "leadgen_form_id",
+            )
         )
     else:
         has_fb_meta = False
@@ -878,12 +883,18 @@ def resolve_campaign_provenance_source(
 
     campaign_id = _extract_nested_value(
         containers, "fb_campaign_id", "facebook_campaign_id", "meta_campaign_id",
-        "campaign_id", "utm_campaign_id", "ad_campaign_id", "utm_campaign", "campaign_name",
+        "campaign_id", "fb_campaign", "utm_campaign_id", "ad_campaign_id", "utm_campaign", "campaign_name",
     )
     if campaign_id and str(campaign_id).strip():
         cid_clean = str(campaign_id).strip()
         src_tag = source_norm.lower() if source_norm not in ("UNKNOWN",) else "campaign"
         return f"campaign_source:{src_tag}:{cid_clean}"
+
+    ad_set_id = _extract_nested_value(containers, "ad_set_id", "adset_id", "ad_set_name")
+    if ad_set_id and str(ad_set_id).strip():
+        as_clean = str(ad_set_id).strip()
+        src_tag = source_norm.lower() if source_norm not in ("UNKNOWN",) else "campaign"
+        return f"campaign_source:{src_tag}:adset:{as_clean}"
 
     raw_src_clean = str(raw_source or "").strip().lower()
     if source_norm in ("FACEBOOK", "INSTAGRAM", "WEBSITE") and raw_src_clean not in _GENERIC_NON_CAMPAIGN_SOURCES:
@@ -1208,18 +1219,24 @@ def extract_source_and_permission_metadata(
     source_norm = normalize_lead_source(raw_source, payload)
 
     fb_campaign_id = _extract_nested_value(
-        containers, "fb_campaign_id", "facebook_campaign_id", "meta_campaign_id", "campaign_id", "utm_campaign_id", "ad_campaign_id"
+        containers,
+        "fb_campaign_id", "facebook_campaign_id", "meta_campaign_id",
+        "campaign_id", "fb_campaign", "utm_campaign_id", "ad_campaign_id",
     )
+    fb_campaign_name = _extract_nested_value(containers, "fb_campaign")
+    ad_set_id = _extract_nested_value(containers, "ad_set_id", "adset_id")
+    ad_set_name = _extract_nested_value(containers, "ad_set_name")
     fb_ad_id = _extract_nested_value(
-        containers, "fb_ad_id", "facebook_ad_id", "meta_ad_id", "ad_id", "adset_id"
+        containers, "fb_ad_id", "facebook_ad_id", "meta_ad_id", "ad_id", "fb_ad", "adset_id"
     )
+    fb_ad_name = _extract_nested_value(containers, "fb_ad")
     fb_form_id = _extract_nested_value(
         containers, "fb_form_id", "facebook_form_id", "meta_form_id", "leadgen_form_id", "form_id"
     )
     ts_raw = _extract_nested_value(
         containers,
         "source_timestamp", "leadgen_created_time", "form_submitted_at", "created_time",
-        "submitted_at", "created_on", "createdAt", "created_at", "createDate",
+        "captured_on", "submitted_at", "created_on", "createdAt", "created_at", "createDate",
     )
     source_timestamp = _parse_iso_timestamp_safe(ts_raw)
 
@@ -1228,7 +1245,11 @@ def extract_source_and_permission_metadata(
         "lead_source": source_norm,
         "original_source": (raw_source or "").strip() or None,
         "fb_campaign_id": str(fb_campaign_id).strip() if fb_campaign_id is not None else None,
+        "fb_campaign": str(fb_campaign_name).strip() if fb_campaign_name is not None else None,
         "fb_ad_id": str(fb_ad_id).strip() if fb_ad_id is not None else None,
+        "fb_ad": str(fb_ad_name).strip() if fb_ad_name is not None else None,
+        "ad_set_id": str(ad_set_id).strip() if ad_set_id is not None else None,
+        "ad_set_name": str(ad_set_name).strip() if ad_set_name is not None else None,
         "fb_form_id": str(fb_form_id).strip() if fb_form_id is not None else None,
         "source_timestamp": source_timestamp,
         "channels": {},
