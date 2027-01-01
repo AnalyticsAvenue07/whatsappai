@@ -1000,24 +1000,33 @@ class LeadSyncScheduler:
                         except Exception:
                             pass
                 else:
-                    # Idempotent consent check even if top-level lead columns were unchanged
+                    # Idempotent consent & campaign-metadata sync even if top-level lead columns were unchanged
                     if not getattr(existing_lead, "historical_import", False) and isinstance(lead.raw_payload, dict):
                         from app.services.consent_service import ConsentService
                         from app.utils.comm_utils import extract_source_and_permission_metadata
-                        recorded_c = ConsentService.sync_explicit_consent_from_payload(db, existing_lead, lead.raw_payload)
-                        if recorded_c:
-                            merged_c = ConsentService.merge_preserving_consent_data(
-                                existing_lead.data if isinstance(existing_lead.data, dict) else None,
-                                lead.raw_payload,
-                            )
-                            src_meta_c = extract_source_and_permission_metadata(
-                                existing_lead.source,
-                                merged_c if isinstance(merged_c, dict) else lead.raw_payload,
-                            )
-                            existing_lead.data = merged_c if isinstance(merged_c, dict) else lead.raw_payload
+                        merged_c = ConsentService.merge_preserving_consent_data(
+                            existing_lead.data if isinstance(existing_lead.data, dict) else None,
+                            lead.raw_payload,
+                        )
+                        effective_payload = merged_c if isinstance(merged_c, dict) else lead.raw_payload
+                        src_meta_c = extract_source_and_permission_metadata(
+                            existing_lead.source,
+                            effective_payload,
+                        )
+                        recorded_c = ConsentService.sync_explicit_consent_from_payload(db, existing_lead, effective_payload)
+                        meta_updated = False
+                        if not existing_lead.fb_campaign_id and src_meta_c.get("fb_campaign_id"):
+                            existing_lead.fb_campaign_id = src_meta_c.get("fb_campaign_id")
+                            meta_updated = True
+                        if not existing_lead.fb_ad_id and src_meta_c.get("fb_ad_id"):
+                            existing_lead.fb_ad_id = src_meta_c.get("fb_ad_id")
+                            meta_updated = True
+                        if not existing_lead.fb_form_id and src_meta_c.get("fb_form_id"):
+                            existing_lead.fb_form_id = src_meta_c.get("fb_form_id")
+                            meta_updated = True
+                        if recorded_c or meta_updated:
+                            existing_lead.data = effective_payload
                             existing_lead.permission_evidence = src_meta_c.get("permission_evidence") or existing_lead.permission_evidence
-                            if not existing_lead.fb_campaign_id and src_meta_c.get("fb_campaign_id"):
-                                existing_lead.fb_campaign_id = src_meta_c.get("fb_campaign_id")
                             db.commit()
                     logger.debug(
                         f"LEAD_SYNC_SKIPPED_NO_CHANGES | lead_id={lead.lead_id}"
@@ -1087,12 +1096,13 @@ class LeadSyncScheduler:
                             except Exception as ex_em_err:
                                 logger.error(f"EXISTING_LEAD_EMAIL_RECONCILE_ERROR | lead_id={existing_lead.id} | error={ex_em_err}")
 
-                        from app.services.consent_service import ConsentService
-                        ConsentService.sync_verified_campaign_authorization(
-                            db, existing_lead, request_id=exist_req_id
-                        )
-                        ConsentService.sync_preauthorized_whatsapp_test_contact(
-                            db, existing_lead, request_id=exist_req_id
+                        from app.services.consent_service import resolve_whatsapp_authorization
+                        resolve_whatsapp_authorization(
+                            db,
+                            existing_lead,
+                            lead_id=existing_lead.id,
+                            sync_persisted_evidence=True,
+                            request_id=exist_req_id,
                         )
 
                         from app.services.greeting_service import (

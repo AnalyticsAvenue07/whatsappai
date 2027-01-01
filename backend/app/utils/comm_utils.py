@@ -730,6 +730,31 @@ def extract_field_data_general_consent(
     return chosen
 
 
+def resolve_meta_delivery_status(provider_status: Optional[str]) -> str:
+    """
+    Map a Meta WhatsApp Cloud API message_status / webhook status to our canonical
+    internal delivery_status string.
+
+    Critically preserves `held_for_quality_assessment` as `HELD_FOR_QUALITY_ASSESSMENT`
+    rather than prematurely reporting `SENT` before Meta releases the message.
+    """
+    raw = str(provider_status or "").strip().lower()
+    if raw == "held_for_quality_assessment":
+        return "HELD_FOR_QUALITY_ASSESSMENT"
+    if raw == "read":
+        return "READ"
+    if raw == "delivered":
+        return "DELIVERED"
+    if raw == "failed":
+        return "FAILED"
+    return "SENT"
+
+
+def is_meta_held_for_quality(provider_status: Optional[str]) -> bool:
+    """Return True if Meta returned message_status='held_for_quality_assessment'."""
+    return str(provider_status or "").strip().lower() == "held_for_quality_assessment"
+
+
 def extract_telecrm_actions_authorization(
     raw_payload: Optional[Dict],
 ) -> Optional[Dict]:
@@ -800,11 +825,24 @@ def extract_telecrm_actions_authorization(
         for idx, item in enumerate(lst):
             if not isinstance(item, dict):
                 continue
-            text_parts = [
-                str(item.get(k) or "").strip()
-                for k in ("type", "action_type", "actionType", "text", "note", "comment", "description", "message", "summary", "outcome", "disposition")
-                if item.get(k) is not None and str(item.get(k)).strip()
-            ]
+            item_fields = item.get("fields") if isinstance(item.get("fields"), dict) else {}
+            text_parts = []
+            for k in (
+                "type", "action_type", "actionType", "text", "note", "comment",
+                "description", "message", "summary", "outcome", "disposition",
+                "status", "direction",
+            ):
+                val = item.get(k)
+                if val is not None and str(val).strip():
+                    text_parts.append(str(val).strip())
+            for k in (
+                "note", "comment", "description", "message", "summary", "outcome",
+                "disposition", "consent", "permission", "whatsapp_consent",
+                "communication_consent", "preferred_channel", "contact_preference",
+            ):
+                val = item_fields.get(k)
+                if val is not None and str(val).strip():
+                    text_parts.append(str(val).strip())
             combined = " ".join(text_parts).strip()
             if not combined:
                 continue
@@ -822,6 +860,9 @@ def extract_telecrm_actions_authorization(
                 or item.get("createdAt")
                 or item.get("at")
                 or item.get("date")
+                or item_fields.get("timestamp")
+                or item_fields.get("created_on")
+                or item_fields.get("created_at")
             )
             ts_iso = _parse_iso_timestamp_safe(ts_raw)
             act_id = str(item.get("id") or item.get("_id") or item.get("action_id") or "").strip()
@@ -834,15 +875,27 @@ def extract_telecrm_actions_authorization(
                 "action_id": act_id or f"idx_{idx}",
             }
 
+            act_type_up = str(item.get("type") or item.get("action_type") or item.get("actionType") or "").strip().upper()
+            act_dir_up = str(item.get("direction") or item_fields.get("direction") or "").strip().upper()
+            is_inbound_wa_action = (
+                act_type_up in ("INBOUND_WHATSAPP", "WHATSAPP_INCOMING", "WHATSAPP_INBOUND")
+                or ("WHATSAPP" in act_type_up and act_dir_up in ("INCOMING", "INBOUND", "RECEIVED"))
+            )
+
             if any(re.search(pat, low) for pat in denial_patterns):
                 latest_denial = {**record, "classification": "DENIED", "scope": "all"}
             elif any(re.search(pat, low) for pat in explicit_auth_patterns):
                 scope = "whatsapp" if "whatsapp" in low else "general_communication"
                 if ts_iso:
                     latest_explicit = {**record, "classification": "GENERAL_PERMISSION", "scope": scope}
-            elif any(re.search(pat, low) for pat in enquiry_request_patterns):
+            elif is_inbound_wa_action or any(re.search(pat, low) for pat in enquiry_request_patterns):
                 if ts_iso:
-                    latest_enquiry = {**record, "classification": "ENQUIRY_RESPONSE", "scope": "enquiry_response"}
+                    latest_enquiry = {
+                        **record,
+                        "classification": "ENQUIRY_RESPONSE",
+                        "scope": "enquiry_response",
+                        **({"inbound_whatsapp": True} if is_inbound_wa_action else {}),
+                    }
 
     # Explicit denial/revocation in activity history always takes precedence
     if latest_denial is not None:

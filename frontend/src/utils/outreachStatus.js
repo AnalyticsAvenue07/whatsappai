@@ -177,6 +177,13 @@ export function resolveChannelDisplayStatus(channel, statusInfo, options = {}) {
   } else if (raw === 'DELIVERED' || (statusInfo?.delivered_at && (SENT_STATUSES.has(raw) || raw === 'DELIVERED'))) {
     label = 'Delivered';
     category = 'delivered';
+  } else if (
+    raw === 'HELD_FOR_QUALITY_ASSESSMENT'
+    || (isWa && String(statusInfo?.provider_status || '').toLowerCase() === 'held_for_quality_assessment' && !FAILED_STATUSES.has(raw))
+  ) {
+    label = 'Held for Quality Assessment';
+    category = 'queued';
+    awaitingDeliveryConfirmation = true;
   } else if (SENT_STATUSES.has(raw)) {
     const provStatus = String(statusInfo?.provider_status || '').toLowerCase();
     const hasMetaId = Boolean(statusInfo?.wamid || statusInfo?.meta_message_id);

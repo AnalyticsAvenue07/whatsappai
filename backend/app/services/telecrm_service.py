@@ -749,6 +749,75 @@ class TeleCRMSyncService:
         )
         return normalised
 
+    async def fetch_lead_detail(self, lead_id: str) -> Optional[Dict[str, Any]]:
+        """
+        Fetch full lead record from TeleCRM v2 Sync API:
+          GET https://next.telecrm.in/autoupdate/v2/enterprise/{EID}/lead/{leadId}
+
+        Returns raw dict payload when available, or None on auth/not-found/network errors.
+        """
+        clean_id = str(lead_id or "").strip()
+        if not clean_id or not self.access_token:
+            return None
+        url = f"{TELECRM_SYNC_BASE}/enterprise/{self.enterprise_id}/lead/{clean_id}"
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                resp = await client.get(url, headers=self._headers())
+                if resp.status_code == 200:
+                    data = resp.json()
+                    return data if isinstance(data, dict) else None
+                logger.warning(
+                    f"TELECRM_LEAD_DETAIL_FETCH_FAILED | lead_id={clean_id} | status={resp.status_code}"
+                )
+                return None
+        except Exception as err:
+            logger.warning(f"TELECRM_LEAD_DETAIL_FETCH_ERROR | lead_id={clean_id} | error={err}")
+            return None
+
+    async def fetch_lead_actions(
+        self,
+        lead_id: str,
+        *,
+        skip: int = 0,
+        limit: int = 50,
+        action_types: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Fetch structured activity/action timeline records from TeleCRM v2 Sync API:
+          POST https://next.telecrm.in/autoupdate/v2/enterprise/{EID}/lead/{leadId}/action/search
+
+        Used to recover documented communication preferences, affirmative contact
+        requests, inbound WhatsApp messages, and explicit opt-outs/denials that
+        TeleCRM does not inline in /lead/search responses.
+        """
+        clean_id = str(lead_id or "").strip()
+        if not clean_id or not self.access_token:
+            return []
+        url = f"{TELECRM_SYNC_BASE}/enterprise/{self.enterprise_id}/lead/{clean_id}/action/search"
+        body: Dict[str, Any] = {}
+        if action_types:
+            body["type"] = list(action_types)
+        params = {"skip": max(0, int(skip)), "limit": min(max(1, int(limit)), 100)}
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                resp = await client.post(url, json=body, params=params, headers=self._headers())
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if isinstance(data, list):
+                        return [x for x in data if isinstance(x, dict)]
+                    if isinstance(data, dict):
+                        items = data.get("data") or data.get("actions") or []
+                        if isinstance(items, list):
+                            return [x for x in items if isinstance(x, dict)]
+                    return []
+                logger.warning(
+                    f"TELECRM_ACTIONS_FETCH_FAILED | lead_id={clean_id} | status={resp.status_code}"
+                )
+                return []
+        except Exception as err:
+            logger.warning(f"TELECRM_ACTIONS_FETCH_ERROR | lead_id={clean_id} | error={err}")
+            return []
+
     async def get_lead_by_id(self, lead_id: str) -> Optional[NormalisedLead]:
         """Fetch a specific lead by ID."""
         body = {"fields": {"id": lead_id}}

@@ -149,11 +149,13 @@ def ensure_fresh_lead_greeting(
     if getattr(lead, "historical_import", False):
         return GreetingDecision.TERMINAL, None, "historical_import_skipped"
 
-    # 5b. Centralized WhatsApp Authorization Check (derived strictly from template category)
-    from app.services.consent_service import evaluate_lead_consent, resolve_whatsapp_template_purpose
-    wa_purpose = resolve_whatsapp_template_purpose()
-    consent_res = evaluate_lead_consent(
-        db, lead, "whatsapp", lead_id=lead.id, message_purpose=wa_purpose
+    # 5b. Centralized WhatsApp Authorization Resolver (read-only during pure decision checks)
+    from app.services.consent_service import resolve_whatsapp_authorization
+    consent_res = resolve_whatsapp_authorization(
+        db,
+        lead,
+        lead_id=lead.id,
+        sync_persisted_evidence=False,
     )
     if not consent_res.allowed:
         if consent_res.status == "OPTED_OUT":
@@ -204,8 +206,10 @@ def ensure_fresh_lead_greeting(
             return GreetingDecision.TERMINAL, None, "greeting_uncertain_timeout_requires_reconciliation"
         return GreetingDecision.QUEUED_ALREADY, None, f"greeting_queued_in_comm_queue_{active_comm_q.status.lower()}"
 
-    # Check for sent (awaiting webhook status)
+    # Check for sent or Meta quality hold (awaiting webhook status — never duplicate send)
     for ev in events:
+        if ev.delivery_status == "HELD_FOR_QUALITY_ASSESSMENT" and not ev.failure_reason:
+            return GreetingDecision.ALREADY_SENT, ev, "greeting_held_for_quality_assessment_awaiting_webhook"
         if ev.delivery_status == "SENT" and not ev.failure_reason:
             return GreetingDecision.ALREADY_SENT, ev, "greeting_sent_awaiting_webhook"
 
@@ -298,12 +302,15 @@ def enqueue_fresh_lead_greeting(
         return False
 
     # Re-enforce centralized WhatsApp authorization immediately prior to enqueue
-    from app.services.consent_service import evaluate_lead_consent, resolve_whatsapp_template_purpose
+    from app.services.consent_service import resolve_whatsapp_authorization
     from app.services.meta_template_registry import MetaTemplateRegistry
 
-    wa_purpose = resolve_whatsapp_template_purpose()
-    consent_res = evaluate_lead_consent(
-        db, lead, "whatsapp", lead_id=lead.id, message_purpose=wa_purpose
+    consent_res = resolve_whatsapp_authorization(
+        db,
+        lead,
+        lead_id=lead.id,
+        sync_persisted_evidence=True,
+        request_id=request_id,
     )
     if not consent_res.allowed:
         logger.info(

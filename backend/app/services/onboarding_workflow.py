@@ -364,7 +364,7 @@ class OnboardingWorkflow:
                 "SKIPPED",
             ):
                 return False
-            if st in ("SENT", "DELIVERED", "READ", "COMPLETED"):
+            if st in ("SENT", "DELIVERED", "READ", "COMPLETED", "HELD_FOR_QUALITY_ASSESSMENT"):
                 return True
             return ev.wamid is not None
 
@@ -411,6 +411,13 @@ class OnboardingWorkflow:
             ep.worker_id = None
             ep.sent_at = ep.sent_at or datetime.now(tz=timezone.utc)
 
+        wa_held = any(
+            str(getattr(e, "delivery_status", "") or "").upper() == "HELD_FOR_QUALITY_ASSESSMENT"
+            or str(getattr(e, "provider_status", "") or "").lower() == "held_for_quality_assessment"
+            for e in wa_evs
+        ) and not wa_delivered and not any(
+            str(getattr(e, "delivery_status", "") or "").upper() == "SENT" for e in wa_evs
+        )
         if wa_delivered:
             lead.welcome_whatsapp_sent = True
             if str(getattr(lead, "whatsapp_status", "") or "").upper() != "READ":
@@ -418,6 +425,10 @@ class OnboardingWorkflow:
             delivered_ev = next((e for e in wa_evs if _is_delivered_ev(e) and getattr(e, "delivered_at", None)), None)
             if not getattr(lead, "greeting_delivered_at", None) and delivered_ev is not None:
                 lead.greeting_delivered_at = delivered_ev.delivered_at
+        elif wa_held:
+            lead.welcome_whatsapp_sent = True
+            if str(getattr(lead, "whatsapp_status", "") or "").upper() not in ("DELIVERED", "READ", "SENT"):
+                lead.whatsapp_status = "HELD_FOR_QUALITY_ASSESSMENT"
         elif wa_accepted:
             lead.welcome_whatsapp_sent = True
             if str(getattr(lead, "whatsapp_status", "") or "").upper() not in ("DELIVERED", "READ", "SENT"):
@@ -579,7 +590,7 @@ class OnboardingWorkflow:
             st = str(item.delivery_status or "").upper()
             if st in ("FAILED", "SUPPRESSED", "OPTED_OUT", "BLOCKED", "SKIPPED"):
                 continue
-            if item.wamid or st in ("SENT", "DELIVERED", "READ", "COMPLETED", "QUEUED", "PROCESSING", "UNCERTAIN_TIMEOUT"):
+            if item.wamid or st in ("SENT", "DELIVERED", "READ", "COMPLETED", "QUEUED", "PROCESSING", "UNCERTAIN_TIMEOUT", "HELD_FOR_QUALITY_ASSESSMENT"):
                 return True
         has_reply, _ = cls.has_incoming_conversation_or_reply(db, lead)
         if getattr(lead, "welcome_whatsapp_sent", False) and not has_reply:
@@ -1083,33 +1094,20 @@ class OnboardingWorkflow:
             )
             return {"scheduled": False, "reason": "already_sent_or_queued"}
 
-        # Consent check: derive authoritative purpose from the actual Meta template category.
-        # Promotional MARKETING templates (`aa_freshlead_welcome_v1` / `aa_freshlead_welcome_v2`)
-        # strictly require MARKETING authorization (explicit WhatsApp opt-in, genuine general
-        # business communication permission per Meta policy, or verified non-enquiry-only
-        # campaign-level permission). Enquiry-response-only auth is ONLY allowed for a
-        # genuinely non-promotional APPROVED UTILITY acknowledgement template.
-        from app.services.consent_service import (
-            ConsentService,
-            evaluate_lead_consent,
-            resolve_whatsapp_template_purpose,
-        )
-        ConsentService.sync_verified_campaign_authorization(db, lead, request_id=req_id)
-        ConsentService.sync_preauthorized_whatsapp_test_contact(db, lead, request_id=req_id)
+        # Centralized WhatsApp authorization resolver (keeps aa_freshlead_welcome_v1 as MARKETING,
+        # idempotently syncs genuine existing evidence, and fails closed on opt-outs/denials/bare leads).
+        from app.services.consent_service import resolve_whatsapp_authorization
         wa_tmpl_name = (
             getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1")
             or "aa_freshlead_welcome_v1"
         ).strip()
-        wa_purpose = resolve_whatsapp_template_purpose(wa_tmpl_name)
-        wa_consent = evaluate_lead_consent(
-            db, lead, "whatsapp", lead_id=lead.id, message_purpose=wa_purpose
-        )
-        logger.info(
-            f"[{req_id}] CHANNEL_AUTHORIZATION_RESOLVED | lead_id={lead.id} | "
-            f"channel=whatsapp | template={wa_tmpl_name} | purpose={wa_purpose} | "
-            f"allowed={wa_consent.allowed} | status={wa_consent.status} | "
-            f"reason={wa_consent.reason} | source={wa_consent.consent_source or 'none'} | "
-            f"timestamp={_utc_iso(datetime.now(tz=timezone.utc))}"
+        wa_consent = resolve_whatsapp_authorization(
+            db,
+            lead,
+            lead_id=lead.id,
+            template_name=wa_tmpl_name,
+            sync_persisted_evidence=True,
+            request_id=req_id,
         )
         logger.info(
             f"[{req_id}] WA_ELIGIBILITY_EVALUATED | lead_id={lead.id} | channel=whatsapp | "
@@ -1305,7 +1303,23 @@ class OnboardingWorkflow:
         attempt_count: int = 1,
         request_id: Optional[str] = None,
     ) -> str:
-        """Record Meta API acceptance (SENT, not DELIVERED) and advance workflow stage."""
+        """Record Meta API acceptance (SENT or HELD_FOR_QUALITY_ASSESSMENT, never DELIVERED) and advance workflow stage."""
+        from app.utils.comm_utils import resolve_meta_delivery_status
+        eff_delivery = resolve_meta_delivery_status(provider_status)
+        if eff_delivery == "HELD_FOR_QUALITY_ASSESSMENT":
+            return cls.transition_stage(
+                db,
+                lead,
+                WorkflowStage.WELCOME_WHATSAPP_SCHEDULED,
+                commit=False,
+                channel="whatsapp",
+                attempt_count=attempt_count,
+                provider_message_id=wamid,
+                provider_acceptance_status=provider_status,
+                delivery_status="HELD_FOR_QUALITY_ASSESSMENT",
+                clear_error=True,
+                request_id=request_id,
+            )
         return cls.transition_stage(
             db,
             lead,
@@ -1315,7 +1329,7 @@ class OnboardingWorkflow:
             attempt_count=attempt_count,
             provider_message_id=wamid,
             provider_acceptance_status=provider_status or "accepted",
-            delivery_status="SENT",
+            delivery_status=eff_delivery,
             clear_error=True,
             request_id=request_id,
         )
@@ -1438,13 +1452,16 @@ class OnboardingWorkflow:
             provider_status: Optional[str] = None,
         ) -> str:
             st = str(raw_status or "").strip().upper()
+            prov = str(provider_status or "").strip().lower()
             if awaiting_perm and st in ("", "NOT_CREATED", "PENDING", "SUPPRESSED"):
                 return "AWAITING_PERMISSION"
             if st == "READ":
                 return "READ"
             if st == "DELIVERED":
                 return "DELIVERED"
-            if st in ("SENT", "ACCEPTED", "COMPLETED") or str(provider_status or "").lower() == "accepted":
+            if st == "HELD_FOR_QUALITY_ASSESSMENT" or (prov == "held_for_quality_assessment" and st not in ("FAILED", "DEAD_LETTER")):
+                return "HELD_FOR_QUALITY_ASSESSMENT"
+            if st in ("SENT", "ACCEPTED", "COMPLETED") or prov == "accepted":
                 return "ACCEPTED"
             if st in ("RETRY_QUEUED", "RETRYING"):
                 return "RETRYING"
@@ -1490,12 +1507,16 @@ class OnboardingWorkflow:
                 provider_status=ev.provider_status if ev else None,
             )
             awaiting_delivery = bool(
-                disp == "ACCEPTED" and not (ev.delivered_at if ev else None)
+                disp in ("ACCEPTED", "HELD_FOR_QUALITY_ASSESSMENT") and not (ev.delivered_at if ev else None)
             )
             provider_label = (
-                "SMTP Accepted"
-                if (disp == "ACCEPTED" and channel_name == "email")
-                else ("Meta Accepted" if (disp == "ACCEPTED" and channel_name == "whatsapp") else disp)
+                "Meta Quality Hold"
+                if (disp == "HELD_FOR_QUALITY_ASSESSMENT" and channel_name == "whatsapp")
+                else (
+                    "SMTP Accepted"
+                    if (disp == "ACCEPTED" and channel_name == "email")
+                    else ("Meta Accepted" if (disp == "ACCEPTED" and channel_name == "whatsapp") else disp)
+                )
             )
             actionable_reason = None
             if awaiting_perm:
@@ -1717,10 +1738,17 @@ class OnboardingWorkflow:
                         )
 
                 # 2. Channel consent & welcome recovery (strictly without duplicates)
+                from app.services.consent_service import resolve_whatsapp_authorization
                 email_consent = evaluate_lead_consent(
                     db, lead, "email", lead_id=lead.id, message_purpose="ENQUIRY_RESPONSE"
                 )
-                wa_consent = evaluate_lead_consent(db, lead, "whatsapp", lead_id=lead.id)
+                wa_consent = resolve_whatsapp_authorization(
+                    db,
+                    lead,
+                    lead_id=lead.id,
+                    sync_persisted_evidence=(not dry_run),
+                    request_id=f"{req_id}_L{lead.id}",
+                )
 
                 if ev.get("email_accepted") or ev.get("email_uncertain"):
                     summary["already_protected_or_complete"]["email_already_accepted_or_uncertain"] += 1
@@ -1809,3 +1837,91 @@ class OnboardingWorkflow:
             db.commit()
 
         return summary
+
+    @classmethod
+    async def reevaluate_pending_whatsapp_leads(
+        cls,
+        db: Session,
+        *,
+        lead_ids: Optional[List[int]] = None,
+        telecrm_service: Any = None,
+        fetch_telecrm_actions: bool = False,
+        limit: int = 100,
+        request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Automatically re-evaluate pending/suppressed non-historical leads against
+        synchronized authorization evidence (and optionally TeleCRM v2 action timelines).
+
+        When genuine authorization is established, queues `aa_freshlead_welcome_v1`
+        immediately without requiring any email confirmation click or duplicating
+        email or CRM notifications. Opt-outs, denials, revocations, historical imports,
+        and already-sent/held leads remain strictly protected.
+        """
+        import uuid
+        from app.services.consent_service import ConsentService, resolve_whatsapp_authorization
+
+        req_id = request_id or f"wa_reeval_{uuid.uuid4().hex[:8]}"
+        q = db.query(models.Lead).filter(
+            models.Lead.historical_import.is_(False),
+            models.Lead.is_duplicate.is_(False),
+            models.Lead.opted_out.is_(False),
+            models.Lead.marketing_opted_out.is_(False),
+            models.Lead.whatsapp_opted_out.is_(False),
+            models.Lead.welcome_whatsapp_sent.is_(False),
+        )
+        if lead_ids:
+            q = q.filter(models.Lead.id.in_(lead_ids))
+        q = q.order_by(models.Lead.id.asc()).limit(max(1, int(limit)))
+        candidates = q.all()
+
+        stats: Dict[str, Any] = {
+            "request_id": req_id,
+            "inspected": len(candidates),
+            "telecrm_recovered": 0,
+            "authorized": 0,
+            "queued": 0,
+            "still_suppressed": 0,
+            "skipped_existing_or_blocked": 0,
+            "queued_lead_ids": [],
+        }
+
+        for lead in candidates:
+            if cls.is_closed_or_handoff(lead) or cls._has_existing_whatsapp_send_or_queue(db, lead):
+                stats["skipped_existing_or_blocked"] += 1
+                continue
+
+            if fetch_telecrm_actions and getattr(lead, "lead_id", None):
+                rec_res = await ConsentService.recover_lead_authorization_from_telecrm(
+                    db, lead, telecrm_service=telecrm_service, request_id=f"{req_id}_L{lead.id}"
+                )
+                if rec_res.get("evidence_updated"):
+                    stats["telecrm_recovered"] += 1
+
+            wa_auth = resolve_whatsapp_authorization(
+                db,
+                lead,
+                lead_id=lead.id,
+                sync_persisted_evidence=True,
+                request_id=f"{req_id}_L{lead.id}",
+            )
+            if not wa_auth.allowed:
+                stats["still_suppressed"] += 1
+                continue
+
+            stats["authorized"] += 1
+            wa_res = cls.schedule_welcome_whatsapp_for_lead(
+                db,
+                lead,
+                request_id=f"{req_id}_L{lead.id}",
+                trigger_source="authorization_sync_reevaluation",
+                advance_stage=True,
+            )
+            if wa_res.get("scheduled"):
+                stats["queued"] += 1
+                stats["queued_lead_ids"].append(lead.id)
+            else:
+                stats["skipped_existing_or_blocked"] += 1
+
+        db.commit()
+        return stats

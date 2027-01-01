@@ -2625,16 +2625,13 @@ def enqueue_lead_communication(
                 and not getattr(lead_obj, "welcome_whatsapp_sent", False)
                 and not getattr(lead_obj, "greeting_delivered_at", None)
             ):
-                from app.services.consent_service import (
-                    evaluate_lead_consent,
-                    resolve_whatsapp_template_purpose,
-                )
-                if evaluate_lead_consent(
+                from app.services.consent_service import resolve_whatsapp_authorization
+                if resolve_whatsapp_authorization(
                     db,
                     lead_obj,
-                    "whatsapp",
                     lead_id=lead_id,
-                    message_purpose=resolve_whatsapp_template_purpose(),
+                    sync_persisted_evidence=True,
+                    request_id=correlation_id,
                 ).allowed:
                     existing.correlation_id = correlation_id
                     existing.status = "PENDING"

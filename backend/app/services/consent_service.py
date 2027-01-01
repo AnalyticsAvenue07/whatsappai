@@ -539,8 +539,16 @@ class ConsentService:
             return incoming_block
         merged_blk = dict(incoming_block) if isinstance(incoming_block, dict) else {}
         for k in consent_keys:
-            if k in existing_block and (k not in merged_blk or merged_blk.get(k) is None):
-                merged_blk[k] = existing_block[k]
+            if k in existing_block:
+                ex_val = existing_block[k]
+                in_val = merged_blk.get(k)
+                if k not in merged_blk or in_val is None:
+                    merged_blk[k] = ex_val
+                elif isinstance(ex_val, list) and ex_val and isinstance(in_val, list) and len(in_val) == 0:
+                    # Preserve non-empty evidence lists (actions/field_data/notes/etc.) when partial updates send []
+                    merged_blk[k] = ex_val
+                elif isinstance(ex_val, str) and ex_val.strip() and isinstance(in_val, str) and not in_val.strip():
+                    merged_blk[k] = ex_val
         # Preserve nested consent.<channel> dicts inside this block
         ex_c = existing_block.get("consent")
         in_c = merged_blk.get("consent")
@@ -600,8 +608,16 @@ class ConsentService:
         merged = dict(effective_incoming)
 
         for k in consent_top_keys:
-            if k in effective_existing and (k not in merged or merged.get(k) is None):
-                merged[k] = effective_existing[k]
+            if k in effective_existing:
+                ex_val = effective_existing[k]
+                in_val = merged.get(k)
+                if k not in merged or in_val is None:
+                    merged[k] = ex_val
+                elif isinstance(ex_val, list) and ex_val and isinstance(in_val, list) and len(in_val) == 0:
+                    # Preserve non-empty evidence lists (actions/field_data/notes/etc.) when partial updates send []
+                    merged[k] = ex_val
+                elif isinstance(ex_val, str) and ex_val.strip() and isinstance(in_val, str) and not in_val.strip():
+                    merged[k] = ex_val
 
         existing_nested = effective_existing.get("consent")
         incoming_nested = merged.get("consent")
@@ -3147,6 +3163,101 @@ class ConsentService:
 
         return report
 
+    @classmethod
+    async def recover_lead_authorization_from_telecrm(
+        cls,
+        db: Session,
+        lead: models.Lead,
+        *,
+        telecrm_service: Any = None,
+        request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Query TeleCRM v2 Sync API for structured activity records (`action/search`)
+        and full lead detail (`lead/{id}`) to recover genuine existing communication
+        preferences, affirmative contact requests, inbound WhatsApp events, or opt-outs
+        that were missing from `/lead/search` responses.
+
+        Never manufactures evidence, never grants marketing authorization from bare
+        CRM existence, and always preserves opt-outs, denials, and revocations.
+        """
+        result: Dict[str, Any] = {
+            "lead_id": getattr(lead, "id", None),
+            "external_lead_id": getattr(lead, "lead_id", None),
+            "detail_fetched": False,
+            "actions_fetched": 0,
+            "evidence_updated": False,
+            "recorded_consent": {},
+        }
+        if not lead or getattr(lead, "historical_import", False):
+            return result
+        if getattr(lead, "deleted", False) or getattr(lead, "is_duplicate", False):
+            return result
+        ext_id = str(getattr(lead, "lead_id", "") or "").strip()
+        if not ext_id:
+            return result
+
+        if telecrm_service is None:
+            from app.services.telecrm_service import TeleCRMSyncService
+            telecrm_service = TeleCRMSyncService()
+
+        existing_data = dict(lead.data) if isinstance(getattr(lead, "data", None), dict) else {}
+        merged_data = existing_data
+        changed = False
+
+        if hasattr(telecrm_service, "fetch_lead_detail"):
+            detail = await telecrm_service.fetch_lead_detail(ext_id)
+            if isinstance(detail, dict) and detail:
+                result["detail_fetched"] = True
+                merged_data = cls.merge_preserving_consent_data(merged_data, detail) or merged_data
+                changed = True
+
+        if hasattr(telecrm_service, "fetch_lead_actions"):
+            actions = await telecrm_service.fetch_lead_actions(ext_id)
+            if isinstance(actions, list) and actions:
+                result["actions_fetched"] = len(actions)
+                prior_actions = merged_data.get("actions")
+                if isinstance(prior_actions, list) and prior_actions:
+                    seen_ids = {
+                        str(a.get("id") or a.get("_id") or a.get("action_id"))
+                        for a in prior_actions
+                        if isinstance(a, dict) and (a.get("id") or a.get("_id") or a.get("action_id"))
+                    }
+                    combined_actions = list(prior_actions)
+                    for act in actions:
+                        act_id = str(act.get("id") or act.get("_id") or act.get("action_id") or "")
+                        if not act_id or act_id not in seen_ids:
+                            combined_actions.append(act)
+                            if act_id:
+                                seen_ids.add(act_id)
+                    merged_data["actions"] = combined_actions
+                else:
+                    merged_data["actions"] = actions
+                changed = True
+
+        if changed:
+            from app.utils.comm_utils import extract_source_and_permission_metadata
+            src_meta = extract_source_and_permission_metadata(getattr(lead, "source", None), merged_data)
+            lead.data = merged_data
+            if src_meta.get("permission_evidence"):
+                lead.permission_evidence = src_meta["permission_evidence"]
+            if not lead.fb_campaign_id and src_meta.get("fb_campaign_id"):
+                lead.fb_campaign_id = src_meta["fb_campaign_id"]
+            if not lead.fb_ad_id and src_meta.get("fb_ad_id"):
+                lead.fb_ad_id = src_meta["fb_ad_id"]
+            if not lead.fb_form_id and src_meta.get("fb_form_id"):
+                lead.fb_form_id = src_meta["fb_form_id"]
+            db.commit()
+            recorded = cls.sync_explicit_consent_from_payload(db, lead, merged_data)
+            result["recorded_consent"] = recorded or {}
+            result["evidence_updated"] = True
+            logger.info(
+                f"[{request_id or f'telecrm_rec_{lead.id}'}] TELECRM_AUTH_RECOVERY_COMPLETE | "
+                f"lead_id={lead.id} | external_id={ext_id} | detail_fetched={result['detail_fetched']} | "
+                f"actions_fetched={result['actions_fetched']} | recorded={result['recorded_consent']}"
+            )
+        return result
+
 from dataclasses import dataclass
 from app.utils.comm_utils import normalize_phone
 
@@ -3236,6 +3347,99 @@ def resolve_whatsapp_template_purpose(template_name: Optional[str] = None) -> st
     if is_non_promotional_acknowledgement_template(effective_name):
         return "ENQUIRY_RESPONSE"
     return "MARKETING"
+
+
+def resolve_whatsapp_authorization(
+    db: Optional[Session],
+    lead: Optional[models.Lead],
+    *,
+    lead_id: Optional[int] = None,
+    template_name: Optional[str] = None,
+    message_type: Optional[str] = None,
+    message_purpose: Optional[str] = None,
+    raw_payload: Optional[Dict[str, Any]] = None,
+    sync_persisted_evidence: bool = False,
+    request_id: Optional[str] = None,
+) -> ConsentDecision:
+    """
+    SINGLE AUTHORITATIVE WhatsApp authorization resolver used across ALL admission,
+    queue, workflow, greeting, and outbound dispatch services.
+
+    Guarantees:
+      1. `aa_freshlead_welcome_v1` (and all MARKETING templates) ALWAYS resolve to
+         purpose="MARKETING" via `resolve_whatsapp_template_purpose(template_name)`.
+      2. When `sync_persisted_evidence=True` (for mutable admission/enqueue/dispatch paths),
+         idempotently synchronizes genuine existing evidence before evaluating:
+           - TeleCRM payload / activity-history explicit consent (never wiping prior lists)
+           - Verified campaign-level authorization (`CAMPAIGN_LEVEL_WHATSAPP_AUTHORIZATIONS`)
+           - Explicitly configured pre-authorized test contacts (`PREAUTHORIZED_WHATSAPP_TEST_CONTACTS`)
+      3. Opt-outs, DNC flags, revocations, denials, conflicts, historical exclusions,
+         deleted/duplicate leads, and bare phone numbers with zero authorization
+         ALWAYS fail closed.
+      4. Never manufactures evidence or grants marketing permission from CRM existence alone.
+    """
+    from app.config import settings
+
+    effective_template = (
+        template_name
+        if template_name is not None and str(template_name).strip()
+        else (getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1") or "aa_freshlead_welcome_v1")
+    ).strip()
+    effective_purpose = (
+        str(message_purpose).strip().upper()
+        if message_purpose is not None and str(message_purpose).strip()
+        else resolve_whatsapp_template_purpose(effective_template)
+    )
+
+    own_db: Optional[Session] = None
+    active_db = db
+    try:
+        if lead is None and lead_id is not None:
+            if active_db is None:
+                from app.database import SessionLocal
+                own_db = SessionLocal()
+                active_db = own_db
+            lead = crud.get_lead(active_db, lead_id)
+
+        if (
+            sync_persisted_evidence
+            and lead is not None
+            and active_db is not None
+            and getattr(lead, "id", None) is not None
+            and not getattr(lead, "historical_import", False)
+            and not getattr(lead, "deleted", False)
+            and not getattr(lead, "is_duplicate", False)
+        ):
+            payload_to_sync = raw_payload if isinstance(raw_payload, dict) else (
+                lead.data if isinstance(getattr(lead, "data", None), dict) else None
+            )
+            if payload_to_sync:
+                ConsentService.sync_explicit_consent_from_payload(active_db, lead, payload_to_sync)
+            ConsentService.sync_verified_campaign_authorization(active_db, lead, request_id=request_id)
+            ConsentService.sync_preauthorized_whatsapp_test_contact(active_db, lead, request_id=request_id)
+
+        decision = evaluate_lead_consent(
+            active_db,
+            lead,
+            "whatsapp",
+            lead_id=lead_id if lead is None else lead.id,
+            message_type=message_type,
+            message_purpose=effective_purpose,
+        )
+        if request_id:
+            logger.info(
+                f"[{request_id}] WA_AUTHORIZATION_RESOLVED | lead_id={lead.id if lead else lead_id} | "
+                f"template={effective_template} | purpose={effective_purpose} | "
+                f"allowed={decision.allowed} | status={decision.status} | reason={decision.reason} | "
+                f"source={decision.consent_source or 'none'} | evidence_ref={decision.evidence_ref or 'none'}"
+            )
+        return decision
+    finally:
+        if own_db is not None:
+            try:
+                own_db.close()
+            except Exception:
+                pass
 
 
 def evaluate_lead_consent(

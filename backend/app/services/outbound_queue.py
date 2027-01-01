@@ -352,15 +352,17 @@ class OutboundQueue:
             target_status = ev.delivery_status
             reason = "ok"
 
-            # 1. If THIS exact event already has a provider WAMID, Meta already accepted it.
+            # 1. If THIS exact event already has a provider WAMID, Meta already received it.
             if ev.wamid:
-                action = "reconcile_wamid_sent"
-                target_status = "SENT"
+                from app.utils.comm_utils import resolve_meta_delivery_status
+                eff_st = resolve_meta_delivery_status(ev.provider_status)
+                action = "reconcile_wamid_held" if eff_st == "HELD_FOR_QUALITY_ASSESSMENT" else "reconcile_wamid_sent"
+                target_status = eff_st
                 reason = "existing_wamid_present"
                 summary["wamid_reconciled_sent"] += 1
                 if not dry_run:
-                    ev.delivery_status = "SENT"
-                    ev.whatsapp_status = "SENT"
+                    ev.delivery_status = eff_st
+                    ev.whatsapp_status = eff_st
                     ev.provider_status = ev.provider_status or "accepted"
             elif not lead:
                 action = "suppress"
@@ -397,7 +399,7 @@ class OutboundQueue:
                         CommunicationEvent.channel == ev.channel,
                         CommunicationEvent.message_type.in_(dup_types),
                         CommunicationEvent.id != ev.id,
-                        CommunicationEvent.delivery_status.in_(["SENT", "DELIVERED", "READ"]),
+                        CommunicationEvent.delivery_status.in_(["SENT", "DELIVERED", "READ", "HELD_FOR_QUALITY_ASSESSMENT"]),
                     )
                     .first()
                 )
@@ -407,21 +409,22 @@ class OutboundQueue:
                     reason = f"ALREADY_SENT_EVENT_{prior_sent.id}"
                     summary["already_sent_skipped"] += 1
                 else:
-                    # 3. Consent & opt-out (authoritative, fail-closed)
+                    # 3. Consent & opt-out (centralized authoritative resolver, fail-closed)
                     is_live_reply = ev.message_type in ("AI_REPLY", "USER_REPLY")
                     if not is_live_reply:
-                        from app.services.consent_service import resolve_whatsapp_template_purpose
-                        wa_purpose = (
-                            resolve_whatsapp_template_purpose(ev.template_name)
-                            if ev.message_type in ("WELCOME_WHATSAPP", "WELCOME_MESSAGE")
-                            else "MARKETING"
-                        )
-                        consent_res = evaluate_lead_consent(
+                        from app.services.consent_service import resolve_whatsapp_authorization
+                        consent_res = resolve_whatsapp_authorization(
                             db,
                             lead,
-                            "whatsapp",
                             lead_id=lead.id,
-                            message_purpose=wa_purpose,
+                            template_name=ev.template_name,
+                            message_type=ev.message_type,
+                            message_purpose=(
+                                None
+                                if ev.message_type in ("WELCOME_WHATSAPP", "WELCOME_MESSAGE")
+                                else "MARKETING"
+                            ),
+                            sync_persisted_evidence=(not dry_run),
                         )
                         if not consent_res.allowed:
                             if consent_res.status == "OPTED_OUT":
@@ -1607,21 +1610,27 @@ class OutboundQueue:
                             )
                             continue
                     else:
-                        from app.services.consent_service import evaluate_lead_consent
+                        from app.services.consent_service import evaluate_lead_consent, resolve_whatsapp_authorization
                         consent_ch = "email" if task_type == "email" else "whatsapp"
-                        from app.services.consent_service import resolve_whatsapp_template_purpose
-                        consent_purpose = (
-                            "ENQUIRY_RESPONSE"
-                            if (consent_ch == "email" and event.message_type == "WELCOME_EMAIL")
-                            else (
-                                resolve_whatsapp_template_purpose(getattr(event, "template_name", None))
-                                if (consent_ch == "whatsapp" and event.message_type in ("WELCOME_WHATSAPP", "WELCOME_MESSAGE"))
-                                else "MARKETING"
+                        if consent_ch == "whatsapp":
+                            consent_res = resolve_whatsapp_authorization(
+                                db,
+                                event.lead,
+                                lead_id=event.lead_id,
+                                template_name=getattr(event, "template_name", None),
+                                message_type=event.message_type,
+                                message_purpose=(
+                                    None
+                                    if event.message_type in ("WELCOME_WHATSAPP", "WELCOME_MESSAGE")
+                                    else "MARKETING"
+                                ),
+                                sync_persisted_evidence=True,
                             )
-                        )
-                        consent_res = evaluate_lead_consent(
-                            db, event.lead, consent_ch, lead_id=event.lead_id, message_purpose=consent_purpose
-                        )
+                        else:
+                            consent_purpose = "ENQUIRY_RESPONSE" if event.message_type == "WELCOME_EMAIL" else "MARKETING"
+                            consent_res = evaluate_lead_consent(
+                                db, event.lead, consent_ch, lead_id=event.lead_id, message_purpose=consent_purpose
+                            )
                         if not consent_res.allowed:
                             supp_st = "OPTED_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"
                             event.delivery_status = supp_st
@@ -2857,14 +2866,17 @@ class OutboundQueue:
 
         wamid = wamid or payload.get("_last_wamid")
         prov_status = prov_status or payload.get("_provider_status") or "accepted"
+        from app.utils.comm_utils import resolve_meta_delivery_status
+        effective_status = resolve_meta_delivery_status(prov_status)
+        is_held = effective_status == "HELD_FOR_QUALITY_ASSESSMENT"
 
         if event_id:
             self._update_event_status(
                 event_id,
-                "SENT",
+                effective_status,
                 wamid=wamid,
                 message_body=message_body,
-                sent_at=now_sent,
+                sent_at=None if is_held else now_sent,
                 provider_status=prov_status,
                 template_params=payload.get("template_params"),
                 provider_raw_response=payload.get("_provider_raw"),
@@ -2973,8 +2985,8 @@ class OutboundQueue:
             from app.models import CommunicationEvent, Lead
             event = db.query(CommunicationEvent).filter(CommunicationEvent.id == event_id).first()
             if event:
-                # Terminal status regression guard: never overwrite SENT/DELIVERED/READ with FAILED/DEAD_LETTER/UNCERTAIN_TIMEOUT
-                if event.delivery_status in ("SENT", "DELIVERED", "READ") and status in ("FAILED", "DEAD_LETTER", "QUEUED", "PROCESSING", "UNCERTAIN_TIMEOUT", "SUPPRESSED", "OPTED_OUT"):
+                # Terminal status regression guard: never overwrite SENT/DELIVERED/READ/HELD_FOR_QUALITY_ASSESSMENT with FAILED/DEAD_LETTER/UNCERTAIN_TIMEOUT
+                if event.delivery_status in ("SENT", "DELIVERED", "READ", "HELD_FOR_QUALITY_ASSESSMENT") and status in ("FAILED", "DEAD_LETTER", "QUEUED", "PROCESSING", "UNCERTAIN_TIMEOUT", "SUPPRESSED", "OPTED_OUT"):
                     logger.warning(
                         f"STATUS_REGRESSION_PREVENTED | event_id={event_id} | "
                         f"current_status={event.delivery_status} | rejected_status={status} | "
@@ -3244,15 +3256,19 @@ class OutboundQueue:
                 and not payload.get("historical_campaign_id")
                 and not payload.get("is_catchup_campaign")
             ):
-                from app.services.consent_service import evaluate_lead_consent
+                from app.services.consent_service import resolve_whatsapp_authorization
                 from app.services.whatsapp_client import LeadOptedOutError
 
                 consent_db = SessionLocal()
                 try:
-                    from app.services.consent_service import resolve_whatsapp_template_purpose
-                    wa_purpose = resolve_whatsapp_template_purpose(template_name)
-                    consent_res = evaluate_lead_consent(
-                        consent_db, None, "whatsapp", lead_id=lead_id, message_purpose=wa_purpose
+                    consent_res = resolve_whatsapp_authorization(
+                        consent_db,
+                        None,
+                        lead_id=lead_id,
+                        template_name=template_name,
+                        message_type=message_type,
+                        sync_persisted_evidence=True,
+                        request_id=request_id,
                     )
                 finally:
                     consent_db.close()
@@ -3630,20 +3646,26 @@ class OutboundQueue:
                 if crm_notification or is_crm:
                     crud.mark_notification_sent(db, lead_id)
                 elif welcome_whatsapp:
+                    from app.utils.comm_utils import is_meta_held_for_quality
+                    prov_st = payload.get("_provider_status") or "accepted"
+                    is_held = is_meta_held_for_quality(prov_st)
                     crud.mark_welcome_whatsapp_sent(db, lead_id)
-                    crud.update_lead_greeting_sent_at(db, lead_id, now_stamp)
-                    crud.update_lead_last_proactive_message_at(db, lead_id, now_stamp)
+                    if not is_held:
+                        crud.update_lead_greeting_sent_at(db, lead_id, now_stamp)
+                        crud.update_lead_last_proactive_message_at(db, lead_id, now_stamp)
                     crud.set_awaiting_response(db, lead_id, True)
                     crud.mark_campaign_day_sent(db, lead_id, day=1)
                     crud.update_conversation_state(db, lead_id, "WAITING_FOR_REPLY")
                     lead_wa = crud.get_lead(db, lead_id)
                     if lead_wa:
+                        if is_held:
+                            lead_wa.whatsapp_status = "HELD_FOR_QUALITY_ASSESSMENT"
                         from app.services.onboarding_workflow import OnboardingWorkflow
                         OnboardingWorkflow.on_welcome_whatsapp_accepted(
                             db,
                             lead_wa,
                             wamid=payload.get("_last_wamid"),
-                            provider_status=payload.get("_provider_status") or "accepted",
+                            provider_status=prov_st,
                             request_id=request_id,
                         )
                     db.commit()

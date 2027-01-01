@@ -137,17 +137,22 @@ class CommunicationAdmissionController:
             )
             return AdmissionResult(allowed=True, reason="QUEUE_ADMISSION_PASSED")
 
-        # Rule 3b: Centralized channel-specific marketing consent & opt-out enforcement
-        from app.services.consent_service import evaluate_lead_consent, resolve_whatsapp_template_purpose
+        # Rule 3b: Centralized channel-specific authorization & opt-out enforcement
+        from app.services.consent_service import evaluate_lead_consent, resolve_whatsapp_authorization
 
         channels_to_check = ("whatsapp", "email") if channel == "all" else (channel,)
         for ch in channels_to_check:
-            purpose = (
-                "ENQUIRY_RESPONSE"
-                if (ch == "email" and channel == "email")
-                else (resolve_whatsapp_template_purpose() if ch == "whatsapp" else "MARKETING")
-            )
-            consent_res = evaluate_lead_consent(db, lead, ch, lead_id=lead_id, message_purpose=purpose)
+            if ch == "whatsapp":
+                consent_res = resolve_whatsapp_authorization(
+                    db,
+                    lead,
+                    lead_id=lead_id,
+                    sync_persisted_evidence=True,
+                    request_id=trigger_source,
+                )
+            else:
+                purpose = "ENQUIRY_RESPONSE" if channel == "email" else "MARKETING"
+                consent_res = evaluate_lead_consent(db, lead, ch, lead_id=lead_id, message_purpose=purpose)
             if not consent_res.allowed:
                 reason_code = consent_res.reason.upper()
                 logger.info(
@@ -164,7 +169,10 @@ class CommunicationAdmissionController:
             )
             return AdmissionResult(allowed=False, reason="WELCOME_EMAIL_ALREADY_SENT")
 
-        if channel in ("whatsapp", "all") and lead.welcome_whatsapp_sent:
+        if channel in ("whatsapp", "all") and (
+            lead.welcome_whatsapp_sent
+            or str(getattr(lead, "whatsapp_status", "") or "").upper() == "HELD_FOR_QUALITY_ASSESSMENT"
+        ):
             logger.info(
                 f"LEAD_REJECTED | lead_id={lead_id} | channel={channel} | "
                 f"rejection_reason=welcome_whatsapp_already_sent | trigger_source={trigger_source}"

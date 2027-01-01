@@ -115,10 +115,13 @@ class LeadCommunicationQueueService:
                 return None
 
             if correlation_id.startswith("notif_greeting_"):
-                from app.services.consent_service import evaluate_lead_consent, resolve_whatsapp_template_purpose
-                wa_purpose = resolve_whatsapp_template_purpose()
-                wa_consent = evaluate_lead_consent(
-                    db, lead, "whatsapp", lead_id=db_lead_id, message_purpose=wa_purpose
+                from app.services.consent_service import resolve_whatsapp_authorization
+                wa_consent = resolve_whatsapp_authorization(
+                    db,
+                    lead,
+                    lead_id=db_lead_id,
+                    sync_persisted_evidence=True,
+                    request_id=correlation_id,
                 )
                 if not wa_consent.allowed:
                     logger.info(
@@ -198,7 +201,7 @@ class LeadCommunicationQueueService:
                         )
                         if comm_ev_wa:
                             st_up = str(comm_ev_wa.delivery_status or "").upper()
-                            if comm_ev_wa.wamid or st_up in ("SENT", "DELIVERED", "READ", "COMPLETED"):
+                            if comm_ev_wa.wamid or st_up in ("SENT", "DELIVERED", "READ", "COMPLETED", "HELD_FOR_QUALITY_ASSESSMENT"):
                                 already_sent = True
                             elif st_up == "UNCERTAIN_TIMEOUT" or (st_up == "PROCESSING" and (proc_item.attempts or 0) > 0):
                                 is_uncertain = True
@@ -811,7 +814,7 @@ class LeadCommunicationQueueService:
                         .filter(
                             models.CommunicationEvent.lead_id == lead_id,
                             models.CommunicationEvent.channel == "whatsapp",
-                            models.CommunicationEvent.delivery_status.in_(["SENT", "DELIVERED", "READ", "COMPLETED"])
+                            models.CommunicationEvent.delivery_status.in_(["SENT", "DELIVERED", "READ", "COMPLETED", "HELD_FOR_QUALITY_ASSESSMENT"])
                         )
                         .first()
                     )
@@ -929,7 +932,7 @@ class LeadCommunicationQueueService:
                         (
                             ev for ev in existing_sent_wa
                             if (
-                                str(ev.delivery_status or "").upper() in ("SENT", "DELIVERED", "READ", "COMPLETED")
+                                str(ev.delivery_status or "").upper() in ("SENT", "DELIVERED", "READ", "COMPLETED", "HELD_FOR_QUALITY_ASSESSMENT")
                                 or (
                                     ev.wamid is not None
                                     and str(ev.delivery_status or "").upper() not in ("FAILED", "UNCERTAIN_TIMEOUT", "SUPPRESSED", "OPTED_OUT", "BLOCKED", "SKIPPED")
@@ -1023,19 +1026,20 @@ class LeadCommunicationQueueService:
                             return False
 
                     # Already-sent check moved earlier; preserve consent & closed/handoff verification right before dispatch
-                    # Re-check centralized consent, opt-outs, and handoff/closed status before greeting send
-                    from app.services.consent_service import evaluate_lead_consent
+                    # Re-check centralized WhatsApp authorization, opt-outs, and handoff/closed status before greeting send
+                    from app.services.consent_service import resolve_whatsapp_authorization
                     from app.services.meta_template_registry import MetaTemplateRegistry
 
-                    from app.services.consent_service import resolve_whatsapp_template_purpose
-                    wa_purpose = resolve_whatsapp_template_purpose()
-                    consent_res = evaluate_lead_consent(
-                        db, db_lead, "whatsapp", lead_id=lead_id, message_purpose=wa_purpose
+                    consent_res = resolve_whatsapp_authorization(
+                        db,
+                        db_lead,
+                        lead_id=lead_id,
+                        sync_persisted_evidence=True,
+                        request_id=correlation_id,
                     )
                     logger.info(
                         f"WA_ELIGIBILITY_EVALUATED | lead_id={lead_id} | correlation_id={correlation_id} | "
-                        f"purpose={wa_purpose} | allowed={consent_res.allowed} | "
-                        f"status={consent_res.status} | reason={consent_res.reason}"
+                        f"allowed={consent_res.allowed} | status={consent_res.status} | reason={consent_res.reason}"
                     )
                     if not consent_res.allowed:
                         supp_status = "OPTED_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"
@@ -1269,20 +1273,26 @@ class LeadCommunicationQueueService:
                             if isinstance(meta_res, dict)
                             else (getattr(meta_res, "status", None) or "accepted")
                         )
+                        from app.utils.comm_utils import resolve_meta_delivery_status
+                        effective_status = resolve_meta_delivery_status(prov_status)
+                        is_held = effective_status == "HELD_FOR_QUALITY_ASSESSMENT"
                         logger.info(
                             f"WA_PROVIDER_RESPONSE | lead_id={lead_id} | correlation_id={correlation_id} | "
                             f"event_id={dispatch_payload.event_id} | provider_status={prov_status} | "
-                            f"wamid={wamid or 'none'}"
+                            f"delivery_status={effective_status} | wamid={wamid or 'none'}"
                         )
                         now_sent = datetime.now(tz=timezone.utc)
                         db_lead.welcome_whatsapp_sent = True
-                        db_lead.welcome_sent_at = now_sent
-                        db_lead.greeting_sent_at = now_sent
-                        db_lead.last_proactive_message_at = now_sent
-                        db_lead.whatsapp_status = "SENT"
+                        if not is_held:
+                            db_lead.welcome_sent_at = now_sent
+                            db_lead.greeting_sent_at = now_sent
+                            db_lead.last_proactive_message_at = now_sent
+                        db_lead.whatsapp_status = effective_status
                         db_lead.conversation_state = "WAITING_FOR_CANDIDATE_REPLY"
 
-                        # Update the exact claimed CommunicationEvent as SENT (accepted by Meta; DELIVERED arrives strictly via webhook)
+                        # Update the exact claimed CommunicationEvent accurately:
+                        # - accepted -> SENT (DELIVERED arrives strictly via webhook)
+                        # - held_for_quality_assessment -> HELD_FOR_QUALITY_ASSESSMENT (sent_at remains None until webhook)
                         if dispatch_payload.event_id is not None:
                             comm_ev = db.query(models.CommunicationEvent).filter(
                                 models.CommunicationEvent.id == dispatch_payload.event_id
@@ -1301,7 +1311,7 @@ class LeadCommunicationQueueService:
                                 message_type="WELCOME_WHATSAPP",
                                 recipient=clean_phone,
                                 message=f"Template [{tmpl_name}]: {', '.join(str(p) for p in dispatch_payload.template_params)}",
-                                delivery_status="SENT",
+                                delivery_status=effective_status,
                                 template_name=tmpl_name,
                                 template_params=dispatch_payload.template_params,
                                 message_version="1.0",
@@ -1309,11 +1319,11 @@ class LeadCommunicationQueueService:
                                 queue_lane="CUSTOMER_WHATSAPP_META",
                             )
                         if comm_ev:
-                            comm_ev.delivery_status = "SENT"
-                            comm_ev.whatsapp_status = "SENT"
+                            comm_ev.delivery_status = effective_status
+                            comm_ev.whatsapp_status = effective_status
                             comm_ev.provider_status = prov_status
                             comm_ev.wamid = wamid
-                            comm_ev.sent_at = now_sent
+                            comm_ev.sent_at = None if is_held else now_sent
                             comm_ev.failure_reason = None
                             comm_ev.template_name = tmpl_name
                             comm_ev.template_params = dispatch_payload.template_params
@@ -1368,10 +1378,11 @@ class LeadCommunicationQueueService:
                         DBLockManager.release_job_lock(db, lock_key)
 
                         logger.info(
-                            f"META_ACCEPTED | lead_id={lead_id} | correlation_id={correlation_id} | "
+                            f"{'META_HELD_FOR_QUALITY_ASSESSMENT' if is_held else 'META_ACCEPTED'} | "
+                            f"lead_id={lead_id} | correlation_id={correlation_id} | "
                             f"event_id={dispatch_payload.event_id} | wamid={wamid or 'none'} | "
-                            f"provider_status={prov_status} | phone={mask_phone(clean_phone)} | "
-                            f"timestamp={now_sent.isoformat()}"
+                            f"provider_status={prov_status} | delivery_status={effective_status} | "
+                            f"phone={mask_phone(clean_phone)} | timestamp={now_sent.isoformat()}"
                         )
                         logger.info(
                             f"GREETING_META_SUCCESS | lead_id={lead_id} | correlation_id={correlation_id} | "

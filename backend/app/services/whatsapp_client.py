@@ -532,13 +532,15 @@ class WhatsAppClient:
                         "reason": f"consent_denied_or_unavailable:{consent_eval.status}",
                     }
             elif not bypass_opt_out_check and not live_reply_authorized:
-                from app.services.consent_service import (
-                    evaluate_lead_consent,
-                    resolve_whatsapp_template_purpose,
-                )
-                eff_purpose = resolve_whatsapp_template_purpose(template_name)
-                consent_res = evaluate_lead_consent(
-                    db, lead, "whatsapp", lead_id=lead_id, message_purpose=eff_purpose
+                from app.services.consent_service import resolve_whatsapp_authorization
+                consent_res = resolve_whatsapp_authorization(
+                    db,
+                    lead,
+                    lead_id=lead_id,
+                    template_name=template_name,
+                    message_type=message_type,
+                    sync_persisted_evidence=True,
+                    request_id=req_id,
                 )
                 if not consent_res.allowed:
                     logger.warning(
@@ -852,14 +854,28 @@ class WhatsAppClient:
                     messages = data.get("messages", [])
                     wamid = messages[0].get("id") if messages else None
                     msg_status = messages[0].get("message_status", "accepted") if messages else "accepted"
-                    logger.info(
-                        f"[{request_id}] META_SEND_ACCEPTED | wamid={wamid} | to={mask_phone(str(payload.get('to') or ''))} | status={msg_status} | type={payload.get('type')}"
-                    )
+                    is_held = str(msg_status or "").strip().lower() == "held_for_quality_assessment"
+                    if is_held:
+                        logger.warning(
+                            f"[{request_id}] META_SEND_HELD_FOR_QUALITY_ASSESSMENT | wamid={wamid} | "
+                            f"to={mask_phone(str(payload.get('to') or ''))} | status={msg_status} | type={payload.get('type')}"
+                        )
+                    else:
+                        logger.info(
+                            f"[{request_id}] META_SEND_ACCEPTED | wamid={wamid} | "
+                            f"to={mask_phone(str(payload.get('to') or ''))} | status={msg_status} | type={payload.get('type')}"
+                        )
                     logger.info(
                         f"[{request_id}] WHATSAPP_DISPATCH_SUCCESS | to={mask_phone(str(payload.get('to') or ''))} | "
-                        f"wamid={wamid} | status_code={resp.status_code}"
+                        f"wamid={wamid} | status_code={resp.status_code} | message_status={msg_status}"
                     )
-                    return {"success": True, "wamid": wamid, "status": msg_status, "raw": data}
+                    return {
+                        "success": True,
+                        "wamid": wamid,
+                        "status": msg_status,
+                        "held_for_quality_assessment": is_held,
+                        "raw": data,
+                    }
                 else:
                     err_info = data.get("error", {})
                     err_code = err_info.get("code")

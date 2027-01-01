@@ -625,8 +625,14 @@ async def _task_greeting_whatsapp(
             )
             return
 
-        from app.services.consent_service import evaluate_lead_consent
-        consent_res = evaluate_lead_consent(db, db_lead, "whatsapp", lead_id=db_lead_id)
+        from app.services.consent_service import resolve_whatsapp_authorization
+        consent_res = resolve_whatsapp_authorization(
+            db,
+            db_lead,
+            lead_id=db_lead_id,
+            sync_persisted_evidence=True,
+            request_id=request_id,
+        )
         if not consent_res.allowed:
             logger.info(
                 f"[{request_id}] WELCOME_WHATSAPP_SKIPPED | reason={consent_res.reason} | "

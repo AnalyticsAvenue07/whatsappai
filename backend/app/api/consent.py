@@ -129,7 +129,14 @@ def _trigger_post_consent_queues(db: Session, lead: Any, res: Dict[str, Any]) ->
                 logger.error(f"[{req_id}] CONSENT_PORTAL_EMAIL_ENQUEUE_ERR | lead_id={lead.id} | err={err}")
 
     if res.get("whatsapp_consent") and not getattr(lead, "whatsapp_opted_out", False):
-        wa_eval = evaluate_lead_consent(db, lead, "whatsapp", lead_id=lead.id)
+        from app.services.consent_service import resolve_whatsapp_authorization
+        wa_eval = resolve_whatsapp_authorization(
+            db,
+            lead,
+            lead_id=lead.id,
+            sync_persisted_evidence=True,
+            request_id=req_id,
+        )
         logger.info(
             f"[{req_id}] ELIGIBILITY_EVALUATED | lead_id={lead.id} | channel=whatsapp | "
             f"allowed={wa_eval.allowed} | status={wa_eval.status} | reason={wa_eval.reason}"

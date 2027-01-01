@@ -920,6 +920,7 @@ def _dispatch_status_update(
                 "RETRY_QUEUED": 0,
                 "UNCERTAIN_TIMEOUT": 0,
                 "ACCEPTED": 1,
+                "HELD_FOR_QUALITY_ASSESSMENT": 1,
                 "SENT": 2,
                 "DELIVERED": 3,
                 "READ": 4,
@@ -937,12 +938,20 @@ def _dispatch_status_update(
 
                 if status_val == "sent":
                     if prev_ev_rank < 2:
+                        was_held = prev_ev_status == "HELD_FOR_QUALITY_ASSESSMENT"
                         comm_event.delivery_status = "SENT"
                         comm_event.whatsapp_status = "SENT"
+                        comm_event.sent_at = comm_event.sent_at or provider_dt
+                        if was_held:
+                            logger.info(
+                                f"[{request_id}] META_QUALITY_HOLD_RELEASED_SENT | lead_id={lead_id} | "
+                                f"event_id={comm_event.id} | wamid={wamid} | timestamp={provider_dt.isoformat()}"
+                            )
                 elif status_val == "delivered":
                     if prev_ev_rank < 3:
                         comm_event.delivery_status = "DELIVERED"
                         comm_event.whatsapp_status = "DELIVERED"
+                        comm_event.sent_at = comm_event.sent_at or provider_dt
                         comm_event.delivered_at = comm_event.delivered_at or provider_dt
                     if str(comm_event.message_type or "").startswith("INITIAL_") or comm_event.message_type == "FOLLOW_UP":
                         base_fu_type = comm_event.message_type.replace("_TEXT", "") if comm_event.message_type else "INITIAL_5M"
@@ -972,6 +981,7 @@ def _dispatch_status_update(
                     if prev_ev_rank < 4:
                         comm_event.delivery_status = "READ"
                         comm_event.whatsapp_status = "READ"
+                        comm_event.sent_at = comm_event.sent_at or provider_dt
                         comm_event.read_at = comm_event.read_at or provider_dt
                         if not comm_event.delivered_at:
                             comm_event.delivered_at = provider_dt
@@ -987,7 +997,24 @@ def _dispatch_status_update(
                 lead = db.query(Lead).filter(Lead.id == lead_id).first()
                 if lead:
                     curr_lead_rank = status_rank.get(str(getattr(lead, "whatsapp_status", "") or "").upper(), -1)
-                    if status_val in ("delivered", "read"):
+                    if status_val == "sent" and incoming_rank > curr_lead_rank:
+                        lead.whatsapp_status = "SENT"
+                        if comm_event and comm_event.message_type == "WELCOME_WHATSAPP":
+                            lead.welcome_whatsapp_sent = True
+                            lead.welcome_sent_at = lead.welcome_sent_at or provider_dt
+                            lead.greeting_sent_at = lead.greeting_sent_at or provider_dt
+                            try:
+                                from app.services.onboarding_workflow import OnboardingWorkflow
+                                OnboardingWorkflow.on_welcome_whatsapp_accepted(
+                                    db,
+                                    lead,
+                                    wamid=wamid,
+                                    provider_status="sent",
+                                    request_id=request_id,
+                                )
+                            except Exception as wf_sent_err:
+                                logger.warning(f"[{request_id}] WORKFLOW_WA_SENT_SYNC_WARN | lead_id={lead.id} | err={wf_sent_err}")
+                    elif status_val in ("delivered", "read"):
                         if incoming_rank > curr_lead_rank:
                             lead.whatsapp_status = status_val.upper()
                         if comm_event and comm_event.message_type == "WELCOME_WHATSAPP":
