@@ -749,30 +749,132 @@ class TeleCRMSyncService:
         )
         return normalised
 
+    @staticmethod
+    def _parse_retry_after_seconds(headers: Any, default_delay: float) -> float:
+        """Parse numeric Retry-After header safely, capped at 5.0s."""
+        try:
+            raw = headers.get("retry-after") if headers is not None else None
+            if raw is not None and str(raw).strip():
+                val = float(str(raw).strip())
+                if math.isfinite(val) and val >= 0:
+                    return min(val, 5.0)
+        except Exception:
+            pass
+        return default_delay
+
+    async def _request_with_backoff(
+        self,
+        method: str,
+        url: str,
+        *,
+        json_body: Optional[Dict[str, Any]] = None,
+        params: Optional[Dict[str, Any]] = None,
+        log_tag: str = "TELECRM_REQUEST",
+        lead_id: str = "",
+        max_retries: int = 2,
+    ) -> Optional[Any]:
+        """
+        Execute a bounded-timeout read-only TeleCRM v2 request with retry/backoff
+        on 429 (honoring Retry-After up to 5s), 5xx, timeouts, and transient errors.
+        Fails closed immediately on 401/403/404 and other non-retryable 4xx responses.
+        """
+        if not self.access_token:
+            return None
+        req_timeout = min(float(self.timeout), 10.0)
+        backoffs = (0.5, 1.5, 3.0)
+
+        for attempt in range(max_retries + 1):
+            try:
+                async with httpx.AsyncClient(timeout=req_timeout) as client:
+                    if method.upper() == "GET":
+                        resp = await client.get(url, params=params, headers=self._headers())
+                    else:
+                        resp = await client.post(url, json=json_body or {}, params=params, headers=self._headers())
+
+                if resp.status_code == 200:
+                    return resp.json()
+
+                if resp.status_code in (401, 403, 404):
+                    logger.warning(
+                        f"{log_tag}_FAILED | lead_id={lead_id} | status={resp.status_code} | retryable=False"
+                    )
+                    return None
+
+                if resp.status_code == 429:
+                    if attempt < max_retries:
+                        wait_s = self._parse_retry_after_seconds(resp.headers, backoffs[min(attempt, len(backoffs) - 1)])
+                        logger.warning(
+                            f"{log_tag}_RATE_LIMITED | lead_id={lead_id} | status=429 | "
+                            f"attempt={attempt + 1}/{max_retries + 1} | wait={wait_s}s"
+                        )
+                        await asyncio.sleep(wait_s)
+                        continue
+                    logger.warning(f"{log_tag}_RATE_LIMIT_EXHAUSTED | lead_id={lead_id} | status=429")
+                    return None
+
+                if resp.status_code >= 500:
+                    if attempt < max_retries:
+                        wait_s = backoffs[min(attempt, len(backoffs) - 1)]
+                        logger.warning(
+                            f"{log_tag}_SERVER_ERROR | lead_id={lead_id} | status={resp.status_code} | "
+                            f"attempt={attempt + 1}/{max_retries + 1} | wait={wait_s}s"
+                        )
+                        await asyncio.sleep(wait_s)
+                        continue
+                    logger.warning(f"{log_tag}_SERVER_ERROR_EXHAUSTED | lead_id={lead_id} | status={resp.status_code}")
+                    return None
+
+                logger.warning(
+                    f"{log_tag}_FAILED | lead_id={lead_id} | status={resp.status_code} | retryable=False"
+                )
+                return None
+
+            except httpx.TimeoutException:
+                if attempt < max_retries:
+                    wait_s = backoffs[min(attempt, len(backoffs) - 1)]
+                    logger.warning(
+                        f"{log_tag}_TIMEOUT | lead_id={lead_id} | "
+                        f"attempt={attempt + 1}/{max_retries + 1} | wait={wait_s}s"
+                    )
+                    await asyncio.sleep(wait_s)
+                    continue
+                logger.warning(f"{log_tag}_TIMEOUT_EXHAUSTED | lead_id={lead_id}")
+                return None
+            except httpx.RequestError as req_err:
+                if attempt < max_retries:
+                    wait_s = backoffs[min(attempt, len(backoffs) - 1)]
+                    logger.warning(
+                        f"{log_tag}_NETWORK_ERROR | lead_id={lead_id} | err={type(req_err).__name__} | "
+                        f"attempt={attempt + 1}/{max_retries + 1} | wait={wait_s}s"
+                    )
+                    await asyncio.sleep(wait_s)
+                    continue
+                logger.warning(f"{log_tag}_NETWORK_ERROR_EXHAUSTED | lead_id={lead_id} | err={type(req_err).__name__}")
+                return None
+            except Exception as err:
+                logger.warning(f"{log_tag}_ERROR | lead_id={lead_id} | error={err}")
+                return None
+
+        return None
+
     async def fetch_lead_detail(self, lead_id: str) -> Optional[Dict[str, Any]]:
         """
         Fetch full lead record from TeleCRM v2 Sync API:
           GET https://next.telecrm.in/autoupdate/v2/enterprise/{EID}/lead/{leadId}
 
-        Returns raw dict payload when available, or None on auth/not-found/network errors.
+        Bounded timeout with 429/5xx/timeout retry-backoff; fails closed on errors.
         """
         clean_id = str(lead_id or "").strip()
         if not clean_id or not self.access_token:
             return None
         url = f"{TELECRM_SYNC_BASE}/enterprise/{self.enterprise_id}/lead/{clean_id}"
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                resp = await client.get(url, headers=self._headers())
-                if resp.status_code == 200:
-                    data = resp.json()
-                    return data if isinstance(data, dict) else None
-                logger.warning(
-                    f"TELECRM_LEAD_DETAIL_FETCH_FAILED | lead_id={clean_id} | status={resp.status_code}"
-                )
-                return None
-        except Exception as err:
-            logger.warning(f"TELECRM_LEAD_DETAIL_FETCH_ERROR | lead_id={clean_id} | error={err}")
-            return None
+        data = await self._request_with_backoff(
+            "GET",
+            url,
+            log_tag="TELECRM_LEAD_DETAIL_FETCH",
+            lead_id=clean_id,
+        )
+        return data if isinstance(data, dict) else None
 
     async def fetch_lead_actions(
         self,
@@ -780,12 +882,15 @@ class TeleCRMSyncService:
         *,
         skip: int = 0,
         limit: int = 50,
+        max_pages: int = 5,
         action_types: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Fetch structured activity/action timeline records from TeleCRM v2 Sync API:
           POST https://next.telecrm.in/autoupdate/v2/enterprise/{EID}/lead/{leadId}/action/search
 
+        Supports bounded pagination (skip/limit + repeated-page guard + max_pages cap),
+        bounded timeouts, and 429/5xx/timeout retry-backoff.
         Used to recover documented communication preferences, affirmative contact
         requests, inbound WhatsApp messages, and explicit opt-outs/denials that
         TeleCRM does not inline in /lead/search responses.
@@ -797,26 +902,75 @@ class TeleCRMSyncService:
         body: Dict[str, Any] = {}
         if action_types:
             body["type"] = list(action_types)
-        params = {"skip": max(0, int(skip)), "limit": min(max(1, int(limit)), 100)}
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                resp = await client.post(url, json=body, params=params, headers=self._headers())
-                if resp.status_code == 200:
-                    data = resp.json()
-                    if isinstance(data, list):
-                        return [x for x in data if isinstance(x, dict)]
-                    if isinstance(data, dict):
-                        items = data.get("data") or data.get("actions") or []
-                        if isinstance(items, list):
-                            return [x for x in items if isinstance(x, dict)]
-                    return []
+
+        eff_limit = min(max(1, int(limit)), 100)
+        eff_max_pages = max(1, int(max_pages))
+        curr_skip = max(0, int(skip))
+        collected: List[Dict[str, Any]] = []
+        seen_signatures: set[Tuple[str, ...]] = set()
+        seen_action_ids: set[str] = set()
+
+        for _ in range(eff_max_pages):
+            params = {"skip": curr_skip, "limit": eff_limit}
+            data = await self._request_with_backoff(
+                "POST",
+                url,
+                json_body=body,
+                params=params,
+                log_tag="TELECRM_ACTIONS_FETCH",
+                lead_id=clean_id,
+            )
+            if data is None:
+                break
+
+            raw_items: Any = None
+            total_count: Optional[int] = None
+            if isinstance(data, list):
+                raw_items = data
+            elif isinstance(data, dict):
+                raw_items = data.get("data") if "data" in data else data.get("actions")
+                tc = data.get("total_count")
+                if isinstance(tc, int) and not isinstance(tc, bool):
+                    total_count = tc
+                elif isinstance(tc, str) and tc.strip().isdigit():
+                    total_count = int(tc.strip())
+
+            if not isinstance(raw_items, list) or not raw_items:
+                break
+
+            page_dicts = [x for x in raw_items if isinstance(x, dict)]
+            if not page_dicts:
+                break
+
+            # Detect repeated page signatures to prevent infinite pagination loops
+            page_sig = tuple(
+                str(x.get("id") or x.get("_id") or x.get("action_id") or "")
+                for x in page_dicts
+            )
+            if any(page_sig) and page_sig in seen_signatures:
                 logger.warning(
-                    f"TELECRM_ACTIONS_FETCH_FAILED | lead_id={clean_id} | status={resp.status_code}"
+                    f"TELECRM_ACTIONS_REPEATED_PAGE | lead_id={clean_id} | skip={curr_skip}"
                 )
-                return []
-        except Exception as err:
-            logger.warning(f"TELECRM_ACTIONS_FETCH_ERROR | lead_id={clean_id} | error={err}")
-            return []
+                break
+            if any(page_sig):
+                seen_signatures.add(page_sig)
+
+            for act in page_dicts:
+                act_id = str(act.get("id") or act.get("_id") or act.get("action_id") or "").strip()
+                if act_id:
+                    if act_id in seen_action_ids:
+                        continue
+                    seen_action_ids.add(act_id)
+                collected.append(act)
+
+            # Stop when page is short or total_count has been satisfied
+            if len(raw_items) < eff_limit:
+                break
+            curr_skip += len(raw_items)
+            if total_count is not None and curr_skip >= total_count:
+                break
+
+        return collected
 
     async def get_lead_by_id(self, lead_id: str) -> Optional[NormalisedLead]:
         """Fetch a specific lead by ID."""

@@ -495,3 +495,204 @@ async def test_three_distinct_fresh_authorized_leads_all_three_channels(env, mon
     assert dispatched_recipients == ["919822011101", "919822022202", "919822033303"]
     assert dispatched_templates == ["aa_freshlead_welcome_v1"] * 3
     assert crm_notif_dispatch.await_count == 3
+
+
+# 6. Newly imported lead automatically runs TeleCRM detail/action recovery (no manual call)
+@pytest.mark.asyncio
+async def test_new_lead_automatic_telecrm_recovery_and_failure_isolation(env):
+    TestingSession, crm_notif_dispatch = env
+    ts = _iso(-5)
+    sched = LeadSyncScheduler()
+
+    # Case A: Inline consent missing, TeleCRM action timeline returns genuine permission -> auto-queued!
+    sched._telecrm_service = MagicMock()
+    sched._telecrm_service.fetch_lead_detail = AsyncMock(return_value=None)
+    sched._telecrm_service.fetch_lead_actions = AsyncMock(
+        return_value=[
+            {
+                "id": "act_auto_901",
+                "type": "NOTE",
+                "fields": {"note": "Customer granted communication permission during onboarding call"},
+                "created_on": ts,
+            }
+        ]
+    )
+    raw_auto = _make_telecrm_lead(
+        "tc_auto_rec_1",
+        name="Auto Recover",
+        phone="9833011111",
+        email="autorec@example.com",
+        source="Website",
+    )
+    assert await sched._process_lead(TeleCRMSyncService()._normalise_lead(raw_auto), is_historical_mode=False) is True
+    assert sched._telecrm_service.fetch_lead_actions.await_count == 1
+
+    # Case B: TeleCRM API throws timeout/failure -> CRM group notif & email are NOT interrupted!
+    sched._telecrm_service.fetch_lead_detail = AsyncMock(side_effect=RuntimeError("TeleCRM 503 timeout"))
+    sched._telecrm_service.fetch_lead_actions = AsyncMock(side_effect=RuntimeError("TeleCRM 429 rate limit"))
+    raw_fail = _make_telecrm_lead(
+        "tc_auto_fail_1",
+        name="Resilient Lead",
+        phone="9833022222",
+        email="resilient@example.com",
+        source="Website",
+    )
+    assert await sched._process_lead(TeleCRMSyncService()._normalise_lead(raw_fail), is_historical_mode=False) is True
+    assert crm_notif_dispatch.await_count == 2
+
+    db = TestingSession()
+    try:
+        lead_ok = crud.get_lead_by_external_id(db, "tc_auto_rec_1")
+        lead_fail = crud.get_lead_by_external_id(db, "tc_auto_fail_1")
+        assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=lead_ok.id).count() == 1
+        assert db.query(models.LeadGroupNotificationQueue).filter_by(lead_id=lead_ok.id).count() == 1
+        assert db.query(models.EmailPacingQueue).filter_by(lead_id=lead_ok.id).count() == 1
+
+        # TeleCRM error did NOT block CRM notification or welcome email, and did NOT fabricate WA consent
+        assert db.query(models.LeadGroupNotificationQueue).filter_by(lead_id=lead_fail.id).count() == 1
+        assert db.query(models.EmailPacingQueue).filter_by(lead_id=lead_fail.id).count() == 1
+        assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=lead_fail.id).count() == 0
+    finally:
+        db.close()
+
+
+# 7. Periodic re-evaluation skips historical/INITIAL_IMPORT_LOCK, respects opt-outs, recovers pending leads
+@pytest.mark.asyncio
+async def test_periodic_reevaluation_startup_safety_and_cooldown(env):
+    TestingSession, _ = env
+    ts = _iso(-5)
+    sched = LeadSyncScheduler()
+    sched._telecrm_service = MagicMock()
+    sched._telecrm_service.fetch_lead_detail = AsyncMock(return_value=None)
+    sched._telecrm_service.fetch_lead_actions = AsyncMock(return_value=[])
+
+    # Create one pending non-historical lead, one opted-out lead, and one historical lead
+    db = TestingSession()
+    try:
+        pending = crud.create_lead(
+            db,
+            __import__("app.schemas", fromlist=["LeadCreate"]).LeadCreate(
+                lead_id="tc_per_pend", name="Pending Lead", phone="919844011111", email="pend@example.com", status="Fresh Lead", source="Website"
+            ),
+        )
+        opted_out = crud.create_lead(
+            db,
+            __import__("app.schemas", fromlist=["LeadCreate"]).LeadCreate(
+                lead_id="tc_per_optout", name="OptOut Lead", phone="919844022222", email="optout@example.com", status="Fresh Lead", source="Website"
+            ),
+        )
+        opted_out.opted_out = True
+        hist = crud.create_historical_lead(
+            db,
+            __import__("app.schemas", fromlist=["LeadCreate"]).LeadCreate(
+                lead_id="tc_per_hist", name="Hist Lead", phone="919844033333", email="hist@example.com", status="Fresh Lead", source="Website"
+            ),
+        )
+        sync_st = db.query(models.TeleCRMSyncState).filter_by(id=1).first()
+        sync_st.lock_state = "INITIAL_IMPORT_LOCK"
+        db.commit()
+        pend_id, opt_id, hist_id = pending.id, opted_out.id, hist.id
+    finally:
+        db.close()
+
+    # Blocked during INITIAL_IMPORT_LOCK and is_historical_mode=True
+    assert await sched._reevaluate_pending_whatsapp_authorizations(is_historical_mode=True, force=True) is None
+    assert await sched._reevaluate_pending_whatsapp_authorizations(is_historical_mode=False, force=True) is None
+    assert sched._telecrm_service.fetch_lead_actions.await_count == 0
+
+    # Unlock to LIVE_MODE and return genuine permission only for pending lead
+    db = TestingSession()
+    try:
+        db.query(models.TeleCRMSyncState).filter_by(id=1).first().lock_state = "LIVE_MODE"
+        db.commit()
+    finally:
+        db.close()
+
+    sched._telecrm_service.fetch_lead_actions = AsyncMock(
+        return_value=[
+            {
+                "id": "act_per_1",
+                "type": "NOTE",
+                "fields": {"note": "Customer agreed to receive updates"},
+                "created_on": ts,
+            }
+        ]
+    )
+    stats = await sched._reevaluate_pending_whatsapp_authorizations(is_historical_mode=False, force=True)
+    assert stats["inspected"] == 1
+    assert stats["queued"] == 1
+
+    # Immediate non-forced rerun must honor interval cooldown
+    assert await sched._reevaluate_pending_whatsapp_authorizations(is_historical_mode=False, force=False) is None
+
+    db = TestingSession()
+    try:
+        assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=pend_id).count() == 1
+        assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=opt_id).count() == 0
+        assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=hist_id).count() == 0
+    finally:
+        db.close()
+
+
+# 8. TeleCRM v2 action pagination, timeout retry, and 429 rate-limit backoff handling
+@pytest.mark.asyncio
+async def test_telecrm_fetch_actions_pagination_timeout_and_rate_limit(monkeypatch):
+    import httpx
+    svc = TeleCRMSyncService()
+    svc.access_token = "mock-telecrm-token"
+    svc.enterprise_id = "ent_123"
+    svc.timeout = 5.0
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(s):
+        sleeps.append(s)
+
+    monkeypatch.setattr("app.services.telecrm_service.asyncio.sleep", fake_sleep)
+
+    calls: list[dict] = []
+    responses = [
+        # Attempt 1 on page 0 -> 429 rate limited with Retry-After: 1
+        MagicMock(status_code=429, headers={"retry-after": "1"}),
+        # Attempt 2 on page 0 -> 200 with full page of 2 items
+        MagicMock(
+            status_code=200,
+            json=MagicMock(return_value={"data": [{"id": "a1"}, {"id": "a2"}], "total_count": 3}),
+        ),
+        # Attempt 1 on page 1 -> Timeout
+        httpx.TimeoutException("read timed out"),
+        # Attempt 2 on page 1 -> 200 with final 1 item
+        MagicMock(
+            status_code=200,
+            json=MagicMock(return_value={"data": [{"id": "a3"}], "total_count": 3}),
+        ),
+    ]
+
+    async def fake_post(url, json=None, params=None, headers=None, **kwargs):
+        calls.append({"url": url, "params": params})
+        item = responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    with patch("app.services.telecrm_service.httpx.AsyncClient") as mock_http_cls:
+        mock_client = AsyncMock()
+        mock_client.post.side_effect = fake_post
+        mock_http_cls.return_value.__aenter__.return_value = mock_client
+        actions = await svc.fetch_lead_actions("lead_pag_1", limit=2, max_pages=5)
+
+    assert [a["id"] for a in actions] == ["a1", "a2", "a3"]
+    assert len(calls) == 4
+    assert calls[0]["params"] == {"skip": 0, "limit": 2}
+    assert calls[2]["params"] == {"skip": 2, "limit": 2}
+    assert 1.0 in sleeps
+
+    # Verify non-retryable 404 fails closed immediately with zero retries
+    mock_404 = MagicMock(status_code=404, headers={})
+    with patch("app.services.telecrm_service.httpx.AsyncClient") as mock_http_cls:
+        mock_client = AsyncMock()
+        mock_client.get.return_value = mock_404
+        mock_http_cls.return_value.__aenter__.return_value = mock_client
+        assert await svc.fetch_lead_detail("missing_lead") is None
+        assert mock_client.get.await_count == 1
+

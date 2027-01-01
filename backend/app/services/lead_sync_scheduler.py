@@ -121,6 +121,8 @@ class LeadSyncScheduler:
         self._stop_event: asyncio.Event = asyncio.Event()
         self._sync_lock: asyncio.Lock = asyncio.Lock()
         self._telecrm_service: TeleCRMSyncService = TeleCRMSyncService()
+        self._last_auth_reeval_monotonic: float = 0.0
+        self._auth_reeval_lead_ts: Dict[int, float] = {}
 
         polling_enabled = getattr(settings, "TELECRM_POLLING_ENABLED", False)
         # Health state for /telecrm/status endpoint
@@ -792,6 +794,8 @@ class LeadSyncScheduler:
                 # Never advance last_successful_sync on an empty / 0-eligible poll so the
                 # configured lookback checkpoint does not collapse.
                 _persist_sync_state(mark_success=False, cursor_to_save=None)
+            # Still run bounded periodic authorization recovery on quiet polls (never in historical mode)
+            await self._reevaluate_pending_whatsapp_authorizations(is_historical_mode=is_historical_mode)
             return
 
         # Process each discovered eligible lead
@@ -871,6 +875,9 @@ class LeadSyncScheduler:
 
         # Section 31: Audit for stalled customer intake across eligible fresh leads
         self.audit_customer_intake()
+
+        # Periodically recover missing TeleCRM authorization evidence and re-evaluate pending leads
+        await self._reevaluate_pending_whatsapp_authorizations(is_historical_mode=is_historical_mode)
 
     async def _process_lead(self, lead: NormalisedLead, is_historical_mode: bool = False) -> bool:
         """
@@ -1365,6 +1372,51 @@ class LeadSyncScheduler:
                     except Exception as notif_dispatch_err:
                         logger.warning(f"[{request_id}] LEAD_GROUP_NOTIF_IMMEDIATE_WARN | lead_id={new_lead.id} | error={notif_dispatch_err}")
 
+                # Automatic TeleCRM detail + action-history recovery for newly imported live leads
+                # whose WhatsApp authorization was missing from /lead/search. Runs AFTER CRM group
+                # notification and welcome email scheduling so any TeleCRM API failure can NEVER
+                # interrupt CRM notifications or SMTP welcome email dispatch.
+                if (
+                    getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False)
+                    and not getattr(new_lead, "historical_import", False)
+                    and not onb_res.get("whatsapp_scheduled")
+                    and bool(new_lead.phone)
+                    and bool(new_lead.lead_id)
+                    and not getattr(new_lead, "welcome_whatsapp_sent", False)
+                    and not getattr(new_lead, "opted_out", False)
+                    and not getattr(new_lead, "marketing_opted_out", False)
+                    and not getattr(new_lead, "whatsapp_opted_out", False)
+                    and not OnboardingWorkflow.is_closed_or_handoff(new_lead)
+                    and bool(getattr(settings, "TELECRM_ACCESS_TOKEN", ""))
+                ):
+                    try:
+                        from app.services.consent_service import ConsentService
+                        rec_res = await ConsentService.recover_lead_authorization_from_telecrm(
+                            db,
+                            new_lead,
+                            telecrm_service=self._telecrm_service,
+                            request_id=request_id,
+                        )
+                        if rec_res.get("evidence_updated"):
+                            wa_retry = OnboardingWorkflow.schedule_welcome_whatsapp_for_lead(
+                                db,
+                                new_lead,
+                                request_id=request_id,
+                                trigger_source="telecrm_new_lead_action_recovery",
+                                advance_stage=True,
+                            )
+                            onb_res["whatsapp_scheduled"] = bool(wa_retry.get("scheduled"))
+                            if wa_retry.get("scheduled"):
+                                logger.info(
+                                    f"[{request_id}] NEW_LEAD_WA_RECOVERED_AND_QUEUED | lead_id={new_lead.id} | "
+                                    f"external_id={new_lead.lead_id} | actions_fetched={rec_res.get('actions_fetched', 0)}"
+                                )
+                    except Exception as telecrm_rec_err:
+                        logger.warning(
+                            f"[{request_id}] NEW_LEAD_TELECRM_RECOVERY_WARN | lead_id={new_lead.id} | "
+                            f"error={telecrm_rec_err} | crm_and_email_unaffected=True"
+                        )
+
                 # Ensure missing phone is explicitly marked SKIPPED (never left silently stuck)
                 if (
                     not new_lead.phone
@@ -1396,6 +1448,121 @@ class LeadSyncScheduler:
 
 
 
+        finally:
+            db.close()
+
+    async def _reevaluate_pending_whatsapp_authorizations(
+        self,
+        *,
+        is_historical_mode: bool = False,
+        force: bool = False,
+        batch_limit: int = 10,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Periodically re-evaluate pending/suppressed non-historical leads by pulling
+        TeleCRM v2 lead detail and action-history records when WhatsApp permission
+        is missing.
+
+        Safety invariants:
+          - Never runs during historical import / INITIAL_IMPORT_LOCK (prevents
+            uncontrolled startup dispatch).
+          - Strictly skips historical, duplicate, opted-out, closed, and already-sent/
+            held/queued leads (prevents duplicate messages).
+          - Rate-limited via cycle interval (default 300s) and per-lead cooldown
+            (default 900s), bounded batch size (default 10).
+          - Fully isolated in try/except so TeleCRM failures never disrupt CRM group
+            notifications, welcome emails, or polling.
+        """
+        if is_historical_mode:
+            return None
+        if not getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
+            return None
+        if not getattr(settings, "TELECRM_ACCESS_TOKEN", ""):
+            return None
+
+        import time as _time
+        interval_secs = max(30, int(os.getenv("TELECRM_AUTH_REEVAL_INTERVAL_SECONDS", "300")))
+        lead_cooldown_secs = max(60, int(os.getenv("TELECRM_AUTH_REEVAL_LEAD_COOLDOWN_SECONDS", "900")))
+        now_mono = _time.monotonic()
+        if not force and self._last_auth_reeval_monotonic > 0 and (now_mono - self._last_auth_reeval_monotonic) < interval_secs:
+            return None
+
+        db = SessionLocal()
+        try:
+            sync_state = db.query(models.TeleCRMSyncState).filter(models.TeleCRMSyncState.id == 1).first()
+            if (
+                not sync_state
+                or not getattr(sync_state, "initial_sync_completed", False)
+                or getattr(sync_state, "lock_state", "LIVE_MODE") == "INITIAL_IMPORT_LOCK"
+            ):
+                return None
+
+            from app.services.onboarding_workflow import OnboardingWorkflow
+            pending_rows = (
+                db.query(models.Lead)
+                .filter(
+                    models.Lead.historical_import.is_(False),
+                    models.Lead.is_duplicate.is_(False),
+                    models.Lead.opted_out.is_(False),
+                    models.Lead.marketing_opted_out.is_(False),
+                    models.Lead.whatsapp_opted_out.is_(False),
+                    models.Lead.welcome_whatsapp_sent.is_(False),
+                )
+                .order_by(models.Lead.id.desc())
+                .limit(max(1, int(batch_limit)) * 3)
+                .all()
+            )
+            eligible_ids: List[int] = []
+            for row in pending_rows:
+                if len(eligible_ids) >= max(1, int(batch_limit)):
+                    break
+                if getattr(row, "deleted", False):
+                    continue
+                if not row.phone or not row.lead_id:
+                    continue
+                st_up = str(getattr(row, "whatsapp_status", "") or "").upper()
+                if st_up in (
+                    "SENT", "DELIVERED", "READ", "HELD_FOR_QUALITY_ASSESSMENT",
+                    "QUEUED", "PROCESSING", "UNCERTAIN_TIMEOUT", "OPTED_OUT",
+                ):
+                    continue
+                if OnboardingWorkflow.is_closed_or_handoff(row):
+                    continue
+                if OnboardingWorkflow._has_existing_whatsapp_send_or_queue(db, row):
+                    continue
+                last_try = self._auth_reeval_lead_ts.get(row.id)
+                if not force and last_try is not None and (now_mono - last_try) < lead_cooldown_secs:
+                    continue
+                eligible_ids.append(row.id)
+
+            self._last_auth_reeval_monotonic = now_mono
+            if not eligible_ids:
+                return {"inspected": 0, "telecrm_recovered": 0, "authorized": 0, "queued": 0}
+
+            for lid in eligible_ids:
+                self._auth_reeval_lead_ts[lid] = now_mono
+
+            # Prune stale cooldown entries to bound memory
+            if len(self._auth_reeval_lead_ts) > 2000:
+                cutoff_m = now_mono - (lead_cooldown_secs * 2)
+                self._auth_reeval_lead_ts = {k: v for k, v in self._auth_reeval_lead_ts.items() if v >= cutoff_m}
+
+            stats = await OnboardingWorkflow.reevaluate_pending_whatsapp_leads(
+                db,
+                lead_ids=eligible_ids,
+                telecrm_service=self._telecrm_service,
+                fetch_telecrm_actions=True,
+                limit=len(eligible_ids),
+            )
+            logger.info(
+                f"PERIODIC_WA_AUTH_REEVAL_COMPLETE | inspected={stats.get('inspected')} | "
+                f"recovered={stats.get('telecrm_recovered')} | authorized={stats.get('authorized')} | "
+                f"queued={stats.get('queued')} | still_suppressed={stats.get('still_suppressed')}"
+            )
+            return stats
+        except Exception as reeval_err:
+            logger.warning(f"PERIODIC_WA_AUTH_REEVAL_WARN | error={reeval_err} | polling_unaffected=True")
+            return None
         finally:
             db.close()
 
