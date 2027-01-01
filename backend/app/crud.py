@@ -846,6 +846,8 @@ def create_initial_communication_event(
     priority: int = 3,
     queue_lane: Optional[str] = None,
     scheduled_at: Optional[datetime] = None,
+    *,
+    commit: bool = True,
 ) -> Optional[models.CommunicationEvent]:
     """
     Create an initial CommunicationEvent record in CREATED/QUEUED state
@@ -872,7 +874,7 @@ def create_initial_communication_event(
             existing.queue_lane = queue_lane
         if scheduled_at is not None and not getattr(existing, "scheduled_at", None):
             existing.scheduled_at = scheduled_at
-        db.commit()
+        db.commit() if commit else db.flush()
         db.refresh(existing)
         return existing
 
@@ -898,10 +900,12 @@ def create_initial_communication_event(
     )
     try:
         db.add(db_event)
-        db.commit()
+        db.commit() if commit else db.flush()
         db.refresh(db_event)
         return db_event
     except Exception:
+        if not commit:
+            raise
         db.rollback()
         existing = (
             db.query(models.CommunicationEvent)
@@ -918,7 +922,7 @@ def create_initial_communication_event(
                 existing.template_params = template_params
             if queue_lane is not None and not existing.queue_lane:
                 existing.queue_lane = queue_lane
-            db.commit()
+            db.commit() if commit else db.flush()
             db.refresh(existing)
         return existing
 
@@ -2594,6 +2598,8 @@ def enqueue_lead_communication(
     next_eligible_send_at: Optional[datetime] = None,
     ttl_hours: float = 24.0,
     priority: int = 1,
+    *,
+    commit: bool = True,
 ) -> models.LeadCommunicationQueue:
     """
     Atomically enqueue a lead into lead_communication_queue with FIFO position calculation.
@@ -2632,7 +2638,7 @@ def enqueue_lead_communication(
                     db,
                     lead_obj,
                     lead_id=lead_id,
-                    sync_persisted_evidence=True,
+                    sync_persisted_evidence=commit,
                     request_id=correlation_id,
                 ).allowed:
                     existing.correlation_id = correlation_id
@@ -2644,12 +2650,12 @@ def enqueue_lead_communication(
                     existing.expires_at = datetime.now(tz=timezone.utc) + timedelta(hours=ttl_hours)
                     existing.task_category = "GREETING"
                     existing.transport = "cloud_api"
-                    db.commit()
+                    db.commit() if commit else db.flush()
                     db.refresh(existing)
                     return existing
         if priority < getattr(existing, "priority", 1):
             existing.priority = priority
-            db.commit()
+            db.commit() if commit else db.flush()
             db.refresh(existing)
         return existing
 
@@ -2675,7 +2681,7 @@ def enqueue_lead_communication(
         transport="cloud_api" if correlation_id.startswith("notif_greeting_") else "baileys",
     )
     db.add(entry)
-    db.commit()
+    db.commit() if commit else db.flush()
     db.refresh(entry)
 
     return entry
@@ -3418,6 +3424,8 @@ def create_followup_schedule(
     template_key: Optional[str] = None,
     intended_at: Optional[datetime] = None,
     cycle: int = 1,
+    *,
+    commit: bool = True,
 ) -> Optional[models.LeadFollowupSchedule]:
     """
     Creates a new LeadFollowupSchedule row idempotently.
@@ -3446,7 +3454,7 @@ def create_followup_schedule(
                         if getattr(lead_check, "greeting_delivered_at", None):
                             lead_check.initial_followup_sequence_stopped = False
                             lead_check.sequence_stop_reason = None
-                            db.commit()
+                            db.commit() if commit else db.flush()
                 existing.status = "PENDING"
                 existing.scheduled_at = scheduled_at
                 existing.intended_at = intended_at or scheduled_at
@@ -3456,13 +3464,13 @@ def create_followup_schedule(
                 existing.attempt_count = 0
                 existing.locked_until = None
                 existing.worker_id = None
-                db.commit()
+                db.commit() if commit else db.flush()
                 db.refresh(existing)
             elif existing.status == "PENDING" and existing.scheduled_at != scheduled_at:
                 existing.scheduled_at = scheduled_at
                 existing.intended_at = intended_at or existing.intended_at or scheduled_at
                 existing.cycle = cycle
-                db.commit()
+                db.commit() if commit else db.flush()
                 db.refresh(existing)
             return existing
 
@@ -3484,10 +3492,12 @@ def create_followup_schedule(
             template_key=template_key,
         )
         db.add(schedule_row)
-        db.commit()
+        db.commit() if commit else db.flush()
         db.refresh(schedule_row)
         return schedule_row
     except Exception as e:
+        if not commit:
+            raise
         db.rollback()
         logger.error(f"Error creating followup schedule: {e}")
         return None

@@ -76,6 +76,9 @@ class LeadCommunicationQueueService:
         await self._worker_task
         logger.info("LEAD_COMMUNICATION_WORKER_STOPPED ✅")
 
+    def wake(self) -> None:
+        self._wake_event.set()
+
     def enqueue_lead(
         self,
         db_lead_id: int,

@@ -1054,19 +1054,27 @@ class ConsentService:
         explicit_global_optout = _parse_bool_consent(_first_val("opted_out", *DO_NOT_CONTACT_FIELD_ALIASES))
         explicit_mkt_optout = _parse_bool_consent(_first_val("marketing_opted_out"))
         actions_auth_sync = extract_telecrm_actions_authorization(raw)
-        if explicit_global_optout is True or (actions_auth_sync and actions_auth_sync.get("classification") == "DENIED"):
-            if not getattr(lead, "opted_out", False):
-                opt_reason = (
-                    "telecrm_activity_history_opt_out"
-                    if (actions_auth_sync and actions_auth_sync.get("classification") == "DENIED" and explicit_global_optout is not True)
-                    else "telecrm_opted_out_flag"
+        action_denied = actions_auth_sync and actions_auth_sync.get("classification") == "DENIED"
+        action_scope = actions_auth_sync.get("scope") if action_denied else None
+        if explicit_global_optout is True or action_scope == "all":
+            if not lead.opted_out:
+                cls.record_opt_out(
+                    db, lead.id, opt_out_type="all",
+                    reason="telecrm_opted_out_flag" if explicit_global_optout else "telecrm_activity_history_opt_out",
                 )
-                cls.record_opt_out(db, lead.id, opt_out_type="all", reason=opt_reason)
             recorded["opted_out"] = True
         elif explicit_mkt_optout is True:
-            if not getattr(lead, "marketing_opted_out", False):
+            if not lead.marketing_opted_out:
                 cls.record_opt_out(db, lead.id, opt_out_type="marketing", reason="telecrm_marketing_opted_out_flag")
             recorded["marketing_opted_out"] = True
+
+        for channel in ("email", "whatsapp"):
+            channel_optout = _parse_bool_consent(_first_val(
+                f"{channel}_opted_out", f"{channel}_opt_out", f"{channel}_unsubscribed",
+            ))
+            if (channel_optout is True or action_scope == channel) and not getattr(lead, f"{channel}_opted_out", False):
+                cls.record_channel_unsubscribe(db, lead.id, channel, reason="telecrm_channel_opt_out")
+                recorded[f"{channel}_opted_out"] = True
 
         consented_channels = _first_val("consented_channels")
 

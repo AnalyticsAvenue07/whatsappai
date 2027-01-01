@@ -268,6 +268,7 @@ async def whatsapp_cloud_webhook(request: Request) -> Dict[str, Any]:
     # ── 5. Walk entry[].changes[] ────────────────────────────────────────────
     processed_messages: int = 0
     processed_statuses: int = 0
+    retry_statuses = False
 
     for entry in payload.get("entry", []):
         for change in entry.get("changes", []):
@@ -295,10 +296,11 @@ async def whatsapp_cloud_webhook(request: Request) -> Dict[str, Any]:
 
             # ── 5c. Process delivery / read status updates ────────────────────
             for status_event in value.get("statuses", []):
-                _dispatch_status_update(
+                applied = _dispatch_status_update(
                     status_event=status_event,
                     request_id=request_id,
                 )
+                retry_statuses |= applied is False
                 processed_statuses += 1
 
     logger.info(
@@ -308,7 +310,9 @@ async def whatsapp_cloud_webhook(request: Request) -> Dict[str, Any]:
         f"elapsed_ms={(datetime.now(tz=timezone.utc) - datetime.fromisoformat(recv_ts)).total_seconds() * 1000:.1f}"
     )
 
-    # Always return 200 quickly — Meta will retry on any non-2xx
+    if retry_statuses:
+        from fastapi import HTTPException
+        raise HTTPException(status_code=503, detail="Delivery status reconciliation pending")
     return {"status": "received", "request_id": request_id}
 
 
@@ -614,7 +618,7 @@ def _dispatch_inbound_message(
 def _dispatch_status_update(
     status_event: Dict[str, Any],
     request_id: str,
-) -> None:
+) -> bool:
     """
     Handle a delivery/read/failed status update from Meta Cloud API.
 
@@ -640,6 +644,10 @@ def _dispatch_status_update(
     from app.services.provider_error_classifier import MetaErrorClassifier, ProviderErrorCategory
     from app.database import SessionLocal
     from app.models import Conversation, CommunicationEvent, Lead
+    from app.services.welcome_delivery import (
+        CONFIRMED_STATUSES, RECIPIENT_CONFIRMED, reconcile_welcome_delivery,
+    )
+    from app.utils.comm_utils import normalize_phone
 
     wamid: str = status_event.get("id", "")
     raw_status: str = status_event.get("status", "")
@@ -654,19 +662,15 @@ def _dispatch_status_update(
         f"has_errors={bool(errors_list)}"
     )
 
-    if not wamid or not status_val:
+    if not wamid or status_val not in {"sent", "delivered", "read", "failed"}:
         logger.warning(f"[{request_id}] CLOUD_API_STATUS_INCOMPLETE | skipping | wamid={wamid} | status={status_val}")
-        return
+        return True
 
-    # Parse timestamp safely
-    provider_dt = None
-    if timestamp_raw:
-        try:
-            provider_dt = datetime.fromtimestamp(int(timestamp_raw), tz=timezone.utc)
-        except Exception:
-            provider_dt = datetime.now(tz=timezone.utc)
-    else:
-        provider_dt = datetime.now(tz=timezone.utc)
+    observed_at = datetime.now(timezone.utc)
+    try:
+        provider_dt = datetime.fromtimestamp(int(timestamp_raw), tz=timezone.utc)
+    except (OverflowError, OSError, TypeError, ValueError):
+        provider_dt = None
 
     # Extract all available Meta error fields
     err_code: Optional[int] = None
@@ -697,8 +701,9 @@ def _dispatch_status_update(
         # PRIMARY authoritative correlation via WAMID on communication_events
         comm_event = (
             db.query(CommunicationEvent)
-            .filter(CommunicationEvent.wamid == wamid)
-            .first()
+            .filter(CommunicationEvent.wamid == wamid, CommunicationEvent.channel == "whatsapp")
+            .with_for_update()
+            .one_or_none()
         )
 
         # Secondary correlation via Conversation.whatsapp_message_id
@@ -728,28 +733,20 @@ def _dispatch_status_update(
                 f"status={status_val} | error_code={err_code} | error_title={err_title} | "
                 f"error_message={err_msg} | error_details={err_details}"
             )
-            return
+            return False
 
-        # ── Handle Status Transitions ──
+        if comm_event and recipient and comm_event.recipient:
+            if normalize_phone(recipient) != normalize_phone(comm_event.recipient):
+                logger.warning("[%s] META_STATUS_RECIPIENT_MISMATCH | event_id=%s", request_id, comm_event.id)
+                return True
+
+        welcome = comm_event is not None and comm_event.message_type == "WELCOME_WHATSAPP"
+        wake_followups = False
+        new_delivery = False
         if status_val == "failed":
-            # Out-of-order protection: a delayed failure webhook older than DELIVERED/READ
-            # (or any failure arriving after READ) must NEVER regress confirmed status.
-            if comm_event and str(comm_event.delivery_status or "").upper() in ("DELIVERED", "READ"):
-                existing_dt = comm_event.read_at or comm_event.delivered_at or comm_event.provider_timestamp
-                if existing_dt and existing_dt.tzinfo is None:
-                    existing_dt = existing_dt.replace(tzinfo=timezone.utc)
-                is_older_failure = (
-                    existing_dt is not None
-                    and provider_dt is not None
-                    and int(provider_dt.timestamp()) < int(existing_dt.timestamp())
-                )
-                if str(comm_event.delivery_status or "").upper() == "READ" or is_older_failure:
-                    logger.warning(
-                        f"[{request_id}] META_OUT_OF_ORDER_FAILURE_IGNORED | lead_id={lead_id} | "
-                        f"wamid={wamid} | current_status={comm_event.delivery_status} | "
-                        f"incoming_error_code={err_code}"
-                    )
-                    return
+            if comm_event and str(comm_event.delivery_status or "").upper() in CONFIRMED_STATUSES:
+                logger.warning("[%s] META_FAILURE_AFTER_CONFIRMED_DELIVERY | event_id=%s", request_id, comm_event.id)
+                return True
 
             # Duplicate failure webhook protection: avoid repeating side effects for identical error
             if (
@@ -762,7 +759,7 @@ def _dispatch_status_update(
                     f"[{request_id}] META_DUPLICATE_FAILURE_IGNORED | lead_id={lead_id} | "
                     f"wamid={wamid} | error_code={err_code}"
                 )
-                return
+                return True
 
             # Exact Root-Cause Logging (multi-line exact format and structured line)
             logger.error(
@@ -848,8 +845,8 @@ def _dispatch_status_update(
                         # 131049: Ecosystem policy cooldown (24-hour backoff)
                         from datetime import timedelta
                         cooldown_hours = getattr(settings, "WHATSAPP_131049_RETRY_COOLDOWN_HOURS", 24)
-                        lead.last_provider_failure_at = provider_dt
-                        lead.next_retry_at = provider_dt + timedelta(hours=cooldown_hours)
+                        lead.last_provider_failure_at = provider_dt or observed_at
+                        lead.next_retry_at = (provider_dt or observed_at) + timedelta(hours=cooldown_hours)
                         lead.provider_retry_blocked = True
                         logger.info(
                             f"[{request_id}] GREETING_RESEND_COOLDOWN | lead_id={lead_id} | "
@@ -859,7 +856,7 @@ def _dispatch_status_update(
                         # 130472: Recipient phone number is part of a Meta experiment (never auto-retry)
                         lead.provider_retry_blocked = True
                         lead.next_retry_at = None
-                        lead.last_provider_failure_at = provider_dt
+                        lead.last_provider_failure_at = provider_dt or observed_at
                         logger.warning(
                             f"[{request_id}] RECIPIENT_EXPERIMENT_RESTRICTED | lead_id={lead_id} | "
                             f"phone={lead.phone} | error_code={err_code or 130472} | action=mark_permanent_no_auto_retry"
@@ -868,7 +865,7 @@ def _dispatch_status_update(
                         # 131026: Recipient not on WhatsApp / undeliverable (Permanent, zero spam retry)
                         lead.provider_retry_blocked = True
                         lead.next_retry_at = None  # No cooldown retry for invalid numbers
-                        lead.last_provider_failure_at = provider_dt
+                        lead.last_provider_failure_at = provider_dt or observed_at
                         if hasattr(lead, "phone_has_whatsapp"):
                             lead.phone_has_whatsapp = False
                         logger.warning(
@@ -923,13 +920,14 @@ def _dispatch_status_update(
                 "ACCEPTED": 1,
                 "HELD_FOR_QUALITY_ASSESSMENT": 1,
                 "SENT": 2,
+                RECIPIENT_CONFIRMED: 2.5,
                 "DELIVERED": 3,
                 "READ": 4,
             }
             incoming_rank = status_rank.get(status_val.upper(), 0)
             prev_ev_status = str(comm_event.delivery_status or "").upper() if comm_event else ""
             prev_ev_rank = status_rank.get(prev_ev_status, -1)
-            is_duplicate_or_stale = bool(comm_event and prev_ev_rank >= incoming_rank)
+            new_delivery = status_val == "delivered" and prev_ev_rank < incoming_rank
 
             if comm_event:
                 if incoming_rank > prev_ev_rank:
@@ -946,14 +944,14 @@ def _dispatch_status_update(
                         if was_held:
                             logger.info(
                                 f"[{request_id}] META_QUALITY_HOLD_RELEASED_SENT | lead_id={lead_id} | "
-                                f"event_id={comm_event.id} | wamid={wamid} | timestamp={provider_dt.isoformat()}"
+                                f"event_id={comm_event.id} | wamid={wamid} | timestamp={timestamp_raw}"
                             )
                 elif status_val == "delivered":
                     if prev_ev_rank < 3:
                         comm_event.delivery_status = "DELIVERED"
                         comm_event.whatsapp_status = "DELIVERED"
                         comm_event.sent_at = comm_event.sent_at or provider_dt
-                        comm_event.delivered_at = comm_event.delivered_at or provider_dt
+                    comm_event.delivered_at = comm_event.delivered_at or provider_dt
                     if str(comm_event.message_type or "").startswith("INITIAL_") or comm_event.message_type == "FOLLOW_UP":
                         base_fu_type = comm_event.message_type.replace("_TEXT", "") if comm_event.message_type else "INITIAL_5M"
                         fu_row = (
@@ -984,15 +982,6 @@ def _dispatch_status_update(
                         comm_event.whatsapp_status = "READ"
                         comm_event.sent_at = comm_event.sent_at or provider_dt
                         comm_event.read_at = comm_event.read_at or provider_dt
-                        if not comm_event.delivered_at:
-                            comm_event.delivered_at = provider_dt
-
-            if status_val == "delivered" and not is_duplicate_or_stale:
-                try:
-                    from app.services.outbound_queue import get_outbound_queue
-                    get_outbound_queue().mark_customer_delivered(provider_dt)
-                except Exception:
-                    pass
 
             if lead_id:
                 lead = db.query(Lead).filter(Lead.id == lead_id).first()
@@ -1015,95 +1004,37 @@ def _dispatch_status_update(
                                 )
                             except Exception as wf_sent_err:
                                 logger.warning(f"[{request_id}] WORKFLOW_WA_SENT_SYNC_WARN | lead_id={lead.id} | err={wf_sent_err}")
-                    elif status_val in ("delivered", "read"):
+                    elif status_val in ("delivered", "read") and not welcome:
                         if incoming_rank > curr_lead_rank:
                             lead.whatsapp_status = status_val.upper()
-                        if comm_event and comm_event.message_type == "WELCOME_WHATSAPP":
-                            was_already_delivered = bool(lead.greeting_delivered_at) or prev_ev_status in ("DELIVERED", "READ")
-                            lead.welcome_whatsapp_sent = True
-                            if not lead.greeting_delivered_at:
-                                lead.greeting_delivered_at = provider_dt
-                            lead.provider_retry_blocked = False
-                            lead.next_retry_at = None
-                            if not lead.greeting_sent_at:
-                                lead.greeting_sent_at = provider_dt
 
-                            if is_duplicate_or_stale and was_already_delivered:
-                                logger.info(
-                                    f"[{request_id}] GREETING_WEBHOOK_DUPLICATE_IGNORED | lead_id={lead_id} | "
-                                    f"event_id={comm_event.id} | wamid={wamid} | status={status_val} | prev_status={prev_ev_status}"
-                                )
-                            else:
-                                logger.info(
-                                    f"[{request_id}] META_DELIVERED | lead_id={lead_id} | "
-                                    f"event_id={comm_event.id} | wamid={wamid} | provider_status={status_val} | "
-                                    f"timestamp={provider_dt.isoformat()}"
-                                )
-                                logger.info(
-                                    f"[{request_id}] GREETING_DELIVERED | lead_id={lead_id} | "
-                                    f"event_id={comm_event.id} | wamid={wamid} | provider_status={status_val}"
-                                )
-                                logger.info(
-                                    f"[{request_id}] GREETING_RESEND_DELIVERED | lead_id={lead_id} | "
-                                    f"event_id={comm_event.id} | wamid={wamid} | provider_status={status_val}"
-                                )
-
-                                # Re-evaluate and reactivate initial follow-up sequence ONLY if stopped & eligible
-                                from app.services.followup_scheduler import FollowupScheduler, get_followup_scheduler
-                                from app.services.onboarding_workflow import OnboardingWorkflow
-                                was_stopped = bool(getattr(lead, "initial_followup_sequence_stopped", False))
-                                reactivated = False
-                                if was_stopped:
-                                    reactivated = FollowupScheduler.reactivate_initial_followups(
-                                        db=db,
-                                        lead_id=lead.id,
-                                        request_id=request_id,
-                                        event_id=comm_event.id,
-                                    )
-
-                                # Schedule/reconcile initial followups strictly on first delivery confirmation or valid reactivation
-                                scheduled_fu_count = 0
-                                has_reply, _ = OnboardingWorkflow.has_incoming_conversation_or_reply(db, lead)
-                                if (not was_already_delivered or reactivated) and not has_reply and not OnboardingWorkflow.is_closed_or_handoff(lead):
-                                    try:
-                                        scheduled_res = FollowupScheduler.schedule_initial_followups(db, lead.id, lead.greeting_delivered_at, request_id)
-                                        scheduled_fu_count = len(scheduled_res) if isinstance(scheduled_res, (list, tuple, set)) else int(scheduled_res or 0)
-                                        if scheduled_fu_count > 0:
-                                            logger.info(
-                                                f"[{request_id}] FOLLOWUP_SCHEDULED | lead_id={lead.id} | "
-                                                f"channel=whatsapp | count={scheduled_fu_count} | wamid={wamid} | "
-                                                f"timestamp={provider_dt.isoformat()}"
-                                            )
-                                        get_followup_scheduler().wake()
-                                    except Exception as fu_err:
-                                        logger.error(f"[{request_id}] FAILED_TO_SCHEDULE_FOLLOWUPS_ON_DELIVERED | lead_id={lead.id} | error={fu_err}")
-
-                                try:
-                                    OnboardingWorkflow.on_welcome_whatsapp_delivered(
-                                        db,
-                                        lead,
-                                        wamid=wamid,
-                                        followups_scheduled=scheduled_fu_count,
-                                        request_id=request_id,
-                                    )
-                                except Exception as wf_err:
-                                    logger.warning(f"[{request_id}] WORKFLOW_WA_DELIVERED_SYNC_WARN | lead_id={lead.id} | err={wf_err}")
+            if welcome and status_val in ("delivered", "read"):
+                wake_followups = reconcile_welcome_delivery(
+                    db, comm_event, observed_at=observed_at, request_id=request_id,
+                ) > 0
 
         try:
             from app.services.historical_telecrm_campaign_service import sync_historical_campaign_webhook_status
-            sync_historical_campaign_webhook_status(
-                db=db,
-                wamid=wamid,
-                comm_event_id=comm_event.id if comm_event else None,
-                status_val=status_val,
-                provider_dt=provider_dt,
-                error_summary=classification.user_friendly_summary if status_val == "failed" else None,
-                is_retryable=classification.is_retryable if status_val == "failed" else None,
-            )
+            with db.begin_nested():
+                sync_historical_campaign_webhook_status(
+                    db=db,
+                    wamid=wamid,
+                    comm_event_id=comm_event.id if comm_event else None,
+                    status_val=status_val,
+                    provider_dt=provider_dt,
+                    error_summary=classification.user_friendly_summary if status_val == "failed" else None,
+                    is_retryable=classification.is_retryable if status_val == "failed" else None,
+                )
         except Exception as _hist_sync_err:
             logger.warning(f"[{request_id}] Historical campaign webhook sync error: {_hist_sync_err}")
 
         db.commit()
+        if new_delivery:
+            from app.services.outbound_queue import get_outbound_queue
+            get_outbound_queue().mark_customer_delivered(provider_dt or observed_at)
+        if wake_followups:
+            from app.services.followup_scheduler import get_followup_scheduler
+            get_followup_scheduler().wake()
         logger.info(
             f"[{request_id}] CLOUD_API_STATUS_UPDATED | wamid={wamid} | lead_id={lead_id} | "
             f"provider_status={status_val} | delivery_status={comm_event.delivery_status if comm_event else 'NONE'}"
@@ -1138,6 +1069,7 @@ def _dispatch_status_update(
             except Exception as ws_err:
                 logger.warning(f"[{request_id}] Error broadcasting WebSocket status: {ws_err}")
 
+        return True
     except Exception as db_err:
         logger.error(
             f"[{request_id}] CLOUD_API_STATUS_DB_ERROR | wamid={wamid} | error={db_err}\n" + traceback.format_exc()
@@ -1146,6 +1078,7 @@ def _dispatch_status_update(
             db.rollback()
         except Exception:
             pass
+        return False
     finally:
         db.close()
 

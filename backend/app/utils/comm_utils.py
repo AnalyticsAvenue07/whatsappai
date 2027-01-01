@@ -883,8 +883,16 @@ def extract_telecrm_actions_authorization(
             )
 
             if any(re.search(pat, low) for pat in denial_patterns):
-                latest_denial = {**record, "classification": "DENIED", "scope": "all"}
-            elif any(re.search(pat, low) for pat in explicit_auth_patterns):
+                scope = "all"
+                if not re.search(r"(?:do[\s_-]*not[\s_-]*contact|all\s+channels)", low):
+                    if "whatsapp" in low and "email" not in low:
+                        scope = "whatsapp"
+                    elif "email" in low and "whatsapp" not in low:
+                        scope = "email"
+                # A channel-specific email unsubscribe cannot shadow WhatsApp evidence.
+                if scope != "email" and (latest_denial is None or scope == "all"):
+                    latest_denial = {**record, "classification": "DENIED", "scope": scope}
+            elif not is_email_only_permission_text(low) and any(re.search(pat, low) for pat in explicit_auth_patterns):
                 scope = "whatsapp" if "whatsapp" in low else "general_communication"
                 if ts_iso:
                     latest_explicit = {**record, "classification": "GENERAL_PERMISSION", "scope": scope}

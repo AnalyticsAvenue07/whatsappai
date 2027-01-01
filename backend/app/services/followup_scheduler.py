@@ -244,10 +244,12 @@ class FollowupScheduler:
         lead_id: int,
         greeting_sent_at: datetime,
         request_id: str,
+        *,
+        commit: bool = True,
     ) -> int:
         """
         P0-1, P0-2, P0-3: Schedules/reconciles the initial 4-step no-reply follow-up sequence.
-        MUST BE CALLED ONLY AFTER META API CONFIRMS GREETING DELIVERY.
+        Call after webhook or audited recipient confirmation of delivery.
 
         Anchor: greeting_sent_at
         Offsets:
@@ -261,7 +263,14 @@ class FollowupScheduler:
         if greeting_sent_at.tzinfo is None:
             greeting_sent_at = greeting_sent_at.replace(tzinfo=timezone.utc)
 
-        lead = crud.get_lead(db, lead_id)
+        db.flush()
+        lead = (
+            db.query(models.Lead)
+            .filter(models.Lead.id == lead_id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
         if not lead:
             logger.warning(f"[{request_id}] FOLLOWUP_SCHEDULE_FAILED | reason=lead_not_found | lead_id={lead_id}")
             return 0
@@ -290,8 +299,10 @@ class FollowupScheduler:
             logger.info(f"[{request_id}] FOLLOWUP_SCHEDULE_SKIPPED | reason={reply_reason} | lead_id={lead_id}")
             return 0
 
-        from app.services.consent_service import evaluate_lead_consent
-        consent_res = evaluate_lead_consent(db, lead, "whatsapp", lead_id=lead_id)
+        from app.services.consent_service import resolve_whatsapp_authorization
+        consent_res = resolve_whatsapp_authorization(
+            db, lead, message_purpose="MARKETING", request_id=request_id
+        )
         if not consent_res.allowed:
             logger.info(f"[{request_id}] FOLLOWUP_SCHEDULE_SKIPPED | reason={consent_res.reason} | lead_id={lead_id}")
             return 0
@@ -303,7 +314,6 @@ class FollowupScheduler:
             if not is_terminal and (getattr(lead, "greeting_delivered_at", None) or getattr(lead, "welcome_whatsapp_sent", False)):
                 lead.initial_followup_sequence_stopped = False
                 lead.sequence_stop_reason = None
-                db.commit()
                 logger.info(
                     f"[{request_id}] INITIAL_FOLLOWUP_SEQUENCE_REACTIVATED | lead_id={lead_id} | "
                     f"previous_stop_reason={stop_reason_raw or normalized_reason} | new_sequence_state=active | "
@@ -334,8 +344,6 @@ class FollowupScheduler:
         if len(active_initial) >= 4:
             logger.info(f"[{request_id}] FOLLOWUP_SCHEDULE_SKIPPED | reason=already_active | lead_id={lead_id}")
             return 0
-
-        existing_by_type = {s.followup_type: s for s in existing_schedules}
 
         scheduled_count = 0
         reactivated_count = 0
@@ -394,7 +402,7 @@ class FollowupScheduler:
 
             # Check if this stage was already sent in this cycle
             sent_sch = next(
-                (s for s in existing_schedules if s.followup_type == f_type and s.status in ("SENT", "COMPLETED") and s.cycle == cycle_num),
+                (s for s in existing_schedules if s.followup_type == f_type and s.status in ("SENT", "DELIVERED", "COMPLETED", "SKIPPED") and s.cycle == cycle_num),
                 None
             )
             if sent_sch:
@@ -415,8 +423,7 @@ class FollowupScheduler:
                 existing_sch.attempt_count = 0
                 existing_sch.locked_until = None
                 existing_sch.worker_id = None
-                db.commit()
-                db.refresh(existing_sch)
+                db.flush()
                 reactivated_count += 1
                 scheduled_count += 1
                 logger.info(
@@ -432,7 +439,6 @@ class FollowupScheduler:
                     if existing_sch.status in ("CANCELLED", "FAILED", "DEAD_LETTER"):
                         existing_sch.status = "SUPERSEDED"
                         existing_sch.cancel_reason = f"superseded_by_replacement_{cycle_id}"
-                        db.commit()
                 row = crud.create_followup_schedule(
                     db=db,
                     lead_id=lead_id,
@@ -442,6 +448,7 @@ class FollowupScheduler:
                     template_key=tmpl_key,
                     intended_at=target_dt,
                     cycle=cycle_num,
+                    commit=False,
                 )
                 if row:
                     created_count += 1
@@ -463,6 +470,8 @@ class FollowupScheduler:
             f"superseded_count={superseded_count} | created_count={created_count}"
         )
 
+        if commit:
+            db.commit()
         return scheduled_count
 
     @classmethod
@@ -1597,9 +1606,11 @@ class FollowupScheduler:
             return {"status": "SKIPPED", "reason": "lead_not_found", "schedule_id": schedule_id}
 
         # 1. Centralized consent, opt-out & terminal CRM status checks
-        from app.services.consent_service import evaluate_lead_consent
-        consent_ch = "email" if item.followup_type.startswith("STATUS_EMAIL") else "whatsapp"
-        consent_res = evaluate_lead_consent(db, lead, consent_ch, lead_id=lead.id)
+        from app.services.consent_service import evaluate_lead_consent, resolve_whatsapp_authorization
+        if item.followup_type.startswith("STATUS_EMAIL"):
+            consent_res = evaluate_lead_consent(db, lead, "email")
+        else:
+            consent_res = resolve_whatsapp_authorization(db, lead, message_purpose="MARKETING")
         if not consent_res.allowed:
             crud.mark_followup_skipped(db, item.id, reason=f"consent_suppressed:{consent_res.reason}")
             logger.info(f"[{req_id}] FOLLOWUP_RECOVERY_SKIPPED | schedule_id={schedule_id} | lead_id={lead.id} | reason={consent_res.reason}")

@@ -345,7 +345,7 @@ class OnboardingWorkflow:
 
         def _is_delivered_ev(ev: models.CommunicationEvent) -> bool:
             st = str(getattr(ev, "delivery_status", "") or "").upper()
-            return st in ("DELIVERED", "READ") or getattr(ev, "delivered_at", None) is not None
+            return st in ("DELIVERED", "READ", "RECIPIENT_CONFIRMED_DELIVERY") or ev.delivered_at is not None
 
         def _is_accepted_ev(ev: models.CommunicationEvent) -> bool:
             st = str(getattr(ev, "delivery_status", "") or "").upper()
@@ -590,7 +590,9 @@ class OnboardingWorkflow:
             st = str(item.delivery_status or "").upper()
             if st in ("FAILED", "SUPPRESSED", "OPTED_OUT", "BLOCKED", "SKIPPED"):
                 continue
-            if item.wamid or st in ("SENT", "DELIVERED", "READ", "COMPLETED", "QUEUED", "PROCESSING", "UNCERTAIN_TIMEOUT", "HELD_FOR_QUALITY_ASSESSMENT"):
+            if item.wamid or st in ("SENT", "DELIVERED", "READ", "RECIPIENT_CONFIRMED_DELIVERY",
+                                    "COMPLETED", "PROCESSING", "UNCERTAIN_TIMEOUT",
+                                    "HELD_FOR_QUALITY_ASSESSMENT"):
                 return True
         has_reply, _ = cls.has_incoming_conversation_or_reply(db, lead)
         if getattr(lead, "welcome_whatsapp_sent", False) and not has_reply:
@@ -711,7 +713,7 @@ class OnboardingWorkflow:
           1. Excludes historical leads immediately.
           2. Immediately enqueues internal CRM group notification (Crm Testing).
           3. Schedules welcome email for ingestion_time + 3 minutes (if email & consent valid).
-          4. Does NOT schedule WhatsApp welcome until email succeeds (unless email is missing/inapplicable/blocked by email-only consent).
+          4. Queues the authorized WhatsApp welcome independently by default.
         """
         req_id = request_id or f"onb_{lead.id}"
         if getattr(lead, "historical_import", False):
@@ -728,6 +730,9 @@ class OnboardingWorkflow:
 
         anchor_time = cls.get_ingestion_anchor_time(lead)
 
+        db.flush()
+        db.refresh(lead, with_for_update=True)
+
         # Reconcile any pre-existing communication events / inbound replies before advancing stage
         reconcile_res = cls.reconcile_lead_workflow_state(db, lead, commit=False, request_id=req_id)
 
@@ -739,7 +744,9 @@ class OnboardingWorkflow:
         # 1. Enqueue internal CRM group notification (idempotent in TX)
         from app.services.lead_notification_scheduler import get_lead_notification_scheduler
         notif_sched = get_lead_notification_scheduler()
-        notif_entry = notif_sched.enqueue_notification_in_tx(db, lead, raw_payload or lead.data)
+        notif_entry = None
+        if not lead.notification_sent:
+            notif_entry = notif_sched.enqueue_notification_in_tx(db, lead, raw_payload or lead.data)
 
         target_group = getattr(settings, "CRM_TESTING_GROUP_NAME", getattr(settings, "CRM_NEW_LEAD_GROUP", "Crm Testing"))
         existing_crm_ev = (
@@ -764,6 +771,7 @@ class OnboardingWorkflow:
                 message_version="2.0",
                 priority=5,
                 queue_lane="CRM_INTERNAL_BAILEYS",
+                commit=False,
             )
 
         if not getattr(lead, "notification_sent", False):
@@ -776,6 +784,8 @@ class OnboardingWorkflow:
                 delivery_status="QUEUED",
                 request_id=req_id,
             )
+
+        db.commit()
 
         email_scheduled = False
         email_entry = None
@@ -830,7 +840,11 @@ class OnboardingWorkflow:
                         )
                 else:
                     from app.services.email_pacing_scheduler import get_email_pacing_scheduler
-                    email_entry = get_email_pacing_scheduler().enqueue_lead(lead.id, req_id)
+                    try:
+                        email_entry = get_email_pacing_scheduler().enqueue_lead(lead.id, req_id)
+                    except Exception:
+                        logger.exception("[%s] WELCOME_EMAIL_ENQUEUE_FAILED | lead_id=%s", req_id, lead.id)
+                        email_skip_reason = "queue_error"
                     if email_entry is not None and not hasattr(email_entry, "_mock_name"):
                         email_scheduled = getattr(email_entry, "status", None) in ("QUEUED", "SCHEDULED", "COMPLETED")
                         if email_scheduled and str(getattr(lead, "email_status", "") or "").upper() in ("", "NOT_CREATED", "SUPPRESSED"):
@@ -852,6 +866,8 @@ class OnboardingWorkflow:
                         email_scheduled = True
         elif not outbound_enabled:
             email_skip_reason = "outbound_automation_disabled"
+
+        db.commit()
 
         # 3. Schedule WhatsApp welcome independently (when INDEPENDENT_CHANNEL_ONBOARDING=True)
         #    or only when email is inapplicable/suppressed in legacy sequential mode.
@@ -882,6 +898,8 @@ class OnboardingWorkflow:
 
         db.commit()
         db.refresh(lead)
+        if email_skip_reason == "queue_error":
+            raise RuntimeError(f"Welcome email queue unavailable for lead {lead.id}")
 
         notif_qid = getattr(notif_entry, "id", None)
         email_sched_at = getattr(email_entry, "scheduled_send_at", None)
@@ -1029,7 +1047,7 @@ class OnboardingWorkflow:
         """
         Schedule the approved Meta template aa_freshlead_welcome_v1 ONLY when:
           - lead is not historical, closed, handed off, or opted out
-          - welcome email has succeeded (or is inapplicable/consent-suppressed)
+          - legacy sequential mode, if enabled, permits dispatch
           - WhatsApp phone & MARKETING consent are valid
           - no duplicate send/queue/wamid exists
         """
@@ -1037,6 +1055,9 @@ class OnboardingWorkflow:
 
         if getattr(lead, "historical_import", False):
             return {"scheduled": False, "reason": "historical_import"}
+
+        db.flush()
+        db.refresh(lead, with_for_update=True)
 
         cls.reconcile_lead_workflow_state(db, lead, commit=False, cancel_blocked_queues=False, request_id=req_id)
 
@@ -1138,6 +1159,17 @@ class OnboardingWorkflow:
                     cls.transition_stage(db, lead, WorkflowStage.COMPLETED, commit=False, channel="whatsapp", delivery_status=lead.whatsapp_status, failure_reason=wa_consent.reason, request_id=req_id)
             return {"scheduled": False, "reason": wa_consent.reason}
 
+        # Evidence synchronization may commit. Reacquire the lock before admission.
+        db.flush()
+        db.refresh(lead, with_for_update=True)
+        if cls._has_existing_whatsapp_send_or_queue(db, lead):
+            return {"scheduled": False, "reason": "already_sent_or_queued"}
+        if not resolve_whatsapp_authorization(db, lead, template_name=wa_tmpl_name).allowed:
+            return {"scheduled": False, "reason": "authorization_changed"}
+        has_reply, reply_reason = cls.has_incoming_conversation_or_reply(db, lead)
+        if has_reply or cls.is_closed_or_handoff(lead):
+            return {"scheduled": False, "reason": reply_reason or "closed_or_handoff"}
+
         # Phone validation
         is_valid_phone, clean_phone, phone_err = validate_phone_number(lead.phone)
         if not is_valid_phone:
@@ -1218,43 +1250,17 @@ class OnboardingWorkflow:
             message_version=wa_msg_ver,
             priority=1,
             queue_lane="CUSTOMER_WHATSAPP_META",
+            scheduled_at=now_utc,
+            commit=False,
         )
-        if ev and not ev.scheduled_at:
-            ev.scheduled_at = now_utc
-
         lead.whatsapp_status = "QUEUED"
-        # Persist the QUEUED CommunicationEvent and lead status BEFORE waking the
-        # background queue worker so it never observes a queue row without its event.
-        db.commit()
-
-        # Enqueue into durable LeadCommunicationQueue (priority=1, task_category="GREETING")
         correlation_id = f"notif_greeting_{lead.id}"
-        from app.services.lead_communication_queue import get_lead_comm_queue_service
-        q_entry = get_lead_comm_queue_service().enqueue_lead(
-            lead.id,
-            correlation_id,
-            trigger_source=trigger_source,
-            next_eligible_send_at=now_utc,
-            priority=1,
+        q_entry = crud.enqueue_lead_communication(
+            db, lead.id, correlation_id, next_eligible_send_at=now_utc, priority=1, commit=False,
         )
-
-        if q_entry is None:
-            if ev is not None:
-                ev.delivery_status = "QUEUE_ENQUEUE_FAILED"
-                ev.whatsapp_status = "QUEUE_ENQUEUE_FAILED"
-                ev.failure_reason = "lead_comm_queue_enqueue_returned_none"
-            lead.whatsapp_status = "FAILED"
-            db.commit()
-            log_workflow_event(
-                "WELCOME_WHATSAPP_ENQUEUE_FAILED",
-                lead_id=lead.id,
-                workflow_stage=lead.workflow_stage,
-                channel="whatsapp",
-                delivery_status="QUEUE_ENQUEUE_FAILED",
-                failure_reason="lead_comm_queue_enqueue_returned_none",
-                request_id=req_id,
-            )
-            return {"scheduled": False, "reason": "queue_enqueue_returned_none"}
+        if q_entry.status != "PENDING":
+            db.rollback()
+            return {"scheduled": False, "reason": "queue_not_pending"}
 
         if advance_stage:
             cls.transition_stage(
@@ -1269,6 +1275,9 @@ class OnboardingWorkflow:
             )
 
         db.commit()
+
+        from app.services.lead_communication_queue import get_lead_comm_queue_service
+        get_lead_comm_queue_service().wake()
 
         q_id = getattr(q_entry, "id", None)
         logger.info(
@@ -1343,8 +1352,9 @@ class OnboardingWorkflow:
         wamid: Optional[str] = None,
         followups_scheduled: int = 0,
         request_id: Optional[str] = None,
+        delivery_status: str = "DELIVERED",
     ) -> str:
-        """Advance workflow stage when Meta confirms delivery and follow-ups start."""
+        """Advance workflow stage after confirmed welcome delivery."""
         has_active_fu = followups_scheduled > 0 or (
             db.query(models.LeadFollowupSchedule)
             .filter(
@@ -1362,8 +1372,8 @@ class OnboardingWorkflow:
             commit=False,
             channel="whatsapp",
             provider_message_id=wamid,
-            provider_acceptance_status="delivered",
-            delivery_status="DELIVERED",
+            provider_acceptance_status="delivered" if delivery_status == "DELIVERED" else None,
+            delivery_status=delivery_status,
             clear_error=True,
             request_id=request_id,
         )

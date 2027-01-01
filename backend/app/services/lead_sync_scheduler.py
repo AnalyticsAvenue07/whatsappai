@@ -801,6 +801,7 @@ class LeadSyncScheduler:
         # Process each discovered eligible lead
         new_count = 0
         imported_historical_count = 0
+        processing_failed = False
         for lead in leads:
             try:
                 is_new = await self._process_lead(lead, is_historical_mode=is_historical_mode)
@@ -809,6 +810,7 @@ class LeadSyncScheduler:
                     if is_historical_mode:
                         imported_historical_count += 1
             except Exception:
+                processing_failed = True
                 logger.error(
                     f"LEAD_PROCESS_ERROR | lead_id={lead.lead_id}\n"
                     + traceback.format_exc()
@@ -818,6 +820,14 @@ class LeadSyncScheduler:
         self._sync_health["new_leads_found"] += new_count
         if last_lead_id:
             self._sync_health["last_processed_lead"] = last_lead_id
+
+        if processing_failed:
+            # Re-read this page on the next poll. Successful rows are already idempotent.
+            _persist_sync_state(
+                mark_success=False, cursor_to_save=None,
+                error_text="One or more lead imports failed", had_error=True,
+            )
+            return
 
         if not scan_complete:
             # Incomplete scan (budget exhausted, partial error, or repeated page):
@@ -1037,6 +1047,22 @@ class LeadSyncScheduler:
                             db.commit()
                     logger.debug(
                         f"LEAD_SYNC_SKIPPED_NO_CHANGES | lead_id={lead.lead_id}"
+                    )
+
+                if (
+                    not is_historical_mode
+                    and not existing_lead.historical_import
+                    and not existing_lead.notification_sent
+                    and str(existing_lead.status or "").strip().lower() in ("", "fresh", "fresh lead", "new", "new lead")
+                    and not db.query(models.LeadGroupNotificationQueue.id).filter_by(
+                        lead_id=existing_lead.id, fresh_lead_only=True,
+                    ).first()
+                ):
+                    # The lead row can survive a restart before any lane was queued.
+                    from app.services.onboarding_workflow import OnboardingWorkflow
+                    OnboardingWorkflow.start_lead_onboarding(
+                        db, existing_lead, raw_payload=existing_lead.data,
+                        trigger_source="telecrm_sync_resume",
                     )
 
                 # CANONICAL OUTREACH AUDIT & RECONCILIATION FOR EXISTING LEADS:
@@ -1331,14 +1357,6 @@ class LeadSyncScheduler:
                 db.commit()
                 db.refresh(new_lead)
 
-                # Prepare self-service consent capture link (crud.create_lead already persisted explicit TeleCRM consent)
-                if not getattr(new_lead, "historical_import", False):
-                    from app.services.consent_service import ConsentService
-                    try:
-                        ConsentService.create_consent_capture_link(db, new_lead.id)
-                    except Exception as link_err:
-                        logger.warning(f"[{request_id}] CONSENT_LINK_CREATE_WARN | lead_id={new_lead.id} | err={link_err}")
-
                 logger.info(
                     f"[{request_id}] NEW_LEAD_IMPORTED | external_id={lead.lead_id} | db_id={new_lead.id} | "
                     f"source_normalized={getattr(new_lead, 'source_normalized', None) or 'UNKNOWN'} | "
@@ -1364,18 +1382,9 @@ class LeadSyncScheduler:
                     enqueue_whatsapp_if_email_inapplicable=True,
                 )
 
-                # Immediately attempt internal CRM group notification when queued in LeadGroupNotificationQueue
-                if onb_res.get("notification_queue_id") is not None:
-                    try:
-                        from app.services.lead_notification_scheduler import get_lead_notification_scheduler
-                        await get_lead_notification_scheduler().dispatch_for_lead_now(new_lead.id)
-                    except Exception as notif_dispatch_err:
-                        logger.warning(f"[{request_id}] LEAD_GROUP_NOTIF_IMMEDIATE_WARN | lead_id={new_lead.id} | error={notif_dispatch_err}")
-
                 # Automatic TeleCRM detail + action-history recovery for newly imported live leads
-                # whose WhatsApp authorization was missing from /lead/search. Runs AFTER CRM group
-                # notification and welcome email scheduling so any TeleCRM API failure can NEVER
-                # interrupt CRM notifications or SMTP welcome email dispatch.
+                # whose WhatsApp authorization was missing from /lead/search. The CRM
+                # and email jobs are already durable and can run while this lookup waits.
                 if (
                     getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False)
                     and not getattr(new_lead, "historical_import", False)
@@ -1412,10 +1421,20 @@ class LeadSyncScheduler:
                                     f"external_id={new_lead.lead_id} | actions_fetched={rec_res.get('actions_fetched', 0)}"
                                 )
                     except Exception as telecrm_rec_err:
+                        db.rollback()
                         logger.warning(
                             f"[{request_id}] NEW_LEAD_TELECRM_RECOVERY_WARN | lead_id={new_lead.id} | "
                             f"error={telecrm_rec_err} | crm_and_email_unaffected=True"
                         )
+
+                # Give the internal notification lane its immediate attempt after
+                # customer jobs have been persisted. The worker still owns retries.
+                if onb_res.get("notification_queue_id") is not None:
+                    try:
+                        from app.services.lead_notification_scheduler import get_lead_notification_scheduler
+                        await get_lead_notification_scheduler().dispatch_for_lead_now(new_lead.id)
+                    except Exception:
+                        logger.exception("[%s] LEAD_GROUP_NOTIF_IMMEDIATE_FAILED", request_id)
 
                 # Ensure missing phone is explicitly marked SKIPPED (never left silently stuck)
                 if (
@@ -1523,7 +1542,7 @@ class LeadSyncScheduler:
                 st_up = str(getattr(row, "whatsapp_status", "") or "").upper()
                 if st_up in (
                     "SENT", "DELIVERED", "READ", "HELD_FOR_QUALITY_ASSESSMENT",
-                    "QUEUED", "PROCESSING", "UNCERTAIN_TIMEOUT", "OPTED_OUT",
+                    "PROCESSING", "UNCERTAIN_TIMEOUT", "OPTED_OUT",
                 ):
                     continue
                 if OnboardingWorkflow.is_closed_or_handoff(row):

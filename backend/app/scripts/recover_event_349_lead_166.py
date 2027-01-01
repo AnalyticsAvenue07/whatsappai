@@ -72,6 +72,7 @@ _STATUS_RANK = {
     "ACCEPTED": 1,
     "HELD_FOR_QUALITY_ASSESSMENT": 1,
     "SENT": 2,
+    "RECIPIENT_CONFIRMED_DELIVERY": 3,
     "DELIVERED": 3,
     "READ": 4,
 }
@@ -221,7 +222,7 @@ def recover_event(
                 lead.welcome_whatsapp_sent = True
         if curr_lead_rank < target_rank or (
             curr_lead_rank == target_rank and curr_lead_status != delivery_status.upper()
-            and curr_lead_status not in ("HELD_FOR_QUALITY_ASSESSMENT", "SENT", "DELIVERED", "READ")
+            and curr_lead_status not in ("HELD_FOR_QUALITY_ASSESSMENT", "SENT", "DELIVERED", "READ", "RECIPIENT_CONFIRMED_DELIVERY")
         ):
             result["actions"].append(
                 f"lead[{lead_id}].whatsapp_status {curr_lead_status}->{delivery_status}"

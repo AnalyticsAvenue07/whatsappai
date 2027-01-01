@@ -706,7 +706,7 @@ async def test_pg_rollback_after_meta_accept_prevents_duplicate_resend(pg_legacy
     # Reconcile subsequent Meta webhooks (`sent` -> `delivered` -> duplicate `delivered` -> `read`)
     now_ts = int(datetime.now(tz=timezone.utc).timestamp())
     with patch("app.database.SessionLocal", TestingSession), \
-         patch("app.services.followup_scheduler.FollowupScheduler.schedule_initial_followups", return_value=[]):
+         patch("app.services.followup_scheduler.FollowupScheduler.schedule_initial_followups", return_value=0):
         _dispatch_status_update(
             {"id": _WAMID_166, "status": "sent", "timestamp": str(now_ts), "recipient_id": "919025279547"},
             "pg_wh_sent",

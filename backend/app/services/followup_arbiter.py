@@ -112,7 +112,6 @@ class FollowupArbiter:
             )
 
         is_email_followup = followup_type.startswith("STATUS_EMAIL")
-        consent_channel = "email" if is_email_followup else "whatsapp"
 
         if is_email_followup:
             if not lead.email or not str(lead.email).strip():
@@ -148,8 +147,11 @@ class FollowupArbiter:
             )
 
         # ── 3b. Centralized Channel-Specific Marketing Consent Check ──────────
-        from app.services.consent_service import evaluate_lead_consent
-        consent_res = evaluate_lead_consent(db, lead, consent_channel, lead_id=lead.id)
+        from app.services.consent_service import evaluate_lead_consent, resolve_whatsapp_authorization
+        if is_email_followup:
+            consent_res = evaluate_lead_consent(db, lead, "email")
+        else:
+            consent_res = resolve_whatsapp_authorization(db, lead, message_purpose="MARKETING")
         if not consent_res.allowed:
             dec_status = "CANCEL" if consent_res.status in ("OPTED_OUT", "DENIED") else "SUPPRESS"
             return ArbiterDecision(
