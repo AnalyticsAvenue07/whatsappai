@@ -332,9 +332,12 @@ async def test_marketing_welcome_blocks_enquiry_only_auth_while_utility_ack_allo
             assert utility_eval.allowed is True
             assert utility_eval.status == "ENQUIRY_RESPONSE_AUTHORIZED"
 
-            # Welcome email still offers continuation link since aa_freshlead_welcome_v1 is blocked
-            _, _, html_u = render_welcome_email_content(lead.name, lead.email, "Website", lead_id=lead.id)
-            assert "https://184-193-154-249.sslip.io/api/consent/" in html_u
+            # Welcome email omits the permission-confirmation button while keeping wa.me continuation
+            _, plain_u, html_u = render_welcome_email_content(lead.name, lead.email, "Website", lead_id=lead.id)
+            assert "/api/consent/" not in html_u
+            assert "/api/consent/" not in plain_u
+            assert "Confirm Preferences" not in html_u
+            assert "Confirm communication preferences" not in plain_u
             assert "https://wa.me/917550279838" in html_u
     finally:
         db.close()

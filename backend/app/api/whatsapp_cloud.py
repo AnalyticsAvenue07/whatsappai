@@ -916,6 +916,7 @@ def _dispatch_status_update(
             status_rank = {
                 "QUEUED": 0,
                 "PENDING": 0,
+                "PROCESSING": 0,
                 "SCHEDULED": 0,
                 "RETRY_QUEUED": 0,
                 "UNCERTAIN_TIMEOUT": 0,

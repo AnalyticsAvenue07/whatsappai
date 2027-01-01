@@ -977,7 +977,7 @@ def claim_communication_event_for_send(
     if not event:
         return False, None, "event_not_found"
 
-    if event.delivery_status in ("SENT", "DELIVERED", "READ"):
+    if event.delivery_status in ("SENT", "DELIVERED", "READ", "HELD_FOR_QUALITY_ASSESSMENT"):
         logger.warning(
             f"[{worker_id}] DUPLICATE_SEND_BLOCKED | event_id={event_id} | "
             f"lead_id={event.lead_id} | status={event.delivery_status} | reason=already_sent_or_delivered"
@@ -1730,12 +1730,13 @@ def check_and_set_idempotency_key(db: Session, key: str) -> bool:
 def has_sent_email(db: Session, lead_id: int, campaign_type: str = "welcome", template_version: str = "2.0") -> bool:
     """Check if an email send record exists in SentEmail table."""
     try:
-        exists = db.query(models.SentEmail).filter(
-            models.SentEmail.lead_id == lead_id,
-            models.SentEmail.campaign_type == campaign_type,
-            models.SentEmail.template_version == template_version
-        ).first()
-        return exists is not None
+        with db.begin_nested():
+            exists = db.query(models.SentEmail).filter(
+                models.SentEmail.lead_id == lead_id,
+                models.SentEmail.campaign_type == campaign_type,
+                models.SentEmail.template_version == template_version
+            ).first()
+            return exists is not None
     except Exception:
         return False
 
@@ -1766,11 +1767,12 @@ def record_sent_email(db: Session, lead_id: int, campaign_type: str = "welcome",
 def get_sent_email(db: Session, lead_id: int, campaign_type: str = "welcome", template_version: str = "2.0") -> Optional[models.SentEmail]:
     """Get the SentEmail record for a lead and campaign if it exists."""
     try:
-        return db.query(models.SentEmail).filter(
-            models.SentEmail.lead_id == lead_id,
-            models.SentEmail.campaign_type == campaign_type,
-            models.SentEmail.template_version == template_version
-        ).first()
+        with db.begin_nested():
+            return db.query(models.SentEmail).filter(
+                models.SentEmail.lead_id == lead_id,
+                models.SentEmail.campaign_type == campaign_type,
+                models.SentEmail.template_version == template_version
+            ).first()
     except Exception:
         return None
 

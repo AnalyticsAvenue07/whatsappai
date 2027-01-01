@@ -1216,6 +1216,10 @@ class LeadCommunicationQueueService:
                         return False
 
                     wa_client = get_whatsapp_client()
+                    accepted_by_meta = False
+                    accepted_wamid: Optional[str] = None
+                    accepted_prov_status: Optional[str] = None
+                    accepted_effective_status: Optional[str] = None
                     try:
                         import inspect
                         logger.info(
@@ -1276,6 +1280,10 @@ class LeadCommunicationQueueService:
                         from app.utils.comm_utils import resolve_meta_delivery_status
                         effective_status = resolve_meta_delivery_status(prov_status)
                         is_held = effective_status == "HELD_FOR_QUALITY_ASSESSMENT"
+                        accepted_by_meta = True
+                        accepted_wamid = wamid
+                        accepted_prov_status = prov_status
+                        accepted_effective_status = effective_status
                         logger.info(
                             f"WA_PROVIDER_RESPONSE | lead_id={lead_id} | correlation_id={correlation_id} | "
                             f"event_id={dispatch_payload.event_id} | provider_status={prov_status} | "
@@ -1369,6 +1377,10 @@ class LeadCommunicationQueueService:
                                     f"wamid={wamid} | template={tmpl_name} | length={len(rendered_greeting)}"
                                 )
                             except Exception as conv_err:
+                                try:
+                                    db.rollback()
+                                except Exception:
+                                    pass
                                 logger.warning(
                                     f"GREETING_CONVERSATION_SAVE_WARN | lead_id={lead_id} | "
                                     f"wamid={wamid} | error={conv_err}"
@@ -1455,6 +1467,61 @@ class LeadCommunicationQueueService:
                             cooldown_hours=0,
                         )
                     except Exception as send_err:
+                        # CRITICAL: Always rollback a failed/aborted SQLAlchemy transaction before
+                        # performing ANY subsequent queries or updates on `db`, preventing
+                        # PendingRollbackError / psycopg2.errors.InFailedSqlTransaction.
+                        try:
+                            db.rollback()
+                        except Exception as rb_err:
+                            logger.warning(
+                                f"GREETING_TX_ROLLBACK_WARN | lead_id={lead_id} | "
+                                f"correlation_id={correlation_id} | error={rb_err}"
+                            )
+
+                        # CRITICAL: If Meta ALREADY accepted the message (e.g., DB persistence failed
+                        # during db.commit()), NEVER treat it as a send failure or re-queue for resend!
+                        if accepted_by_meta:
+                            persist_note = (
+                                f"meta_accepted_db_persist_failed:"
+                                f"wamid={accepted_wamid or 'none'}:"
+                                f"provider_status={accepted_prov_status or 'accepted'}:"
+                                f"delivery_status={accepted_effective_status or 'SENT'}:"
+                                f"error={send_err}"
+                            )
+                            logger.critical(
+                                f"META_ACCEPTED_DB_PERSIST_FAILED | lead_id={lead_id} | "
+                                f"correlation_id={correlation_id} | event_id={dispatch_payload.event_id} | "
+                                f"wamid={accepted_wamid or 'none'} | provider_status={accepted_prov_status} | "
+                                f"delivery_status={accepted_effective_status} | error={send_err}",
+                                exc_info=True,
+                            )
+                            try:
+                                # Mark queue item COMPLETED (with diagnostic error) so worker NEVER resends
+                                crud.update_communication_queue_status(
+                                    db,
+                                    item.id,
+                                    status="COMPLETED",
+                                    error=persist_note[:2000],
+                                )
+                            except Exception as q_upd_err:
+                                try:
+                                    db.rollback()
+                                except Exception:
+                                    pass
+                                logger.error(
+                                    f"META_ACCEPTED_QUEUE_FINALIZE_ERR | lead_id={lead_id} | "
+                                    f"queue_id={item.id} | wamid={accepted_wamid} | error={q_upd_err}"
+                                )
+                            try:
+                                DBLockManager.release_job_lock(db, lock_key)
+                            except Exception:
+                                try:
+                                    db.rollback()
+                                except Exception:
+                                    pass
+                            # Return True so queue does NOT retry a message Meta already accepted
+                            return True
+
                         import httpx
                         err_name = type(send_err).__name__.lower()
                         err_text = str(send_err).lower()
@@ -1470,12 +1537,18 @@ class LeadCommunicationQueueService:
                             if fresh_t:
                                 fresh_t.status = "UNCERTAIN_TIMEOUT"
                                 fresh_t.last_error = str(send_err)
-                            db_lead.whatsapp_status = "UNCERTAIN_TIMEOUT"
-                            db_lead.workflow_last_error = str(send_err)
-                            if comm_ev:
-                                comm_ev.delivery_status = "UNCERTAIN_TIMEOUT"
-                                comm_ev.whatsapp_status = "UNCERTAIN_TIMEOUT"
-                                comm_ev.failure_reason = str(send_err)
+                            fresh_lead = db.query(models.Lead).filter(models.Lead.id == lead_id).first()
+                            if fresh_lead:
+                                fresh_lead.whatsapp_status = "UNCERTAIN_TIMEOUT"
+                                fresh_lead.workflow_last_error = str(send_err)
+                            if dispatch_payload.event_id is not None:
+                                fresh_ev = db.query(models.CommunicationEvent).filter(
+                                    models.CommunicationEvent.id == dispatch_payload.event_id
+                                ).first()
+                                if fresh_ev:
+                                    fresh_ev.delivery_status = "UNCERTAIN_TIMEOUT"
+                                    fresh_ev.whatsapp_status = "UNCERTAIN_TIMEOUT"
+                                    fresh_ev.failure_reason = str(send_err)
                             db.commit()
                             logger.warning(
                                 f"GREETING_AMBIGUOUS_TIMEOUT_RECONCILIATION_REQUIRED | lead_id={lead_id} | "
@@ -1483,8 +1556,9 @@ class LeadCommunicationQueueService:
                             )
                             DBLockManager.release_job_lock(db, lock_key)
                             return False
+                        fresh_lead = db.query(models.Lead).filter(models.Lead.id == lead_id).first() or db_lead
                         return self._handle_greeting_failure(
-                            db, db_lead, item, lock_key,
+                            db, fresh_lead, item, lock_key,
                             error_msg=str(send_err),
                             correlation_id=correlation_id,
                             is_permanent=False,
@@ -1569,6 +1643,19 @@ class LeadCommunicationQueueService:
                     )
                     DBLockManager.release_job_lock(db, lock_key)
                     return False
+            except Exception as outer_rb_err:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                logger.error(
+                    f"QUEUE_FAILURE_HANDLER_ERROR | lead_id={lead_id} | queue_id={item.id} | error={outer_rb_err}"
+                )
+                try:
+                    DBLockManager.release_job_lock(db, lock_key)
+                except Exception:
+                    pass
+                return False
             finally:
                 db.close()
 

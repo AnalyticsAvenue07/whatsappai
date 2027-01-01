@@ -46,7 +46,7 @@ MIGRATION_STATEMENTS = [
         recipient       VARCHAR(255),
         subject         VARCHAR(500),
         message         TEXT,
-        delivery_status VARCHAR(20)  NOT NULL DEFAULT 'sent',
+        delivery_status VARCHAR(64)  NOT NULL DEFAULT 'sent',
         created_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW()
     );
     """,

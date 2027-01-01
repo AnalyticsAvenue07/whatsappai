@@ -83,14 +83,15 @@ try:
     is_valid, schema_details = verify_live_schema(engine)
     if not is_valid:
         logger.critical(
-            f"CRITICAL_SCHEMA_MISMATCH | component=communication_events | "
-            f"column=message_version | details={schema_details}"
+            f"CRITICAL_SCHEMA_MISMATCH | details={schema_details}"
         )
         raise RuntimeError(
-            f"Database schema mismatch: communication_events.message_version must be >= 255. "
-            f"Actual details: {schema_details}"
+            f"Database schema mismatch detected during startup verification: {schema_details}"
         )
-    logger.info("LIVE_DATABASE_SCHEMA_VERIFIED | communication_events.message_version is compliant (>= 255)")
+    logger.info(
+        "LIVE_DATABASE_SCHEMA_VERIFIED | "
+        "communication_events.message_version>=255 and status columns>=64 compliant"
+    )
 except Exception as e:
     logger.critical(f"FATAL_DATABASE_INITIALIZATION_ERROR | error={e}", exc_info=True)
     raise

@@ -14,38 +14,124 @@ from sqlalchemy.engine import Engine
 logger = logging.getLogger(__name__)
 
 
+# Minimum VARCHAR widths for critical columns across production PostgreSQL schemas.
+# (table_name, column_name, min_length, required_for_readiness)
+VARCHAR_MIN_LENGTH_REQUIREMENTS = [
+    # Communication events (including Meta status values such as HELD_FOR_QUALITY_ASSESSMENT = 27 chars)
+    ("communication_events", "message_version", 255, True),
+    ("communication_events", "delivery_status", 64, True),
+    ("communication_events", "whatsapp_status", 64, True),
+    ("communication_events", "provider_status", 64, True),
+    ("communication_events", "email_status", 64, True),
+    # Leads status & workflow columns
+    ("leads", "whatsapp_status", 64, True),
+    ("leads", "email_status", 64, True),
+    ("leads", "workflow_stage", 64, True),
+    ("leads", "conversation_state", 64, False),
+    ("leads", "funnel_stage", 64, False),
+    ("leads", "dialogue_phase", 64, False),
+    ("leads", "status_source", 64, False),
+    # Related workflow, queue, and campaign status columns
+    ("lead_communication_queue", "status", 64, False),
+    ("lead_communication_queue", "greeting_state", 64, False),
+    ("email_pacing_queue", "status", 64, False),
+    ("lead_group_notification_queue", "status", 64, False),
+    ("lead_followup_schedule", "status", 64, False),
+    ("lead_email_followups", "status", 64, False),
+    ("historical_campaign_events", "status", 64, False),
+    ("historical_campaign_events", "consent_status", 64, False),
+    ("historical_campaign_runs", "status", 64, False),
+    ("message_lifecycles", "status", 64, False),
+    ("inbound_final_answer_events", "answer_status", 64, False),
+    ("telecrm_sync_state", "lock_state", 64, False),
+]
+
+
+def _get_column_info(conn, table_name: str, column_name: str):
+    """Fetch (data_type, character_maximum_length) from the active PostgreSQL schema."""
+    return conn.execute(
+        text("""
+            SELECT data_type, character_maximum_length
+            FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = :table_name
+              AND column_name = :column_name;
+        """),
+        {"table_name": table_name, "column_name": column_name},
+    ).fetchone()
+
+
+def _table_exists(conn, table_name: str) -> bool:
+    """Return True if the table exists in the active PostgreSQL schema."""
+    row = conn.execute(
+        text("""
+            SELECT 1
+            FROM information_schema.tables
+            WHERE table_schema = current_schema()
+              AND table_name = :table_name;
+        """),
+        {"table_name": table_name},
+    ).fetchone()
+    return row is not None
+
+
+def _ensure_varchar_min_length(
+    conn,
+    table_name: str,
+    column_name: str,
+    min_length: int,
+) -> bool:
+    """
+    Idempotently widen a VARCHAR column to at least `min_length` in PostgreSQL.
+    Never shrinks existing columns and never raises if an optional table doesn't exist yet.
+    Returns True if an ALTER TABLE was executed.
+    """
+    if not _table_exists(conn, table_name):
+        return False
+
+    row = _get_column_info(conn, table_name, column_name)
+    if row is None:
+        return False
+
+    data_type, char_len = row[0], row[1]
+    if data_type == "character varying" and char_len is not None and char_len < min_length:
+        logger.warning(
+            f"MIGRATION_REQUIRED | table={table_name} | column={column_name} | "
+            f"current_length={char_len} -> target=VARCHAR({min_length})"
+        )
+        conn.execute(
+            text(
+                f'ALTER TABLE "{table_name}" '
+                f'ALTER COLUMN "{column_name}" TYPE VARCHAR({int(min_length)});'
+            )
+        )
+        conn.commit()
+        logger.info(
+            f"MIGRATION_SUCCESS | table={table_name} | column={column_name} "
+            f"altered to VARCHAR({min_length})"
+        )
+        return True
+    return False
+
+
 def apply_migrations(engine: Engine) -> None:
     """
     Executes idempotent schema migrations against the live database.
     Safe to run repeatedly on every application startup.
     """
+    if engine.dialect.name != "postgresql":
+        logger.info(f"Skipping PostgreSQL schema migration for dialect={engine.dialect.name}")
+        return
+
     logger.info("Starting database schema migration check...")
     try:
         with engine.connect() as conn:
-            # 1. Ensure communication_events.message_version is VARCHAR(255)
-            # Check current column definition
-            check_res = conn.execute(text("""
-                SELECT data_type, character_maximum_length 
-                FROM information_schema.columns 
-                WHERE table_name = 'communication_events' 
-                  AND column_name = 'message_version';
-            """)).fetchone()
+            # 1. Ensure communication_events.message_version exists and is VARCHAR(255)
+            check_res = _get_column_info(conn, "communication_events", "message_version")
 
             if check_res is not None:
-                data_type, char_len = check_res[0], check_res[1]
-                if data_type == 'character varying' and (char_len is not None and char_len < 255):
-                    logger.warning(
-                        f"MIGRATION_REQUIRED | table=communication_events | column=message_version | "
-                        f"current_length={char_len} -> target=VARCHAR(255)"
-                    )
-                    conn.execute(text("""
-                        ALTER TABLE communication_events 
-                        ALTER COLUMN message_version TYPE VARCHAR(255);
-                    """))
-                    conn.commit()
-                    logger.info("MIGRATION_SUCCESS | table=communication_events | column=message_version altered to VARCHAR(255)")
-            else:
-                # Table might exist without the column or table created by create_all
+                _ensure_varchar_min_length(conn, "communication_events", "message_version", 255)
+            elif _table_exists(conn, "communication_events"):
                 conn.execute(text("""
                     ALTER TABLE communication_events 
                     ADD COLUMN IF NOT EXISTS message_version VARCHAR(255);
@@ -56,8 +142,8 @@ def apply_migrations(engine: Engine) -> None:
             conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS priority INTEGER DEFAULT 3;"))
             conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS template_params JSON;"))
             conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS scheduled_at TIMESTAMPTZ;"))
-            conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS email_status VARCHAR(50);"))
-            conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS whatsapp_status VARCHAR(50);"))
+            conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS email_status VARCHAR(64);"))
+            conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS whatsapp_status VARCHAR(64);"))
             conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS retry_count INTEGER DEFAULT 0;"))
             conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS suppression_reason TEXT;"))
             conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS wamid VARCHAR(255);"))
@@ -65,7 +151,7 @@ def apply_migrations(engine: Engine) -> None:
             conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS sent_at TIMESTAMPTZ;"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_communication_events_wamid ON communication_events(wamid);"))
             # Provider delivery state and error capture columns
-            conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS provider_status VARCHAR(50);"))
+            conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS provider_status VARCHAR(64);"))
             conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS provider_error_code INTEGER;"))
             conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS provider_error_title VARCHAR(255);"))
             conn.execute(text("ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS provider_error_message TEXT;"))
@@ -82,12 +168,13 @@ def apply_migrations(engine: Engine) -> None:
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_communication_events_queue_lane ON communication_events(queue_lane);"))
             
             # Leads table columns
-            conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS conversation_state VARCHAR(50) DEFAULT 'NEW';"))
-            conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS funnel_stage VARCHAR(50) DEFAULT 'DISCOVERY';"))
-            conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS dialogue_phase VARCHAR(50);"))
+            conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS conversation_state VARCHAR(64) DEFAULT 'NEW';"))
+            conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS funnel_stage VARCHAR(64) DEFAULT 'DISCOVERY';"))
+            conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS dialogue_phase VARCHAR(64);"))
             conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS is_duplicate BOOLEAN DEFAULT FALSE;"))
             conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS canonical_lead_id INTEGER;"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_leads_canonical_lead_id ON leads(canonical_lead_id);"))
+            conn.commit()
             
             # Backfill historical leads with dialogue_phase from legacy conversation_state
             try:
@@ -100,6 +187,7 @@ def apply_migrations(engine: Engine) -> None:
                 """))
                 conn.commit()
             except Exception as bf_err:
+                conn.rollback()
                 logger.warning(f"Backfill legacy dialogue_phase skipped or already applied: {bf_err}")
 
             conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS handoff_active BOOLEAN DEFAULT FALSE;"))
@@ -111,10 +199,10 @@ def apply_migrations(engine: Engine) -> None:
             conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS conversation_started_notified_at TIMESTAMPTZ;"))
             conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS historical_import BOOLEAN DEFAULT FALSE;"))
             conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS communication_pending BOOLEAN DEFAULT TRUE;"))
-            conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS email_status VARCHAR(50) DEFAULT 'NOT_CREATED';"))
-            conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS whatsapp_status VARCHAR(50) DEFAULT 'NOT_CREATED';"))
+            conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS email_status VARCHAR(64) DEFAULT 'NOT_CREATED';"))
+            conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS whatsapp_status VARCHAR(64) DEFAULT 'NOT_CREATED';"))
             conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS status_updated_at TIMESTAMPTZ;"))
-            conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS status_source VARCHAR(50) DEFAULT 'telecrm';"))
+            conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS status_source VARCHAR(64) DEFAULT 'telecrm';"))
             conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS last_synced_at TIMESTAMPTZ;"))
             conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS status_version INTEGER DEFAULT 0;"))
             conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS last_status_email_sent VARCHAR(100);"))
@@ -163,7 +251,7 @@ def apply_migrations(engine: Engine) -> None:
             conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS greeting_delivered_at TIMESTAMPTZ;"))
             conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS first_seen_at TIMESTAMPTZ;"))
             conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;"))
-            conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS workflow_stage VARCHAR(50) DEFAULT 'CRM_RECEIVED';"))
+            conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS workflow_stage VARCHAR(64) DEFAULT 'CRM_RECEIVED';"))
             conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS workflow_stage_updated_at TIMESTAMPTZ;"))
             conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS workflow_last_error TEXT;"))
             conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS workflow_next_retry_at TIMESTAMPTZ;"))
@@ -179,7 +267,7 @@ def apply_migrations(engine: Engine) -> None:
                     lead_id         INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
                     followup_type   VARCHAR(50) NOT NULL,
                     scheduled_at    TIMESTAMPTZ NOT NULL,
-                    status          VARCHAR(30) NOT NULL DEFAULT 'PENDING',
+                    status          VARCHAR(64) NOT NULL DEFAULT 'PENDING',
                     idempotency_key VARCHAR(255) UNIQUE NOT NULL,
                     template_key    VARCHAR(100),
                     sent_at         TIMESTAMPTZ,
@@ -222,13 +310,26 @@ def apply_migrations(engine: Engine) -> None:
 
             # Fresh-lead reconciliation keyset pagination cursor
             # Stores the last Lead.id processed; 0 = start from beginning.
-            conn.execute(text(
-                "ALTER TABLE telecrm_sync_state "
-                "ADD COLUMN IF NOT EXISTS fresh_lead_reconcile_last_id INTEGER DEFAULT 0;"
-            ))
+            conn.commit()
+            try:
+                if _table_exists(conn, "telecrm_sync_state"):
+                    conn.execute(text(
+                        "ALTER TABLE telecrm_sync_state "
+                        "ADD COLUMN IF NOT EXISTS fresh_lead_reconcile_last_id INTEGER DEFAULT 0;"
+                    ))
+                    conn.commit()
+            except Exception as sync_col_err:
+                conn.rollback()
+                logger.warning(f"telecrm_sync_state column migration skipped: {sync_col_err}")
 
             # Job locks table expiry column
-            conn.execute(text("ALTER TABLE job_locks ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;"))
+            try:
+                if _table_exists(conn, "job_locks"):
+                    conn.execute(text("ALTER TABLE job_locks ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;"))
+                    conn.commit()
+            except Exception as jl_col_err:
+                conn.rollback()
+                logger.warning(f"job_locks column migration skipped: {jl_col_err}")
 
             # Historical TeleCRM Outreach Campaign tables
             conn.execute(text("""
@@ -281,7 +382,7 @@ def apply_migrations(engine: Engine) -> None:
                 CREATE TABLE IF NOT EXISTS historical_campaign_runs (
                     id SERIAL PRIMARY KEY,
                     campaign_id VARCHAR(128) UNIQUE NOT NULL,
-                    status VARCHAR(30) NOT NULL DEFAULT 'PAUSED',
+                    status VARCHAR(64) NOT NULL DEFAULT 'PAUSED',
                     window_start_utc TIMESTAMPTZ NOT NULL,
                     window_end_utc TIMESTAMPTZ NOT NULL,
                     started_at TIMESTAMPTZ,
@@ -327,14 +428,14 @@ def apply_migrations(engine: Engine) -> None:
                     idempotency_key VARCHAR(255) UNIQUE NOT NULL,
                     recipient_masked VARCHAR(255),
                     recipient_hash VARCHAR(64),
-                    status VARCHAR(30) NOT NULL DEFAULT 'PENDING',
+                    status VARCHAR(64) NOT NULL DEFAULT 'PENDING',
                     attempt_number INTEGER NOT NULL DEFAULT 0,
                     max_attempts INTEGER NOT NULL DEFAULT 3,
                     provider_message_id VARCHAR(255),
                     provider_response_status VARCHAR(100),
                     error_reason TEXT,
                     suppression_reason TEXT,
-                    consent_status VARCHAR(50),
+                    consent_status VARCHAR(64),
                     consent_evidence_ref VARCHAR(500),
                     communication_event_id INTEGER REFERENCES communication_events(id) ON DELETE SET NULL,
                     worker_id VARCHAR(100),
@@ -358,21 +459,36 @@ def apply_migrations(engine: Engine) -> None:
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_hist_campaign_events_next_retry_at ON historical_campaign_events(next_retry_at);"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_hist_campaign_events_sent_at ON historical_campaign_events(sent_at);"))
 
+            conn.commit()
+
+            # 3. Idempotently widen all insufficient status/workflow/version VARCHAR columns
+            widened = []
+            for tbl, col, min_len, _required in VARCHAR_MIN_LENGTH_REQUIREMENTS:
+                if _ensure_varchar_min_length(conn, tbl, col, min_len):
+                    widened.append(f"{tbl}.{col}->VARCHAR({min_len})")
+            if widened:
+                logger.info(f"STATUS_COLUMNS_WIDENED | count={len(widened)} | columns={widened}")
+
             # Composite durable queue indexes for fast priority-ordered fresh-lead pickup (non-destructive)
             try:
-                conn.execute(text(
-                    "CREATE INDEX IF NOT EXISTS ix_comm_queue_status_priority_eligible "
-                    "ON lead_communication_queue(status, priority, next_eligible_send_at);"
-                ))
-                conn.execute(text(
-                    "CREATE INDEX IF NOT EXISTS ix_email_pacing_status_scheduled "
-                    "ON email_pacing_queue(status, scheduled_send_at);"
-                ))
-                conn.execute(text(
-                    "CREATE INDEX IF NOT EXISTS ix_group_notif_status_created "
-                    "ON lead_group_notification_queue(status, created_at);"
-                ))
+                if _table_exists(conn, "lead_communication_queue"):
+                    conn.execute(text(
+                        "CREATE INDEX IF NOT EXISTS ix_comm_queue_status_priority_eligible "
+                        "ON lead_communication_queue(status, priority, next_eligible_send_at);"
+                    ))
+                if _table_exists(conn, "email_pacing_queue"):
+                    conn.execute(text(
+                        "CREATE INDEX IF NOT EXISTS ix_email_pacing_status_scheduled "
+                        "ON email_pacing_queue(status, scheduled_send_at);"
+                    ))
+                if _table_exists(conn, "lead_group_notification_queue"):
+                    conn.execute(text(
+                        "CREATE INDEX IF NOT EXISTS ix_group_notif_status_created "
+                        "ON lead_group_notification_queue(status, created_at);"
+                    ))
+                conn.commit()
             except Exception as idx_err:
+                conn.rollback()
                 logger.warning(f"Optional durable queue composite index creation skipped: {idx_err}")
 
             conn.commit()
@@ -384,8 +500,10 @@ def apply_migrations(engine: Engine) -> None:
 
 def verify_live_schema(engine: Engine) -> Tuple[bool, Dict[str, Any]]:
     """
-    Validates that the live PostgreSQL schema satisfies all minimum production constraints.
-    Specifically verifies that communication_events.message_version >= 255.
+    Validates that the live PostgreSQL schema satisfies all minimum production constraints:
+    - communication_events.message_version >= 255
+    - communication_events.delivery_status / whatsapp_status / provider_status / email_status >= 64
+    - leads.whatsapp_status / email_status / workflow_stage >= 64
     Returns: (is_valid: bool, details: dict)
     """
     details: Dict[str, Any] = {
@@ -395,41 +513,62 @@ def verify_live_schema(engine: Engine) -> Tuple[bool, Dict[str, Any]]:
         "actual_length": None,
         "data_type": None,
         "is_valid": False,
+        "checked_columns": {},
+        "mismatches": [],
     }
+    if engine.dialect.name != "postgresql":
+        details["is_valid"] = True
+        details["skipped"] = f"dialect={engine.dialect.name}"
+        return True, details
+
     try:
         with engine.connect() as conn:
-            row = conn.execute(text("""
-                SELECT data_type, character_maximum_length 
-                FROM information_schema.columns 
-                WHERE table_name = 'communication_events' 
-                  AND column_name = 'message_version';
-            """)).fetchone()
+            for tbl, col, min_len, required in VARCHAR_MIN_LENGTH_REQUIREMENTS:
+                key = f"{tbl}.{col}"
+                if not required and not _table_exists(conn, tbl):
+                    continue
+                row = _get_column_info(conn, tbl, col)
+                if not row:
+                    if required:
+                        err = f"Column {col} not found on table {tbl}"
+                        details["checked_columns"][key] = {
+                            "expected_min_length": min_len,
+                            "actual_length": None,
+                            "data_type": None,
+                            "is_valid": False,
+                            "error": err,
+                        }
+                        details["mismatches"].append(details["checked_columns"][key] | {"column": key})
+                        logger.error(
+                            f"SCHEMA_MISMATCH | component={tbl} | column={col} | error=column_not_found"
+                        )
+                    continue
 
-            if not row:
-                details["error"] = "Column message_version not found on table communication_events"
-                logger.error(
-                    f"SCHEMA_MISMATCH | component=communication_events | "
-                    f"column=message_version | error=column_not_found"
+                data_type, char_len = row[0], row[1]
+                col_valid = (
+                    data_type == "text"
+                    or (data_type == "character varying" and char_len is not None and char_len >= min_len)
                 )
-                return False, details
+                entry = {
+                    "expected_min_length": min_len,
+                    "actual_length": char_len,
+                    "data_type": data_type,
+                    "is_valid": col_valid,
+                }
+                details["checked_columns"][key] = entry
+                if tbl == "communication_events" and col == "message_version":
+                    details["data_type"] = data_type
+                    details["actual_length"] = char_len
 
-            data_type, char_len = row[0], row[1]
-            details["data_type"] = data_type
-            details["actual_length"] = char_len
+                if not col_valid:
+                    details["mismatches"].append({"column": key, **entry})
+                    logger.error(
+                        f"SCHEMA_MISMATCH | component={tbl} | column={col} | "
+                        f"expected_min_length={min_len} | actual_length={char_len} | data_type={data_type}"
+                    )
 
-            if data_type == 'text':
-                details["is_valid"] = True
-                return True, details
-
-            if data_type == 'character varying' and (char_len is not None and char_len >= 255):
-                details["is_valid"] = True
-                return True, details
-
-            logger.error(
-                f"SCHEMA_MISMATCH | component=communication_events | column=message_version | "
-                f"expected_min_length=255 | actual_length={char_len} | data_type={data_type}"
-            )
-            return False, details
+            details["is_valid"] = len(details["mismatches"]) == 0
+            return details["is_valid"], details
     except Exception as e:
         details["error"] = str(e)
         logger.error(f"SCHEMA_VERIFICATION_ERROR | error={e}")

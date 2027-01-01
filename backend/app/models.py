@@ -28,8 +28,8 @@ class Lead(Base):
     last_seen_at = Column(DateTime(timezone=True), nullable=True)
 
     # ── Welcome / Greeting idempotency & channel status tracking ─────────
-    email_status = Column(String(50), default="NOT_CREATED", server_default="NOT_CREATED", nullable=False)
-    whatsapp_status = Column(String(50), default="NOT_CREATED", server_default="NOT_CREATED", nullable=False)
+    email_status = Column(String(64), default="NOT_CREATED", server_default="NOT_CREATED", nullable=False)
+    whatsapp_status = Column(String(64), default="NOT_CREATED", server_default="NOT_CREATED", nullable=False)
     welcome_email_sent = Column(Boolean, default=False, nullable=False, server_default="false")
     welcome_whatsapp_sent = Column(Boolean, default=False, nullable=False, server_default="false")
     welcome_sent_at = Column(DateTime(timezone=True), nullable=True)
@@ -37,7 +37,7 @@ class Lead(Base):
 
     # ── Status Sync & Automation Tracking ──────────────────────────────
     status_updated_at = Column(DateTime(timezone=True), nullable=True)
-    status_source = Column(String(50), default="telecrm", server_default="telecrm")
+    status_source = Column(String(64), default="telecrm", server_default="telecrm")
     last_synced_at = Column(DateTime(timezone=True), nullable=True)
     status_version = Column(Integer, default=0, nullable=False, server_default="0")
     last_status_email_sent = Column(String(100), nullable=True)
@@ -78,9 +78,9 @@ class Lead(Base):
     #         CONSULTATION | FOLLOW_UP | PAYMENT | ENROLLED | COMPLETED |
     #         INACTIVE | PAUSED | ACTIVE_CONVERSATION | WAITING_FOR_REPLY |
     #         HANDOFF_REQUESTED | HANDOFF_ACTIVE | NEW
-    conversation_state = Column(String(50), default="NEW", server_default="NEW", nullable=False)
-    funnel_stage = Column(String(50), default="DISCOVERY", server_default="DISCOVERY", nullable=True)
-    dialogue_phase = Column(String(50), nullable=True)
+    conversation_state = Column(String(64), default="NEW", server_default="NEW", nullable=False)
+    funnel_stage = Column(String(64), default="DISCOVERY", server_default="DISCOVERY", nullable=True)
+    dialogue_phase = Column(String(64), nullable=True)
 
     conversation_stage = Column(String(100), nullable=True)
     last_message_time = Column(DateTime(timezone=True), nullable=True)
@@ -142,7 +142,7 @@ class Lead(Base):
     # States: CRM_RECEIVED -> INTERNAL_NOTIFICATION_PENDING -> INTERNAL_NOTIFICATION_SENT ->
     #         WELCOME_EMAIL_SCHEDULED -> WELCOME_EMAIL_SENT -> WELCOME_WHATSAPP_SCHEDULED ->
     #         WELCOME_WHATSAPP_SENT -> FOLLOWUP_ACTIVE -> COMPLETED
-    workflow_stage                    = Column(String(50), default="CRM_RECEIVED", server_default="CRM_RECEIVED", nullable=False, index=True)
+    workflow_stage                    = Column(String(64), default="CRM_RECEIVED", server_default="CRM_RECEIVED", nullable=False, index=True)
     workflow_stage_updated_at         = Column(DateTime(timezone=True), nullable=True)
     workflow_last_error               = Column(Text, nullable=True)
     workflow_next_retry_at            = Column(DateTime(timezone=True), nullable=True)
@@ -208,9 +208,9 @@ class CommunicationEvent(Base):
     recipient       = Column(String(255), nullable=True)
     subject         = Column(String(500), nullable=True)
     message         = Column(Text,        nullable=True)
-    delivery_status = Column(String(20),  nullable=False, default="sent", server_default="sent")
-    email_status    = Column(String(50),  nullable=True)
-    whatsapp_status = Column(String(50),  nullable=True)
+    delivery_status = Column(String(64),  nullable=False, default="sent", server_default="sent")
+    email_status    = Column(String(64),  nullable=True)
+    whatsapp_status = Column(String(64),  nullable=True)
     template_name   = Column(String(100), nullable=True)
     message_version = Column(String(255), nullable=True)
     queue_lane      = Column(String(50),  nullable=True)
@@ -221,7 +221,7 @@ class CommunicationEvent(Base):
     wamid           = Column(String(255), nullable=True, index=True)
     failure_reason  = Column(Text, nullable=True)
     # ── Meta WhatsApp Cloud API Provider Delivery State & Error Capture ───
-    provider_status = Column(String(50), nullable=True)  # accepted | sent | delivered | read | failed
+    provider_status = Column(String(64), nullable=True)  # accepted | held_for_quality_assessment | sent | delivered | read | failed
     provider_error_code = Column(Integer, nullable=True)
     provider_error_title = Column(String(255), nullable=True)
     provider_error_message = Column(Text, nullable=True)
@@ -268,7 +268,7 @@ class TeleCRMSyncState(Base):
     initial_sync_completed_at = Column(DateTime(timezone=True), nullable=True)
     bridge_recovery_epoch   = Column(DateTime(timezone=True), nullable=True)
     recovery_generation     = Column(Integer, default=0, nullable=False, server_default="0")
-    lock_state              = Column(String(50), default="LIVE_MODE", server_default="LIVE_MODE", nullable=False)
+    lock_state              = Column(String(64), default="LIVE_MODE", server_default="LIVE_MODE", nullable=False)
     # Keyset pagination cursor for fresh-lead reconciliation.
     # Stores the last Lead.id processed in the previous reconciliation page.
     # 0 means "start from the beginning" (first page).
@@ -468,7 +468,7 @@ class LeadEmailFollowup(Base):
     replied       = Column(Boolean, default=False, nullable=False, server_default="false")
     replied_at    = Column(DateTime(timezone=True), nullable=True)
     status        = Column(
-        String(30),
+        String(64),
         nullable=False,
         default="pending",
         server_default="pending",
@@ -565,7 +565,7 @@ class MessageLifecycle(Base):
     message_id = Column(String(255), unique=True, index=True, nullable=False)
     phone = Column(String(50), nullable=True)
     request_id = Column(String(64), nullable=True, index=True)
-    status = Column(String(50), nullable=False)  # RECEIVED | QUEUED | PROCESSING | RETRIEVAL | LLM | VALIDATION | FORMATTING | OUTBOUND | DELIVERED
+    status = Column(String(64), nullable=False)  # RECEIVED | QUEUED | PROCESSING | RETRIEVAL | LLM | VALIDATION | FORMATTING | OUTBOUND | DELIVERED
     received_at = Column(DateTime(timezone=True), nullable=True)
     queued_at = Column(DateTime(timezone=True), nullable=True)
     processing_at = Column(DateTime(timezone=True), nullable=True)
@@ -595,7 +595,7 @@ class LeadCommunicationQueue(Base):
     id             = Column(Integer, primary_key=True, index=True)
     lead_id        = Column(Integer, ForeignKey("leads.id", ondelete="CASCADE"), nullable=False, index=True, unique=True)
     correlation_id = Column(String(64), nullable=False, index=True)
-    status         = Column(String(30), nullable=False, default="PENDING", server_default="PENDING", index=True)  # PENDING | PROCESSING | COMPLETED | FAILED | SKIPPED_HISTORICAL
+    status         = Column(String(64), nullable=False, default="PENDING", server_default="PENDING", index=True)  # PENDING | PROCESSING | COMPLETED | FAILED | SKIPPED_HISTORICAL
     queue_position = Column(Integer, nullable=False, default=1, server_default="1")
     attempts       = Column(Integer, default=0, nullable=False, server_default="0")
     last_error     = Column(Text, nullable=True)
@@ -613,7 +613,7 @@ class LeadCommunicationQueue(Base):
     priority       = Column(Integer, default=1, server_default="1", nullable=False, index=True)  # 1 = Fresh Lead (Highest), 2 = Recovery Task (Lowest)
     task_category  = Column(String(30), default="ONBOARDING", server_default="ONBOARDING", nullable=False)
     transport      = Column(String(20), default="cloud_api", server_default="cloud_api", nullable=False)
-    greeting_state = Column(String(30), nullable=True)
+    greeting_state = Column(String(64), nullable=True)
     started_at     = Column(DateTime(timezone=True), nullable=True)
     completed_at   = Column(DateTime(timezone=True), nullable=True)
     created_at     = Column(DateTime(timezone=True), server_default=func.now(), index=True)
@@ -643,7 +643,7 @@ class EmailPacingQueue(Base):
     id                = Column(Integer, primary_key=True, index=True)
     lead_id           = Column(Integer, ForeignKey("leads.id", ondelete="CASCADE"), nullable=False, index=True, unique=True)
     correlation_id    = Column(String(64), nullable=False, index=True)
-    status            = Column(String(30), nullable=False, default="QUEUED", server_default="QUEUED", index=True)
+    status            = Column(String(64), nullable=False, default="QUEUED", server_default="QUEUED", index=True)
     scheduled_send_at = Column(DateTime(timezone=True), nullable=False, index=True)
     attempts          = Column(Integer, default=0, nullable=False, server_default="0")
     last_error        = Column(Text, nullable=True)
@@ -688,7 +688,7 @@ class LeadGroupNotificationQueue(Base):
     fresh_lead_only = Column(Boolean, default=True, nullable=False, server_default="true")
     transport       = Column(String(20), default="baileys", server_default="baileys", nullable=False)
     payload         = Column(JSON, nullable=True)
-    status          = Column(String(30), nullable=False, default="PENDING", server_default="PENDING", index=True)
+    status          = Column(String(64), nullable=False, default="PENDING", server_default="PENDING", index=True)
     attempts        = Column(Integer, default=0, nullable=False, server_default="0")
     sent_at         = Column(DateTime(timezone=True), nullable=True, index=True)
     error           = Column(Text, nullable=True)
@@ -709,7 +709,7 @@ class InboundFinalAnswerEvent(Base):
     conversation_id = Column(Integer, nullable=True)
     inbound_wamid = Column(String(128), nullable=False, index=True)
     answer_version = Column(Integer, default=1, nullable=False, server_default="1")
-    answer_status = Column(String(50), default="FINALIZED", server_default="FINALIZED", nullable=False)
+    answer_status = Column(String(64), default="FINALIZED", server_default="FINALIZED", nullable=False)
     outbound_event_id = Column(String(128), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
 
@@ -749,7 +749,7 @@ class LeadFollowupSchedule(Base):
     lead_id         = Column(Integer, ForeignKey("leads.id", ondelete="CASCADE"), nullable=False, index=True)
     followup_type   = Column(String(50), nullable=False, index=True)
     scheduled_at    = Column(DateTime(timezone=True), nullable=False, index=True)
-    status          = Column(String(30), nullable=False, default="PENDING", server_default="PENDING", index=True)
+    status          = Column(String(64), nullable=False, default="PENDING", server_default="PENDING", index=True)
     idempotency_key = Column(String(255), unique=True, nullable=False, index=True)
     template_key    = Column(String(100), nullable=True)
     sent_at         = Column(DateTime(timezone=True), nullable=True)
@@ -836,7 +836,7 @@ class HistoricalCampaignRun(Base):
 
     id              = Column(Integer, primary_key=True, index=True)
     campaign_id     = Column(String(128), unique=True, nullable=False, index=True)
-    status          = Column(String(30), nullable=False, default="PAUSED", server_default="PAUSED", index=True)  # PAUSED | RUNNING | COMPLETED | CANCELLED
+    status          = Column(String(64), nullable=False, default="PAUSED", server_default="PAUSED", index=True)  # PAUSED | RUNNING | COMPLETED | CANCELLED
     window_start_utc = Column(DateTime(timezone=True), nullable=False)
     window_end_utc   = Column(DateTime(timezone=True), nullable=False)
     started_at      = Column(DateTime(timezone=True), nullable=True)
@@ -889,14 +889,14 @@ class HistoricalCampaignEvent(Base):
     idempotency_key          = Column(String(255), unique=True, nullable=False, index=True)
     recipient_masked         = Column(String(255), nullable=True)
     recipient_hash           = Column(String(64), nullable=True)
-    status                   = Column(String(30), nullable=False, default="PENDING", server_default="PENDING", index=True)
+    status                   = Column(String(64), nullable=False, default="PENDING", server_default="PENDING", index=True)
     attempt_number           = Column(Integer, nullable=False, default=0, server_default="0")
     max_attempts             = Column(Integer, nullable=False, default=3, server_default="3")
     provider_message_id      = Column(String(255), nullable=True, index=True)
     provider_response_status = Column(String(100), nullable=True)
     error_reason             = Column(Text, nullable=True)
     suppression_reason       = Column(Text, nullable=True)
-    consent_status           = Column(String(50), nullable=True)
+    consent_status           = Column(String(64), nullable=True)
     consent_evidence_ref     = Column(String(500), nullable=True)
     communication_event_id   = Column(Integer, ForeignKey("communication_events.id", ondelete="SET NULL"), nullable=True, index=True)
     worker_id                = Column(String(100), nullable=True)

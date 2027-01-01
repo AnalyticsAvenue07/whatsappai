@@ -3102,6 +3102,10 @@ class OutboundQueue:
                     f"channel={event.channel} | status={status} | wamid={wamid or event.wamid}"
                 )
         except Exception as e:
+            try:
+                db.rollback()
+            except Exception:
+                pass
             logger.error(f"Failed to update event status for event_id={event_id}: {e}")
         finally:
             db.close()
@@ -3686,6 +3690,10 @@ class OutboundQueue:
                 else:
                     crud.mark_welcome_email_sent(db, lead_id)
         except Exception as e:
+            try:
+                db.rollback()
+            except Exception:
+                pass
             logger.error(f"[{request_id}] FAILED_TO_RECORD_OUTBOUND_SUCCESS | error={e}")
         finally:
             db.close()

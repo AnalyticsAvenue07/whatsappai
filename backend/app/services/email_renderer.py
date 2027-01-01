@@ -927,7 +927,6 @@ def build_whatsapp_continuation_links(lead_id: Optional[int]) -> Optional[Dict[s
     from app.config import settings
     from app.database import SessionLocal
     from app.services.consent_service import (
-        ConsentService,
         evaluate_lead_consent,
         resolve_whatsapp_template_purpose,
     )
@@ -958,19 +957,6 @@ def build_whatsapp_continuation_links(lead_id: Optional[int]) -> Optional[Dict[s
             # Respect explicit denials / revocations / opt-outs
             return None
 
-        portal_base = (getattr(settings, "CONSENT_PORTAL_BASE_URL", "") or "").strip()
-        portal_url: Optional[str] = None
-        if portal_base.startswith("http://") or portal_base.startswith("https://"):
-            try:
-                link_info = ConsentService.create_consent_capture_link(
-                    db, lead.id, base_url=portal_base, write_audit_log=True
-                )
-                portal_url = link_info.get("url")
-            except Exception as link_err:
-                logger.warning(
-                    f"WELCOME_EMAIL_PORTAL_LINK_WARN | lead_id={lead.id} | err={link_err}"
-                )
-
         biz_raw = (getattr(settings, "BUSINESS_WHATSAPP_NUMBER", "917550279838") or "917550279838").strip()
         biz_digits = normalize_phone(biz_raw) or "917550279838"
         wa_text = quote(
@@ -979,8 +965,9 @@ def build_whatsapp_continuation_links(lead_id: Optional[int]) -> Optional[Dict[s
         )
         wa_me_url = f"https://wa.me/{biz_digits}?text={wa_text}"
 
+        # Permission-confirmation button/portal link intentionally omitted from outgoing welcome emails.
         return {
-            "portal_url": portal_url,
+            "portal_url": None,
             "wa_me_url": wa_me_url,
         }
     except Exception as exc:
@@ -991,39 +978,32 @@ def build_whatsapp_continuation_links(lead_id: Optional[int]) -> Optional[Dict[s
 
 
 def _render_whatsapp_continuation_blocks(links: Dict[str, Optional[str]]) -> Tuple[str, str]:
-    """Return (plain_text_block, html_block) for optional WhatsApp continuation in welcome email."""
-    portal_url = links.get("portal_url")
+    """Return (plain_text_block, html_block) for optional WhatsApp continuation in welcome email.
+
+    The permission-confirmation button (`Confirm Preferences` / consent portal URL) has been
+    removed from outgoing welcome emails as requested; only the direct WhatsApp chat link
+    is rendered when provided.
+    """
     wa_me_url = links.get("wa_me_url")
+    if not wa_me_url:
+        return "", ""
 
     plain_lines = [
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
         "Prefer Updates on WhatsApp?",
         "To continue your enquiry on WhatsApp with Analytics Avenue:",
+        f"  Start a chat on WhatsApp: {wa_me_url}",
+        "You can opt out at any time.",
     ]
-    if portal_url:
-        plain_lines.append(f"  Confirm communication preferences: {portal_url}")
-    if wa_me_url:
-        plain_lines.append(f"  Start a chat on WhatsApp: {wa_me_url}")
-    plain_lines.append("You can withdraw permission at any time.")
     plain_block = "\n".join(plain_lines) + "\n\n"
 
-    buttons_html = ""
-    if portal_url:
-        safe_portal = _html.escape(portal_url, quote=True)
-        buttons_html += (
-            f'<a href="{safe_portal}" target="_blank" '
-            f'style="display:inline-block; background-color:#14335C; color:#FFFFFF; '
-            f'text-decoration:none; font-size:13.5px; font-weight:600; padding:10px 18px; '
-            f'border-radius:6px; margin-right:8px; margin-top:8px;">Confirm Preferences</a>'
-        )
-    if wa_me_url:
-        safe_wa = _html.escape(wa_me_url, quote=True)
-        buttons_html += (
-            f'<a href="{safe_wa}" target="_blank" '
-            f'style="display:inline-block; background-color:#25D366; color:#FFFFFF; '
-            f'text-decoration:none; font-size:13.5px; font-weight:600; padding:10px 18px; '
-            f'border-radius:6px; margin-top:8px;">Continue on WhatsApp</a>'
-        )
+    safe_wa = _html.escape(wa_me_url, quote=True)
+    buttons_html = (
+        f'<a href="{safe_wa}" target="_blank" '
+        f'style="display:inline-block; background-color:#25D366; color:#FFFFFF; '
+        f'text-decoration:none; font-size:13.5px; font-weight:600; padding:10px 18px; '
+        f'border-radius:6px; margin-top:8px;">Continue on WhatsApp</a>'
+    )
 
     html_block = (
         '<!-- WhatsApp Continuation -->\n'
@@ -1034,8 +1014,8 @@ def _render_whatsapp_continuation_blocks(links: Dict[str, Optional[str]]) -> Tup
         '<tr>\n'
         '<td style="padding:16px 20px; font-size:13.5px; color:#333333; line-height:1.6;">\n'
         '<strong style="color:#14335C;">Prefer to Continue on WhatsApp?</strong><br>\n'
-        'We do not yet have permission to message you on WhatsApp. Use either link below '
-        'to continue your Analytics Avenue enquiry directly on WhatsApp (you can opt out anytime):<br>\n'
+        'Use the link below to continue your Analytics Avenue enquiry directly on WhatsApp '
+        '(you can opt out anytime):<br>\n'
         f'{buttons_html}\n'
         '</td>\n'
         '</tr>\n'
