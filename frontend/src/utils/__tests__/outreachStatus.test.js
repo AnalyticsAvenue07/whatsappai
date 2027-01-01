@@ -38,7 +38,14 @@ describe('resolveChannelDisplayStatus', () => {
     expect(res.label).toBe('Suppressed');
     expect(res.isSuppressed).toBe(true);
     expect(res.reason).toBe('consent_evidence_unavailable_pending_review');
-    expect(res.actionableReason).toMatch(/Campaign WhatsApp opt-in/i);
+    expect(res.actionableReason).toMatch(/No verified communication permission/i);
+    expect(res.actionableReason).not.toMatch(/Campaign WhatsApp opt-in/i);
+
+    const emailRes = resolveChannelDisplayStatus(
+      'email',
+      { status: 'SUPPRESSED', sent: false, suppression_reason: 'consent_evidence_unavailable_pending_review' }
+    );
+    expect(emailRes.actionableReason).toMatch(/marketing emails/i);
 
     const enquiryEmail = resolveChannelDisplayStatus(
       'email',

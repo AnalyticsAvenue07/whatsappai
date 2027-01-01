@@ -200,16 +200,38 @@ class Settings:
     INDEPENDENT_CHANNEL_ONBOARDING: bool = os.getenv("INDEPENDENT_CHANNEL_ONBOARDING", "true").lower() == "true"
 
     # Requested educational enquiry-response email (one-time WELCOME_EMAIL only).
-    # Recurring promotional / awareness sequences and Meta MARKETING WhatsApp templates
-    # always continue to require explicit marketing consent evidence.
+    # Recurring promotional / awareness sequences and non-enquiry Meta MARKETING follow-ups
+    # require explicit general or channel-specific marketing permission evidence.
     ENQUIRY_RESPONSE_EMAIL_ENABLED: bool = os.getenv("ENQUIRY_RESPONSE_EMAIL_ENABLED", "true").lower() == "true"
 
-    # Optional comma/JSON list of extra TeleCRM custom field keys carrying genuine campaign opt-ins
+    # One-time welcome WhatsApp acknowledgement (aa_freshlead_welcome_v1) for leads with
+    # genuine general business communication permission, documented enquiry-response
+    # authorization, verified campaign-level permission, or existing customer-initiated
+    # WhatsApp conversation. Bare phone numbers with zero authorization remain suppressed.
+    ENQUIRY_RESPONSE_WHATSAPP_ENABLED: bool = (
+        os.getenv("ENQUIRY_RESPONSE_WHATSAPP_ENABLED", "true").lower() == "true"
+    )
+
+    # Analytics Avenue business WhatsApp number (digits only / E.164) for self-service wa.me
+    # continuation links offered in welcome emails when WhatsApp authorization is missing.
+    BUSINESS_WHATSAPP_NUMBER: str = os.getenv("BUSINESS_WHATSAPP_NUMBER", "917550279838")
+
+    # Optional comma/JSON list of extra TeleCRM custom field keys carrying genuine opt-ins
     CAMPAIGN_WHATSAPP_CONSENT_KEYS: List[str] = _parse_list(
         os.getenv("CAMPAIGN_WHATSAPP_CONSENT_KEYS", "[]")
     )
+    CAMPAIGN_GENERAL_CONSENT_KEYS: List[str] = _parse_list(
+        os.getenv("CAMPAIGN_GENERAL_CONSENT_KEYS", "[]")
+    )
     CAMPAIGN_EMAIL_CONSENT_KEYS: List[str] = _parse_list(
         os.getenv("CAMPAIGN_EMAIL_CONSENT_KEYS", "[]")
+    )
+    # Verified campaign-level authorizations (JSON array of objects containing:
+    # campaign_id / form_id / campaign_source, authorization_ref, scope, authorized_at (ISO-8601),
+    # optional business_name, source, authorized_by, permission_text).
+    # Scales to all fresh leads from a verified campaign/form with zero per-lead config.
+    CAMPAIGN_LEVEL_WHATSAPP_AUTHORIZATIONS: str = os.getenv(
+        "CAMPAIGN_LEVEL_WHATSAPP_AUTHORIZATIONS", "[]"
     )
     # Derive factual consent_source / consent_timestamp ONLY when explicit affirmative consent
     # is present alongside a genuine campaign form/source ID and submission timestamp in payload.
@@ -217,9 +239,9 @@ class Settings:
         os.getenv("CAMPAIGN_AUTO_RESOLVE_PROVENANCE_FROM_SOURCE", "true").lower() == "true"
     )
 
-    # Pre-authorized WhatsApp test contacts (JSON array of objects containing:
-    # phone (E.164), authorization_ref, scope, authorized_at (ISO-8601), optional authorized_by/source/permission_text).
-    # Empty by default (fail closed). Never grants authorization to unrelated contacts.
+    # Optional testing mechanism: Pre-authorized WhatsApp test contacts (JSON array of objects
+    # containing phone (E.164), authorization_ref, scope, authorized_at (ISO-8601)).
+    # Empty by default (fail closed). NOT required for ordinary eligible production leads.
     PREAUTHORIZED_WHATSAPP_TEST_CONTACTS: str = os.getenv(
         "PREAUTHORIZED_WHATSAPP_TEST_CONTACTS", "[]"
     )

@@ -533,7 +533,19 @@ class WhatsAppClient:
                     }
             elif not bypass_opt_out_check and not live_reply_authorized:
                 from app.services.consent_service import evaluate_lead_consent
-                consent_res = evaluate_lead_consent(db, lead, "whatsapp", lead_id=lead_id)
+                welcome_tmpls = {
+                    (getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1") or "aa_freshlead_welcome_v1").strip(),
+                    "aa_freshlead_welcome_v1",
+                    "aa_freshlead_welcome_v2",
+                }
+                is_welcome_ack = (
+                    str(message_type or "").strip().upper() == "WELCOME_WHATSAPP"
+                    and (template_name or "").strip() in welcome_tmpls
+                )
+                eff_purpose = "WELCOME_ACKNOWLEDGEMENT" if is_welcome_ack else "MARKETING"
+                consent_res = evaluate_lead_consent(
+                    db, lead, "whatsapp", lead_id=lead_id, message_purpose=eff_purpose
+                )
                 if not consent_res.allowed:
                     logger.warning(
                         f"[{req_id}] WHATSAPP_OUTBOUND_SUPPRESSED | lead_id={lead.id if lead else lead_id} | "

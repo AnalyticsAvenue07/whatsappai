@@ -116,7 +116,9 @@ class LeadCommunicationQueueService:
 
             if correlation_id.startswith("notif_greeting_"):
                 from app.services.consent_service import evaluate_lead_consent
-                wa_consent = evaluate_lead_consent(db, lead, "whatsapp", lead_id=db_lead_id)
+                wa_consent = evaluate_lead_consent(
+                    db, lead, "whatsapp", lead_id=db_lead_id, message_purpose="WELCOME_ACKNOWLEDGEMENT"
+                )
                 if not wa_consent.allowed:
                     logger.info(
                         f"QUEUE_ENQUEUE_SKIPPED | lead_id={db_lead_id} | correlation_id={correlation_id} | "
@@ -1024,10 +1026,13 @@ class LeadCommunicationQueueService:
                     from app.services.consent_service import evaluate_lead_consent
                     from app.services.meta_template_registry import MetaTemplateRegistry
 
-                    consent_res = evaluate_lead_consent(db, db_lead, "whatsapp", lead_id=lead_id)
+                    consent_res = evaluate_lead_consent(
+                        db, db_lead, "whatsapp", lead_id=lead_id, message_purpose="WELCOME_ACKNOWLEDGEMENT"
+                    )
                     logger.info(
                         f"WA_ELIGIBILITY_EVALUATED | lead_id={lead_id} | correlation_id={correlation_id} | "
-                        f"allowed={consent_res.allowed} | status={consent_res.status} | reason={consent_res.reason}"
+                        f"purpose=WELCOME_ACKNOWLEDGEMENT | allowed={consent_res.allowed} | "
+                        f"status={consent_res.status} | reason={consent_res.reason}"
                     )
                     if not consent_res.allowed:
                         supp_status = "OPTED_OUT" if consent_res.status == "OPTED_OUT" else "SUPPRESSED"

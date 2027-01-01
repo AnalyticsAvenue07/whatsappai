@@ -910,16 +910,150 @@ def render_status_email(
     return subject, plain_text, html_content
 
 
+def build_whatsapp_continuation_links(lead_id: Optional[int]) -> Optional[Dict[str, Optional[str]]]:
+    """
+    Build a secure self-service WhatsApp continuation link block for the welcome email
+    ONLY when WhatsApp authorization could not be established from available lead data.
+
+    Returns None when:
+      - lead_id is absent / lead not found / historical / deleted / duplicate
+      - lead is opted out or explicitly denied/revoked WhatsApp
+      - lead is ALREADY authorized for WhatsApp welcome acknowledgement
+    """
+    if not lead_id:
+        return None
+    from urllib.parse import quote
+    from app import crud
+    from app.config import settings
+    from app.database import SessionLocal
+    from app.services.consent_service import ConsentService, evaluate_lead_consent
+    from app.utils.comm_utils import normalize_phone
+
+    db = SessionLocal()
+    try:
+        lead = crud.get_lead(db, lead_id)
+        if not lead:
+            return None
+        if (
+            getattr(lead, "historical_import", False)
+            or getattr(lead, "deleted", False)
+            or getattr(lead, "is_duplicate", False)
+            or getattr(lead, "opted_out", False)
+            or getattr(lead, "marketing_opted_out", False)
+            or getattr(lead, "whatsapp_opted_out", False)
+        ):
+            return None
+
+        wa_eval = evaluate_lead_consent(
+            db, lead, "whatsapp", lead_id=lead.id, message_purpose="WELCOME_ACKNOWLEDGEMENT"
+        )
+        if wa_eval.allowed:
+            return None
+        if wa_eval.status != "UNAVAILABLE_PENDING_REVIEW":
+            # Respect explicit denials / revocations / opt-outs
+            return None
+
+        portal_base = (getattr(settings, "CONSENT_PORTAL_BASE_URL", "") or "").strip()
+        portal_url: Optional[str] = None
+        if portal_base.startswith("http://") or portal_base.startswith("https://"):
+            try:
+                link_info = ConsentService.create_consent_capture_link(
+                    db, lead.id, base_url=portal_base, write_audit_log=True
+                )
+                portal_url = link_info.get("url")
+            except Exception as link_err:
+                logger.warning(
+                    f"WELCOME_EMAIL_PORTAL_LINK_WARN | lead_id={lead.id} | err={link_err}"
+                )
+
+        biz_raw = (getattr(settings, "BUSINESS_WHATSAPP_NUMBER", "917550279838") or "917550279838").strip()
+        biz_digits = normalize_phone(biz_raw) or "917550279838"
+        wa_text = quote(
+            "Hi Analytics Avenue, I would like to continue my enquiry on WhatsApp.",
+            safe="",
+        )
+        wa_me_url = f"https://wa.me/{biz_digits}?text={wa_text}"
+
+        return {
+            "portal_url": portal_url,
+            "wa_me_url": wa_me_url,
+        }
+    except Exception as exc:
+        logger.warning(f"WHATSAPP_CONTINUATION_LINK_BUILD_WARN | lead_id={lead_id} | err={exc}")
+        return None
+    finally:
+        db.close()
+
+
+def _render_whatsapp_continuation_blocks(links: Dict[str, Optional[str]]) -> Tuple[str, str]:
+    """Return (plain_text_block, html_block) for optional WhatsApp continuation in welcome email."""
+    portal_url = links.get("portal_url")
+    wa_me_url = links.get("wa_me_url")
+
+    plain_lines = [
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+        "Prefer Updates on WhatsApp?",
+        "To continue your enquiry on WhatsApp with Analytics Avenue:",
+    ]
+    if portal_url:
+        plain_lines.append(f"  Confirm communication preferences: {portal_url}")
+    if wa_me_url:
+        plain_lines.append(f"  Start a chat on WhatsApp: {wa_me_url}")
+    plain_lines.append("You can withdraw permission at any time.")
+    plain_block = "\n".join(plain_lines) + "\n\n"
+
+    buttons_html = ""
+    if portal_url:
+        safe_portal = _html.escape(portal_url, quote=True)
+        buttons_html += (
+            f'<a href="{safe_portal}" target="_blank" '
+            f'style="display:inline-block; background-color:#14335C; color:#FFFFFF; '
+            f'text-decoration:none; font-size:13.5px; font-weight:600; padding:10px 18px; '
+            f'border-radius:6px; margin-right:8px; margin-top:8px;">Confirm Preferences</a>'
+        )
+    if wa_me_url:
+        safe_wa = _html.escape(wa_me_url, quote=True)
+        buttons_html += (
+            f'<a href="{safe_wa}" target="_blank" '
+            f'style="display:inline-block; background-color:#25D366; color:#FFFFFF; '
+            f'text-decoration:none; font-size:13.5px; font-weight:600; padding:10px 18px; '
+            f'border-radius:6px; margin-top:8px;">Continue on WhatsApp</a>'
+        )
+
+    html_block = (
+        '<!-- WhatsApp Continuation -->\n'
+        '<tr>\n'
+        '<td style="padding:18px 32px 0 32px;">\n'
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+        'style="background-color:#F0FDF4; border:1.5px solid #25D366; border-radius:6px;">\n'
+        '<tr>\n'
+        '<td style="padding:16px 20px; font-size:13.5px; color:#333333; line-height:1.6;">\n'
+        '<strong style="color:#14335C;">Prefer to Continue on WhatsApp?</strong><br>\n'
+        'We do not yet have permission to message you on WhatsApp. Use either link below '
+        'to continue your Analytics Avenue enquiry directly on WhatsApp (you can opt out anytime):<br>\n'
+        f'{buttons_html}\n'
+        '</td>\n'
+        '</tr>\n'
+        '</table>\n'
+        '</td>\n'
+        '</tr>\n\n'
+    )
+    return plain_block, html_block
+
+
 def render_welcome_email_content(
     lead_name: Optional[str],
     email: Optional[str],
     source: str = "",
     created_date: str = "",
     lead_id: Optional[int] = None,
+    whatsapp_continuation: Optional[Dict[str, Optional[str]]] = None,
 ) -> Tuple[str, str, str]:
     """
     Renders welcome/greeting email content with proper styling and validations.
     Strictly validates every context variable to prevent str.replace() None errors.
+    Automatically includes a secure WhatsApp continuation link when WhatsApp
+    authorization cannot be established from available lead data.
     """
     from app.services.email_service import _PLAIN_TEXT_TEMPLATE, _HTML_FALLBACK
     from app.utils.comm_utils import get_source_label, get_email_source_line, normalize_name
@@ -978,6 +1112,25 @@ def render_welcome_email_content(
     plain_text = _PLAIN_TEXT_TEMPLATE
     for key, value in context.items():
         plain_text = plain_text.replace("{{" + key + "}}", value)
+
+    # Offer secure WhatsApp continuation link when WhatsApp authorization is missing
+    wa_links = whatsapp_continuation
+    if wa_links is None and lead_id is not None:
+        wa_links = build_whatsapp_continuation_links(lead_id)
+    if wa_links and (wa_links.get("portal_url") or wa_links.get("wa_me_url")):
+        plain_wa_block, html_wa_block = _render_whatsapp_continuation_blocks(wa_links)
+        if "<!-- Closing -->" in html_layout:
+            html_layout = html_layout.replace("<!-- Closing -->", html_wa_block + "<!-- Closing -->", 1)
+        elif "</body>" in html_layout:
+            html_layout = html_layout.replace("</body>", html_wa_block + "</body>", 1)
+        if "Best Regards," in plain_text:
+            plain_text = plain_text.replace("Best Regards,", plain_wa_block + "Best Regards,", 1)
+        else:
+            plain_text = plain_text.rstrip() + "\n\n" + plain_wa_block.strip()
+        logger.info(
+            f"WELCOME_EMAIL_WA_CONTINUATION_INCLUDED | lead_id={lead_id} | "
+            f"has_portal_url={bool(wa_links.get('portal_url'))} | has_wa_me={bool(wa_links.get('wa_me_url'))}"
+        )
         
     # Remove internal metadata
     plain_text = plain_text.replace("Source: TeleCRM", "")

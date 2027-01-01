@@ -889,7 +889,45 @@ class HistoricalTeleCRMCampaignService:
                 exclusion_reason="CONSENT_REVOKED_OR_DENIED",
             )
 
-        # 3c. Explicit consented_channels list (must explicitly include this channel)
+        # 3b-iii. Explicit Do-Not-Contact / DNC / DND / unsubscribe flags always block outreach
+        from app.utils.comm_utils import (
+            DO_NOT_CONTACT_FIELD_ALIASES,
+            _GENERAL_CHANNEL_TOKENS,
+            collect_general_consent_entries,
+            extract_field_data_general_consent,
+            extract_telecrm_actions_authorization,
+            get_general_consent_field_keys,
+            is_email_only_permission_text,
+            is_enquiry_only_scope,
+        )
+        for _, container in containers:
+            if not isinstance(container, dict):
+                continue
+            for dnc_key in DO_NOT_CONTACT_FIELD_ALIASES:
+                if dnc_key in container and container[dnc_key] is not None:
+                    dnc_parsed = _parse_bool_consent(container[dnc_key])
+                    if dnc_parsed is True:
+                        return ConsentEvaluation(
+                            channel=channel,
+                            status="OPTED_OUT",
+                            granted=False,
+                            exclusion_reason="EXPLICIT_DO_NOT_CONTACT",
+                        )
+
+        # 3b-iv. Explicit opt-out/denial recorded in TeleCRM actions / activity history
+        actions_auth = extract_telecrm_actions_authorization(raw_data)
+        if actions_auth and actions_auth.get("classification") == "DENIED":
+            return ConsentEvaluation(
+                channel=channel,
+                status="DENIED",
+                granted=False,
+                consent_source=actions_auth.get("source"),
+                consent_timestamp=actions_auth.get("timestamp"),
+                evidence_ref=actions_auth.get("evidence_ref"),
+                exclusion_reason="ACTIVITY_HISTORY_OPT_OUT_OR_DENIAL",
+            )
+
+        # 3c. Explicit consented_channels list (channel-specific OR general business tokens)
         consented_channels = _first_in_containers("consented_channels")
         if isinstance(consented_channels, (list, tuple, set)):
             normalized_channels = {str(c).strip().lower() for c in consented_channels}
@@ -897,6 +935,18 @@ class HistoricalTeleCRMCampaignService:
             ev_ref = _extract_evidence_ref(channel, None)
             if channel in normalized_channels:
                 return _validate_data_grant(src, ts_iso, ts_raw, ev_ref)
+            if channel == "whatsapp" and (normalized_channels & _GENERAL_CHANNEL_TOKENS):
+                gen_res = _validate_data_grant(src, ts_iso, ts_raw, ev_ref)
+                if gen_res.granted:
+                    return ConsentEvaluation(
+                        channel=channel,
+                        status="GENERAL_PERMISSION_GRANTED",
+                        granted=True,
+                        consent_source=gen_res.consent_source,
+                        consent_timestamp=gen_res.consent_timestamp,
+                        evidence_ref=gen_res.evidence_ref,
+                    )
+                return gen_res
             return ConsentEvaluation(
                 channel=channel,
                 status="DENIED",
@@ -952,6 +1002,207 @@ class HistoricalTeleCRMCampaignService:
                     fd_consent.get("timestamp_raw"),
                     fd_consent.get("evidence_ref"),
                 )
+
+        # 3e. Genuine general business communication permission (Meta Business Messaging Policy:
+        # WhatsApp-specific checkbox is NOT required when customer granted general permission
+        # to receive communications from Analytics Avenue). Email-only statements never apply.
+        if channel == "whatsapp":
+            gen_keys = get_general_consent_field_keys()
+            gen_nested_entries = collect_general_consent_entries(named_containers)
+            gen_observed: List[Optional[bool]] = []
+            gen_src: Optional[str] = None
+            gen_ts_raw: Any = None
+            gen_ts_iso: Optional[str] = None
+            gen_ev_ref: Optional[str] = None
+            gen_rev_iso: Optional[str] = None
+            gen_text: Optional[str] = None
+            gen_scope: Optional[str] = None
+
+            for _, g_entry in gen_nested_entries:
+                if isinstance(g_entry, dict):
+                    g_txt = g_entry.get("permission_text") or g_entry.get("consent_text") or g_entry.get("disclaimer_text")
+                    if is_email_only_permission_text(g_txt):
+                        continue
+                    g_raw = g_entry.get("granted", g_entry.get("opt_in", g_entry.get("selection", g_entry.get("status"))))
+                    if g_raw is not None and (not isinstance(g_raw, str) or g_raw.strip() != ""):
+                        gen_observed.append(_parse_bool_consent(g_raw))
+                    gen_text = gen_text or g_txt
+                    gen_src = gen_src or g_entry.get("source") or g_entry.get("consent_source")
+                    if gen_ts_raw is None or (isinstance(gen_ts_raw, str) and not gen_ts_raw.strip()):
+                        gen_ts_raw = g_entry.get("timestamp") or g_entry.get("at") or g_entry.get("consent_timestamp")
+                    if g_entry.get("revoked_at") is not None:
+                        gen_rev_iso = gen_rev_iso or _parse_optional_timestamp(g_entry.get("revoked_at"))
+                    gen_scope = gen_scope or g_entry.get("scope") or g_entry.get("permission_scope")
+                    gen_ev_ref = gen_ev_ref or (
+                        g_entry.get("evidence_reference")
+                        or g_entry.get("evidence_ref")
+                        or g_entry.get("proof_id")
+                        or g_entry.get("consent_id")
+                        or g_entry.get("form_submission_id")
+                    )
+                elif g_entry is not None:
+                    gen_observed.append(_parse_bool_consent(g_entry))
+
+            for _, container in containers:
+                if not isinstance(container, dict):
+                    continue
+                for gkey in gen_keys:
+                    if gkey in container and container[gkey] is not None:
+                        gv = container[gkey]
+                        if isinstance(gv, str) and not gv.strip():
+                            continue
+                        gen_observed.append(_parse_bool_consent(gv))
+
+            if gen_rev_iso is not None:
+                return ConsentEvaluation(
+                    channel=channel,
+                    status="DENIED",
+                    granted=False,
+                    consent_source=gen_src,
+                    consent_timestamp=gen_rev_iso,
+                    evidence_ref=gen_ev_ref,
+                    exclusion_reason="CONSENT_REVOKED_OR_DENIED",
+                )
+
+            if gen_observed:
+                g_text_fallback = gen_text or _first_in_containers(
+                    "general_permission_text", "communication_permission_text", "permission_text", "consent_text", "disclaimer_text"
+                )
+                if not is_email_only_permission_text(g_text_fallback):
+                    if any(v is None for v in gen_observed):
+                        return ConsentEvaluation(
+                            channel=channel,
+                            status="UNAVAILABLE_PENDING_REVIEW",
+                            granted=False,
+                            exclusion_reason="AMBIGUOUS_CONSENT_VALUE",
+                        )
+                    if True in gen_observed and False in gen_observed:
+                        return ConsentEvaluation(
+                            channel=channel,
+                            status="DENIED",
+                            granted=False,
+                            exclusion_reason="CONFLICTING_CONSENT_SIGNALS",
+                        )
+                    if gen_src is None or not str(gen_src).strip():
+                        gen_src = _first_in_containers("general_consent_source", "consent_source", "opt_in_source")
+                        if gen_src is None or not str(gen_src).strip():
+                            gen_src = resolve_campaign_provenance_source(getattr(lead, "source", None), raw_data, plain_containers)
+                    if gen_ts_raw is None or (isinstance(gen_ts_raw, str) and not gen_ts_raw.strip()):
+                        gen_ts_raw = _first_in_containers(
+                            "general_consent_timestamp", "general_consent_at",
+                            "consent_timestamp", "consent_at", "opt_in_timestamp", "consent_given_at",
+                            "leadgen_created_time", "form_submitted_at", "source_timestamp",
+                            "created_on", "createdAt", "created_at", "submitted_at",
+                        )
+                    gen_ts_iso = _parse_optional_timestamp(gen_ts_raw)
+                    if gen_ev_ref is None:
+                        gen_ev_ref = _first_in_containers(
+                            "general_consent_evidence_ref", "consent_evidence_reference",
+                            "consent_evidence_ref", "consent_evidence", "evidence_reference", "evidence_ref",
+                        )
+                    gen_src_str = str(gen_src).strip() if gen_src is not None and str(gen_src).strip() else None
+                    gen_ev_str = str(gen_ev_ref).strip() if gen_ev_ref is not None and str(gen_ev_ref).strip() else None
+
+                    if False in gen_observed:
+                        return ConsentEvaluation(
+                            channel=channel,
+                            status="DENIED",
+                            granted=False,
+                            consent_source=gen_src_str,
+                            consent_timestamp=gen_ts_iso,
+                            evidence_ref=gen_ev_str,
+                            exclusion_reason="CHANNEL_CONSENT_DENIED",
+                        )
+                    if is_enquiry_only_scope(gen_scope):
+                        return ConsentEvaluation(
+                            channel=channel,
+                            status="UNAVAILABLE_PENDING_REVIEW",
+                            granted=False,
+                            consent_source=gen_src_str,
+                            consent_timestamp=gen_ts_iso,
+                            evidence_ref=gen_ev_str,
+                            exclusion_reason="ENQUIRY_RESPONSE_ONLY_NOT_MARKETING",
+                        )
+                    g_val_res = _validate_data_grant(gen_src_str, gen_ts_iso, gen_ts_raw, gen_ev_str)
+                    if g_val_res.granted:
+                        return ConsentEvaluation(
+                            channel=channel,
+                            status="GENERAL_PERMISSION_GRANTED",
+                            granted=True,
+                            consent_source=g_val_res.consent_source,
+                            consent_timestamp=g_val_res.consent_timestamp,
+                            evidence_ref=g_val_res.evidence_ref,
+                        )
+                    return g_val_res
+
+            # General permission inside field_data / form_fields / custom_fields arrays
+            fd_gen = extract_field_data_general_consent(raw_data, raw_source=getattr(lead, "source", None))
+            if fd_gen is not None:
+                if fd_gen.get("conflict"):
+                    return ConsentEvaluation(
+                        channel=channel,
+                        status="DENIED",
+                        granted=False,
+                        consent_source=fd_gen.get("source"),
+                        consent_timestamp=fd_gen.get("timestamp"),
+                        evidence_ref=fd_gen.get("evidence_ref"),
+                        exclusion_reason="CONFLICTING_CONSENT_SIGNALS",
+                    )
+                if fd_gen.get("ambiguous"):
+                    return ConsentEvaluation(
+                        channel=channel,
+                        status="UNAVAILABLE_PENDING_REVIEW",
+                        granted=False,
+                        consent_source=fd_gen.get("source"),
+                        consent_timestamp=fd_gen.get("timestamp"),
+                        evidence_ref=fd_gen.get("evidence_ref"),
+                        exclusion_reason="AMBIGUOUS_CONSENT_VALUE",
+                    )
+                if fd_gen.get("granted") is False:
+                    return ConsentEvaluation(
+                        channel=channel,
+                        status="DENIED",
+                        granted=False,
+                        consent_source=fd_gen.get("source"),
+                        consent_timestamp=fd_gen.get("timestamp"),
+                        evidence_ref=fd_gen.get("evidence_ref"),
+                        exclusion_reason="CHANNEL_CONSENT_DENIED",
+                    )
+                if fd_gen.get("granted") is True:
+                    g_val_res = _validate_data_grant(
+                        fd_gen.get("source"),
+                        fd_gen.get("timestamp"),
+                        fd_gen.get("timestamp_raw"),
+                        fd_gen.get("evidence_ref"),
+                    )
+                    if g_val_res.granted:
+                        return ConsentEvaluation(
+                            channel=channel,
+                            status="GENERAL_PERMISSION_GRANTED",
+                            granted=True,
+                            consent_source=g_val_res.consent_source,
+                            consent_timestamp=g_val_res.consent_timestamp,
+                            evidence_ref=g_val_res.evidence_ref,
+                        )
+                    return g_val_res
+
+            # Explicit general/WhatsApp permission documented in TeleCRM activity history
+            if actions_auth and actions_auth.get("classification") == "GENERAL_PERMISSION":
+                a_res = _validate_data_grant(
+                    actions_auth.get("source"),
+                    actions_auth.get("timestamp"),
+                    actions_auth.get("timestamp"),
+                    actions_auth.get("evidence_ref"),
+                )
+                if a_res.granted:
+                    return ConsentEvaluation(
+                        channel=channel,
+                        status="GENERAL_PERMISSION_GRANTED",
+                        granted=True,
+                        consent_source=a_res.consent_source,
+                        consent_timestamp=a_res.consent_timestamp,
+                        evidence_ref=a_res.evidence_ref,
+                    )
 
         # 4. Unavailable -> fail closed, leave suppressed pending review
         return ConsentEvaluation(

@@ -444,6 +444,59 @@ class ConsentService:
         "i_agree_to_whatsapp",
         "WhatsApp Updates",
         "Consent to WhatsApp",
+        "general_communication_consent",
+        "communication_consent",
+        "business_communication_consent",
+        "general_consent",
+        "general_opt_in",
+        "general_optin",
+        "contact_consent",
+        "contact_permission",
+        "communication_permission",
+        "marketing_opt_in",
+        "marketing_optin",
+        "consent_to_contact",
+        "permission_to_contact",
+        "agree_to_contact",
+        "agree_to_communications",
+        "receive_communications",
+        "receive_updates",
+        "receive_messages",
+        "i_agree_to_be_contacted",
+        "i_agree",
+        "consent_given",
+        "opt_in",
+        "optin",
+        "general_consent_source",
+        "general_consent_timestamp",
+        "general_consent_at",
+        "general_consent_evidence_ref",
+        "general_permission_text",
+        "communication_permission_text",
+        "enquiry_response_consent",
+        "enquiry_consent",
+        "inquiry_consent",
+        "inquiry_response_consent",
+        "callback_requested",
+        "request_callback",
+        "requested_details",
+        "requested_info",
+        "requested_brochure",
+        "whatsapp_callback_requested",
+        "contact_preference",
+        "preferred_channel",
+        "preferred_contact_method",
+        "do_not_contact",
+        "dnc",
+        "dnd",
+        "do_not_disturb",
+        "unsubscribe",
+        "unsubscribed",
+        "actions",
+        "activity_history",
+        "activities",
+        "timeline",
+        "notes",
     })
 
     @staticmethod
@@ -812,11 +865,24 @@ class ConsentService:
             )
             awaiting_perm = bool(not ev.granted and ev.status == "UNAVAILABLE_PENDING_REVIEW")
             enquiry_resp_ok = False
+            enq_status = None
+            enq_reason = None
             if channel == "email":
                 enq_eval = evaluate_lead_consent(
                     db, lead, "email", lead_id=lead.id, message_purpose="ENQUIRY_RESPONSE"
                 )
                 enquiry_resp_ok = bool(enq_eval.allowed)
+                if enquiry_resp_ok:
+                    enq_status = enq_eval.status
+                    enq_reason = enq_eval.reason
+            elif channel == "whatsapp":
+                enq_eval = evaluate_lead_consent(
+                    db, lead, "whatsapp", lead_id=lead.id, message_purpose="WELCOME_ACKNOWLEDGEMENT"
+                )
+                enquiry_resp_ok = bool(enq_eval.allowed)
+                if enquiry_resp_ok:
+                    enq_status = enq_eval.status
+                    enq_reason = enq_eval.reason
             return {
                 "channel": channel,
                 "granted": bool(ev.granted),
@@ -828,12 +894,17 @@ class ConsentService:
                     "ELIGIBLE"
                     if ev.granted
                     else (
-                        "ENQUIRY_RESPONSE_ELIGIBLE"
+                        (enq_status or "ENQUIRY_RESPONSE_ELIGIBLE")
                         if enquiry_resp_ok
                         else ("AWAITING_PERMISSION" if awaiting_perm else state_detail)
                     )
                 ),
-                "reason": (ev.exclusion_reason or ev.status).lower() if not ev.granted else "consent_granted",
+                "reason": (
+                    (ev.exclusion_reason or ev.status).lower()
+                    if not ev.granted
+                    else ("general_permission_granted" if ev.status == "GENERAL_PERMISSION_GRANTED" else "consent_granted")
+                ),
+                "welcome_eligibility_reason": enq_reason,
                 "selection": (
                     (getattr(rec, "selection", None) if rec else None)
                     or pe_ch.get("selection")
@@ -944,12 +1015,28 @@ class ConsentService:
                         return v
             return None
 
-        # Honor explicit TeleCRM opt-out booleans (never infer consent from their absence)
-        explicit_global_optout = _parse_bool_consent(_first_val("opted_out"))
+        # Honor explicit TeleCRM opt-out / DNC booleans (never infer consent from their absence)
+        from app.utils.comm_utils import (
+            DO_NOT_CONTACT_FIELD_ALIASES,
+            _GENERAL_CHANNEL_TOKENS,
+            collect_general_consent_entries,
+            extract_field_data_general_consent,
+            extract_telecrm_actions_authorization,
+            get_general_consent_field_keys,
+            is_email_only_permission_text,
+            is_enquiry_only_scope,
+        )
+        explicit_global_optout = _parse_bool_consent(_first_val("opted_out", *DO_NOT_CONTACT_FIELD_ALIASES))
         explicit_mkt_optout = _parse_bool_consent(_first_val("marketing_opted_out"))
-        if explicit_global_optout is True:
+        actions_auth_sync = extract_telecrm_actions_authorization(raw)
+        if explicit_global_optout is True or (actions_auth_sync and actions_auth_sync.get("classification") == "DENIED"):
             if not getattr(lead, "opted_out", False):
-                cls.record_opt_out(db, lead.id, opt_out_type="all", reason="telecrm_opted_out_flag")
+                opt_reason = (
+                    "telecrm_activity_history_opt_out"
+                    if (actions_auth_sync and actions_auth_sync.get("classification") == "DENIED" and explicit_global_optout is not True)
+                    else "telecrm_opted_out_flag"
+                )
+                cls.record_opt_out(db, lead.id, opt_out_type="all", reason=opt_reason)
             recorded["opted_out"] = True
         elif explicit_mkt_optout is True:
             if not getattr(lead, "marketing_opted_out", False):
@@ -1037,6 +1124,10 @@ class ConsentService:
                 if channel in normalized_channels:
                     observed_values.append(True)
                     sel_raw_captured = channel
+                elif channel == "whatsapp" and (normalized_channels & _GENERAL_CHANNEL_TOKENS):
+                    observed_values.append(True)
+                    sel_raw_captured = ",".join(sorted(normalized_channels & _GENERAL_CHANNEL_TOKENS))
+                    scope_raw = scope_raw or "general_communication"
 
             if not observed_values:
                 from app.utils.comm_utils import extract_field_data_channel_consent
@@ -1058,6 +1149,76 @@ class ConsentService:
                     ts_raw = ts_raw if (ts_raw is not None and str(ts_raw).strip() != "") else fd_consent.get("timestamp")
                     ev_raw = ev_raw or fd_consent.get("evidence_ref")
 
+            # General business communication permission (Meta Business Messaging Policy:
+            # does NOT require a WhatsApp-specific checkbox when permission is platform-agnostic)
+            if not observed_values and channel == "whatsapp":
+                gen_nested = collect_general_consent_entries(named_containers)
+                for _, g_entry in gen_nested:
+                    if isinstance(g_entry, dict):
+                        g_txt = g_entry.get("permission_text") or g_entry.get("consent_text") or g_entry.get("disclaimer_text")
+                        if is_email_only_permission_text(g_txt):
+                            continue
+                        g_raw = g_entry.get("granted", g_entry.get("opt_in", g_entry.get("selection", g_entry.get("status"))))
+                        if g_raw is not None and (not isinstance(g_raw, str) or g_raw.strip() != ""):
+                            observed_values.append(_parse_bool_consent(g_raw))
+                            sel_raw_captured = sel_raw_captured or (str(g_raw).strip() if not isinstance(g_raw, bool) else ("true" if g_raw else "false"))
+                        perm_text_raw = perm_text_raw or g_txt
+                        src_raw = src_raw or g_entry.get("source") or g_entry.get("consent_source")
+                        if ts_raw is None or (isinstance(ts_raw, str) and not ts_raw.strip()):
+                            ts_raw = g_entry.get("timestamp") or g_entry.get("at") or g_entry.get("consent_timestamp")
+                        rev_raw = rev_raw or g_entry.get("revoked_at")
+                        ev_raw = ev_raw or g_entry.get("evidence_reference") or g_entry.get("evidence_ref") or g_entry.get("proof_id") or g_entry.get("consent_id")
+                        scope_raw = scope_raw or g_entry.get("scope") or "general_communication"
+                    elif g_entry is not None:
+                        observed_values.append(_parse_bool_consent(g_entry))
+                        sel_raw_captured = sel_raw_captured or (str(g_entry).strip() if not isinstance(g_entry, bool) else ("true" if g_entry else "false"))
+                        scope_raw = scope_raw or "general_communication"
+
+                gen_keys = get_general_consent_field_keys()
+                g_text_fallback = perm_text_raw or _first_val(
+                    "general_permission_text", "communication_permission_text", "permission_text", "consent_text", "disclaimer_text"
+                )
+                if not is_email_only_permission_text(g_text_fallback):
+                    for container in containers:
+                        if not isinstance(container, dict):
+                            continue
+                        for gkey in gen_keys:
+                            if gkey in container and container[gkey] is not None:
+                                gv = container[gkey]
+                                if isinstance(gv, str) and not gv.strip():
+                                    continue
+                                observed_values.append(_parse_bool_consent(gv))
+                                sel_raw_captured = sel_raw_captured or (str(gv).strip() if not isinstance(gv, bool) else ("true" if gv else "false"))
+                                perm_text_raw = perm_text_raw or g_text_fallback
+                                scope_raw = scope_raw or "general_communication"
+
+                if not observed_values:
+                    fd_gen = extract_field_data_general_consent(raw, raw_source=getattr(lead, "source", None))
+                    if fd_gen is not None:
+                        if fd_gen.get("conflict"):
+                            observed_values.extend([True, False])
+                        elif fd_gen.get("ambiguous"):
+                            observed_values.append(None)
+                        elif fd_gen.get("granted") is not None:
+                            observed_values.append(bool(fd_gen.get("granted")))
+                        sel_raw_captured = sel_raw_captured or fd_gen.get("raw_selection")
+                        perm_text_raw = perm_text_raw or fd_gen.get("permission_text")
+                        src_raw = src_raw or fd_gen.get("source")
+                        ts_raw = ts_raw if (ts_raw is not None and str(ts_raw).strip() != "") else fd_gen.get("timestamp")
+                        ev_raw = ev_raw or fd_gen.get("evidence_ref")
+                        scope_raw = scope_raw or "general_communication"
+
+                if not observed_values and actions_auth_sync and actions_auth_sync.get("classification") == "GENERAL_PERMISSION":
+                    if actions_auth_sync.get("timestamp"):
+                        observed_values.append(True)
+                        sel_raw_captured = sel_raw_captured or "activity_history_permission"
+                        perm_text_raw = perm_text_raw or actions_auth_sync.get("text")
+                        src_raw = src_raw or actions_auth_sync.get("source")
+                        ts_raw = ts_raw if (ts_raw is not None and str(ts_raw).strip() != "") else actions_auth_sync.get("timestamp")
+                        ev_raw = ev_raw or actions_auth_sync.get("evidence_ref")
+                        scope_raw = scope_raw or actions_auth_sync.get("scope") or "general_communication"
+                        recorded_by_val = "telecrm_activity_history"
+
             if not observed_values:
                 continue
 
@@ -1071,7 +1232,7 @@ class ConsentService:
             if src_raw is None:
                 src_raw = _first_val(*(f"{pfx}_consent_source" for pfx in ch_aliases))
                 if src_raw is None or not str(src_raw).strip():
-                    src_raw = _first_val("consent_source", "opt_in_source")
+                    src_raw = _first_val("general_consent_source", "consent_source", "opt_in_source")
                 if src_raw is None or not str(src_raw).strip():
                     src_raw = resolve_campaign_provenance_source(
                         getattr(lead, "source", None), raw, list(containers)
@@ -1085,6 +1246,8 @@ class ConsentService:
                 )
                 if ts_raw is None or str(ts_raw).strip() == "":
                     ts_raw = _first_val(
+                        "general_consent_timestamp",
+                        "general_consent_at",
                         "consent_timestamp",
                         "consent_at",
                         "opt_in_timestamp",
@@ -1251,6 +1414,513 @@ class ConsentService:
             recorded[channel] = rec.id
 
         return recorded
+
+    @classmethod
+    def get_campaign_level_whatsapp_authorizations(cls) -> list[Dict[str, Any]]:
+        """
+        Parse and strictly validate verified campaign/form-level communication authorizations
+        from `settings.CAMPAIGN_LEVEL_WHATSAPP_AUTHORIZATIONS`.
+
+        Each entry MUST be an object containing:
+          - At least one exact match key: `form_id`, `campaign_id`, or `campaign_source`
+          - `authorization_ref` (non-placeholder, non-fallback reference string)
+          - `scope` (general business communication / marketing / whatsapp / enquiry_response;
+            never email-only)
+          - `authorized_at` (valid non-future ISO-8601 timestamp)
+        Optional:
+          - `business_name` (defaults to 'Analytics Avenue')
+          - `authorized_by` (defaults to 'admin_config')
+          - `source` (defaults to 'verified_campaign_authorization')
+          - `permission_text` (factual wording from campaign/form disclosure)
+
+        Scales dynamically to ALL eligible fresh leads from that campaign/form with zero
+        per-lead configuration. Fails closed on malformed JSON, placeholders, future
+        timestamps, email-only scopes, or conflicting duplicate match keys.
+        """
+        import json as _json
+        from app.config import settings
+        from app.utils.comm_utils import is_generated_fallback_evidence_ref
+
+        raw_cfg = getattr(settings, "CAMPAIGN_LEVEL_WHATSAPP_AUTHORIZATIONS", "[]")
+        if raw_cfg is None or (isinstance(raw_cfg, str) and not raw_cfg.strip()):
+            return []
+
+        if isinstance(raw_cfg, str):
+            try:
+                parsed = _json.loads(raw_cfg)
+            except (_json.JSONDecodeError, TypeError) as err:
+                logger.error(f"CAMPAIGN_AUTH_CONFIG_INVALID | error={err}")
+                return []
+        elif isinstance(raw_cfg, (list, tuple)):
+            parsed = list(raw_cfg)
+        else:
+            logger.error(f"CAMPAIGN_AUTH_CONFIG_INVALID | type={type(raw_cfg).__name__}")
+            return []
+
+        if not isinstance(parsed, list):
+            logger.error("CAMPAIGN_AUTH_CONFIG_INVALID | expected_json_array")
+            return []
+
+        allowed_scope_tokens = (
+            "whatsapp", "general", "communication", "marketing", "all",
+            "enquiry", "inquiry", "acknowledgement", "welcome",
+        )
+        by_key: Dict[tuple[str, str], Dict[str, Any]] = {}
+        conflicts: set[tuple[str, str]] = set()
+        now_utc = datetime.now(tz=timezone.utc)
+
+        for idx, item in enumerate(parsed):
+            if not isinstance(item, dict):
+                continue
+
+            match_pairs: list[tuple[str, str]] = []
+            for key_name in ("form_id", "campaign_id", "campaign_source"):
+                val = item.get(key_name)
+                if val is not None and str(val).strip() and not cls._is_placeholder_value(str(val)):
+                    match_pairs.append((key_name, str(val).strip().lower()))
+            if not match_pairs:
+                logger.warning(f"CAMPAIGN_AUTH_REJECTED | index={idx} | reason=missing_campaign_match_key")
+                continue
+
+            auth_ref = str(
+                item.get("authorization_ref")
+                or item.get("evidence_ref")
+                or item.get("evidence_reference")
+                or ""
+            ).strip()
+            if cls._is_placeholder_value(auth_ref) or is_generated_fallback_evidence_ref(auth_ref):
+                logger.warning(f"CAMPAIGN_AUTH_REJECTED | index={idx} | reason=invalid_authorization_ref")
+                continue
+
+            scope = str(item.get("scope") or "").strip()
+            scope_low = scope.lower()
+            if cls._is_placeholder_value(scope):
+                logger.warning(f"CAMPAIGN_AUTH_REJECTED | index={idx} | reason=missing_scope")
+                continue
+            if ("email" in scope_low or "e-mail" in scope_low) and not any(
+                t in scope_low for t in ("whatsapp", "general", "communication", "all", "wa")
+            ):
+                logger.warning(f"CAMPAIGN_AUTH_REJECTED | index={idx} | reason=email_only_scope:{scope}")
+                continue
+            if not any(t in scope_low for t in allowed_scope_tokens) and not re.search(r"\bwa\b|wa_", scope_low):
+                logger.warning(f"CAMPAIGN_AUTH_REJECTED | index={idx} | reason=invalid_scope:{scope}")
+                continue
+
+            ts_raw = item.get("authorized_at") or item.get("consent_timestamp") or item.get("timestamp")
+            ts_iso = _parse_optional_timestamp(ts_raw)
+            if not ts_iso:
+                logger.warning(f"CAMPAIGN_AUTH_REJECTED | index={idx} | reason=invalid_authorized_at")
+                continue
+            ts_dt = datetime.fromisoformat(ts_iso)
+            if ts_dt > now_utc + timedelta(minutes=5):
+                logger.warning(f"CAMPAIGN_AUTH_REJECTED | index={idx} | reason=future_authorized_at")
+                continue
+
+            raw_src = item.get("source")
+            src = str(raw_src).strip() if raw_src is not None and str(raw_src).strip() else "verified_campaign_authorization"
+            if cls._is_placeholder_value(src):
+                logger.warning(f"CAMPAIGN_AUTH_REJECTED | index={idx} | reason=invalid_source")
+                continue
+
+            raw_by = item.get("authorized_by")
+            auth_by = str(raw_by).strip() if raw_by is not None and str(raw_by).strip() else "admin_config"
+            if cls._is_placeholder_value(auth_by):
+                logger.warning(f"CAMPAIGN_AUTH_REJECTED | index={idx} | reason=invalid_authorized_by")
+                continue
+
+            biz_name = str(item.get("business_name") or "Analytics Avenue").strip() or "Analytics Avenue"
+            raw_text = item.get("permission_text")
+            perm_text = (
+                str(raw_text).strip()
+                if raw_text is not None and str(raw_text).strip()
+                else f"Verified campaign-level communication authorization for {biz_name} ({auth_ref})."
+            )
+
+            entry = {
+                "match_pairs": tuple(match_pairs),
+                "authorization_ref": auth_ref,
+                "scope": scope,
+                "authorized_at": ts_dt,
+                "authorized_at_iso": ts_iso,
+                "authorized_by": auth_by,
+                "source": src,
+                "business_name": biz_name,
+                "permission_text": perm_text,
+            }
+            for mp in match_pairs:
+                if mp in by_key:
+                    prev = by_key[mp]
+                    if (
+                        prev["authorization_ref"] != auth_ref
+                        or prev["scope"] != scope
+                        or prev["authorized_at_iso"] != ts_iso
+                    ):
+                        conflicts.add(mp)
+                        logger.warning(f"CAMPAIGN_AUTH_REJECTED | match={mp} | reason=conflicting_duplicate_entries")
+                else:
+                    by_key[mp] = entry
+
+        for mp in conflicts:
+            by_key.pop(mp, None)
+
+        seen_ids: set[int] = set()
+        results: list[Dict[str, Any]] = []
+        for entry in by_key.values():
+            if id(entry) not in seen_ids:
+                seen_ids.add(id(entry))
+                results.append(entry)
+        return results
+
+    @classmethod
+    def match_campaign_level_whatsapp_authorization(
+        cls,
+        lead: Optional[models.Lead],
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Match a lead strictly by exact normalized form_id, campaign_id, or campaign_source
+        against verified campaign-level authorizations. Never uses wildcards or substrings.
+        """
+        if not lead:
+            return None
+        entries = cls.get_campaign_level_whatsapp_authorizations()
+        if not entries:
+            return None
+
+        raw_data = getattr(lead, "data", None)
+        from app.utils.comm_utils import collect_payload_containers
+        named_containers, _ = collect_payload_containers(raw_data if isinstance(raw_data, dict) else {})
+        containers = [c for _, c in named_containers]
+
+        def _collect_vals(col_val: Any, *keys: str) -> set[str]:
+            out: set[str] = set()
+            if col_val is not None and str(col_val).strip():
+                out.add(str(col_val).strip().lower())
+            for c in containers:
+                for k in keys:
+                    v = c.get(k)
+                    if v is not None and str(v).strip():
+                        out.add(str(v).strip().lower())
+            return out
+
+        lead_form_ids = _collect_vals(
+            getattr(lead, "fb_form_id", None),
+            "fb_form_id", "facebook_form_id", "meta_form_id", "leadgen_form_id", "form_id",
+        )
+        lead_campaign_ids = _collect_vals(
+            getattr(lead, "fb_campaign_id", None),
+            "fb_campaign_id", "facebook_campaign_id", "meta_campaign_id", "campaign_id", "utm_campaign_id", "ad_campaign_id",
+        )
+        lead_sources = _collect_vals(
+            getattr(lead, "source", None),
+            "source", "lead_source", "leadSource", "campaign", "utm_campaign", "utm_source",
+        )
+        norm_src = getattr(lead, "source_normalized", None)
+        if norm_src and str(norm_src).strip().lower() not in ("", "unknown", "other"):
+            lead_sources.add(str(norm_src).strip().lower())
+
+        lead_map = {
+            "form_id": lead_form_ids,
+            "campaign_id": lead_campaign_ids,
+            "campaign_source": lead_sources,
+        }
+        for entry in entries:
+            for k, expected_val in entry["match_pairs"]:
+                if expected_val in lead_map.get(k, set()):
+                    return {**entry, "matched_key": k, "matched_value": expected_val}
+        return None
+
+    @classmethod
+    def sync_verified_campaign_authorization(
+        cls,
+        db: Session,
+        lead: Optional[models.Lead],
+        *,
+        request_id: Optional[str] = None,
+    ) -> Optional[models.LeadConsentRecord]:
+        """
+        Persist a genuine LeadConsentRecord when a fresh, non-historical, non-opted-out lead
+        belongs to a verified campaign/form authorization in CAMPAIGN_LEVEL_WHATSAPP_AUTHORIZATIONS.
+
+        Preserves ALL opt-outs, revocations, denials, conflicts, historical imports, and
+        existing LeadConsentRecord entries. Never modifies email consent.
+        """
+        if not lead or not getattr(lead, "id", None):
+            return None
+        if getattr(lead, "historical_import", False):
+            return None
+        if getattr(lead, "deleted", False) or getattr(lead, "is_duplicate", False):
+            return None
+
+        entry = cls.match_campaign_level_whatsapp_authorization(lead)
+        if entry is None:
+            return None
+
+        from app.utils.comm_utils import format_e164_phone, mask_phone, validate_phone_number
+        req_prefix = f"[{request_id}] " if request_id else ""
+        if (
+            getattr(lead, "opted_out", False)
+            or getattr(lead, "marketing_opted_out", False)
+            or getattr(lead, "whatsapp_opted_out", False)
+        ):
+            return None
+
+        existing_rec = (
+            db.query(models.LeadConsentRecord)
+            .filter(
+                models.LeadConsentRecord.lead_id == lead.id,
+                models.LeadConsentRecord.channel == "whatsapp",
+            )
+            .order_by(models.LeadConsentRecord.id.desc())
+            .first()
+        )
+        if existing_rec is not None:
+            return None
+
+        auth_dt: datetime = entry["authorized_at"]
+        is_valid_ph, clean_digits, _ = validate_phone_number(getattr(lead, "phone", None))
+        if is_valid_ph:
+            phone_e164 = format_e164_phone(clean_digits)
+            phone_variants = {clean_digits, phone_e164}
+            if len(clean_digits) == 12 and clean_digits.startswith("91"):
+                phone_variants.add(clean_digits[2:])
+                phone_variants.add(f"0{clean_digits[2:]}")
+            sibling_leads = (
+                db.query(models.Lead)
+                .filter(models.Lead.id != lead.id, models.Lead.phone.in_(list(phone_variants)))
+                .all()
+            )
+            for sib in sibling_leads:
+                if getattr(sib, "deleted", False):
+                    continue
+                if format_e164_phone(getattr(sib, "phone", None)) != phone_e164:
+                    continue
+                if (
+                    getattr(sib, "opted_out", False)
+                    or getattr(sib, "marketing_opted_out", False)
+                    or getattr(sib, "whatsapp_opted_out", False)
+                ):
+                    return None
+                sib_rec = (
+                    db.query(models.LeadConsentRecord)
+                    .filter(
+                        models.LeadConsentRecord.lead_id == sib.id,
+                        models.LeadConsentRecord.channel == "whatsapp",
+                    )
+                    .order_by(models.LeadConsentRecord.id.desc())
+                    .first()
+                )
+                if sib_rec is not None and (sib_rec.revoked_at is not None or not sib_rec.consent_granted):
+                    sib_ref = sib_rec.revoked_at or sib_rec.consent_timestamp
+                    if sib_ref is None:
+                        return None
+                    if sib_ref.tzinfo is None:
+                        sib_ref = sib_ref.replace(tzinfo=timezone.utc)
+                    if sib_ref >= auth_dt:
+                        return None
+        else:
+            phone_e164 = None
+
+        curr_eval = HistoricalTeleCRMCampaignService.evaluate_channel_consent(
+            db, lead, "whatsapp", require_provenance=True
+        )
+        if (
+            curr_eval.status != "UNAVAILABLE_PENDING_REVIEW"
+            or str(curr_eval.exclusion_reason or "").upper() not in ("", "CONSENT_EVIDENCE_UNAVAILABLE_PENDING_REVIEW")
+        ):
+            return None
+
+        rec = HistoricalTeleCRMCampaignService.record_consent(
+            db=db,
+            lead_id=lead.id,
+            channel="whatsapp",
+            consent_granted=True,
+            consent_source=entry["source"],
+            consent_timestamp=auth_dt,
+            evidence_reference=entry["authorization_ref"],
+            recorded_by=entry["authorized_by"],
+            selection="verified_campaign_authorization",
+            permission_text=entry["permission_text"],
+            permission_scope=entry["scope"],
+        )
+
+        pe = dict(lead.permission_evidence) if isinstance(getattr(lead, "permission_evidence", None), dict) else {}
+        pe_channels = dict(pe.get("channels")) if isinstance(pe.get("channels"), dict) else {}
+        pe_channels["whatsapp"] = {
+            "selection": "verified_campaign_authorization",
+            "permission_text": entry["permission_text"],
+            "source": entry["source"],
+            "timestamp": entry["authorized_at_iso"],
+            "revoked_at": None,
+            "scope": entry["scope"],
+            "evidence_ref": entry["authorization_ref"],
+            "recorded_by": entry["authorized_by"],
+            "classification": "CAMPAIGN_PERMISSION_GRANTED",
+        }
+        pe["channels"] = pe_channels
+        lead.permission_evidence = pe
+
+        db.add(
+            models.AuditLog(
+                event_type="CAMPAIGN_LEVEL_AUTHORIZATION_MATCHED",
+                lead_id=lead.id,
+                phone=phone_e164,
+                details={
+                    "channel": "whatsapp",
+                    "matched_key": entry["matched_key"],
+                    "matched_value": entry["matched_value"],
+                    "scope": entry["scope"],
+                    "authorization_ref": entry["authorization_ref"],
+                    "authorized_at": entry["authorized_at_iso"],
+                    "source": entry["source"],
+                    "consent_record_id": rec.id,
+                },
+                severity="info",
+            )
+        )
+        db.commit()
+        db.refresh(lead)
+        logger.info(
+            f"{req_prefix}CAMPAIGN_LEVEL_AUTHORIZATION_GRANTED | lead_id={lead.id} | "
+            f"phone={mask_phone(phone_e164) if phone_e164 else 'none'} | "
+            f"match={entry['matched_key']}:{entry['matched_value']} | "
+            f"auth_ref={entry['authorization_ref']} | scope={entry['scope']} | consent_record_id={rec.id}"
+        )
+        return rec
+
+    @classmethod
+    def evaluate_enquiry_response_whatsapp_authorization(
+        cls,
+        db: Optional[Session],
+        lead: Optional[models.Lead],
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Evaluate whether a fresh lead has genuine ONE-TIME welcome acknowledgement
+        authorization on WhatsApp (NEVER grants recurring promotional marketing!):
+          1. Existing customer-initiated WhatsApp conversation (`last_customer_message_at`
+             or inbound `Conversation` row)
+          2. Documented enquiry-response authorization fields in TeleCRM payload
+             (e.g. `enquiry_response_consent`, `callback_requested`, `requested_details`,
+              `contact_preference`/`preferred_channel` = whatsapp/any/chat)
+          3. Documented enquiry-response request in TeleCRM `actions` / activity history
+          4. Verified campaign-level authorization with enquiry-response scope
+
+        Returns None for bare phone numbers lacking any factual authorization evidence.
+        """
+        if not lead or getattr(lead, "historical_import", False):
+            return None
+
+        # 1. Existing customer-initiated WhatsApp conversation
+        last_cust = getattr(lead, "last_customer_message_at", None)
+        if last_cust is not None:
+            return {
+                "status": "CUSTOMER_INITIATED_WHATSAPP",
+                "reason": "customer_initiated_whatsapp_conversation",
+                "consent_source": "inbound_whatsapp_conversation",
+                "consent_timestamp": _parse_optional_timestamp(last_cust),
+                "evidence_ref": "inbound_customer_message",
+            }
+        if db is not None and getattr(lead, "id", None) is not None:
+            inbound_conv = (
+                db.query(models.Conversation)
+                .filter(
+                    models.Conversation.lead_id == lead.id,
+                    models.Conversation.direction.in_(["incoming", "inbound"]),
+                )
+                .order_by(models.Conversation.id.desc())
+                .first()
+            )
+            if isinstance(inbound_conv, models.Conversation):
+                return {
+                    "status": "CUSTOMER_INITIATED_WHATSAPP",
+                    "reason": "customer_initiated_whatsapp_conversation",
+                    "consent_source": "inbound_whatsapp_conversation",
+                    "consent_timestamp": _parse_optional_timestamp(getattr(inbound_conv, "timestamp", None))
+                    or _parse_optional_timestamp(getattr(lead, "created_at", None)),
+                    "evidence_ref": f"conversation:{inbound_conv.id}",
+                }
+
+        from app.utils.comm_utils import (
+            ENQUIRY_RESPONSE_FIELD_ALIASES,
+            collect_payload_containers,
+            extract_telecrm_actions_authorization,
+            resolve_campaign_provenance_source,
+        )
+        raw_data = lead.data if isinstance(getattr(lead, "data", None), dict) else {}
+        named_containers, _ = collect_payload_containers(raw_data)
+        plain_containers = [c for _, c in named_containers]
+
+        def _first_non_empty(*keys: str) -> Any:
+            for c in plain_containers:
+                for k in keys:
+                    v = c.get(k)
+                    if v is not None and (not isinstance(v, str) or v.strip() != ""):
+                        return v
+            return None
+
+        # 2. Explicit enquiry-response authorization fields / contact preference
+        ts_fallback = _parse_optional_timestamp(
+            _first_non_empty(
+                "consent_timestamp", "consent_at", "leadgen_created_time",
+                "form_submitted_at", "source_timestamp", "created_on", "createdAt", "created_at",
+            )
+            or getattr(lead, "source_timestamp", None)
+            or getattr(lead, "first_seen_at", None)
+            or getattr(lead, "created_at", None)
+        )
+        src_fallback = (
+            resolve_campaign_provenance_source(getattr(lead, "source", None), raw_data, plain_containers)
+            or (f"telecrm_enquiry:{lead.lead_id}" if getattr(lead, "lead_id", None) else "telecrm_enquiry")
+        )
+
+        # Contact preference explicitly indicating WhatsApp or any messaging channel
+        pref_val = _first_non_empty("contact_preference", "preferred_channel", "preferred_contact_method")
+        if pref_val is not None and isinstance(pref_val, str):
+            pref_low = pref_val.strip().lower()
+            if pref_low in ("whatsapp", "wa", "whatsapp_and_email", "email_and_whatsapp", "any", "all"):
+                if ts_fallback:
+                    return {
+                        "status": "ENQUIRY_RESPONSE_AUTHORIZED",
+                        "reason": "preferred_channel_authorized",
+                        "consent_source": src_fallback,
+                        "consent_timestamp": ts_fallback,
+                        "evidence_ref": f"preferred_channel:{pref_low}",
+                    }
+
+        for c in plain_containers:
+            for ekey in ENQUIRY_RESPONSE_FIELD_ALIASES:
+                if ekey in c and c[ekey] is not None:
+                    if _parse_bool_consent(c[ekey]) is True and ts_fallback:
+                        return {
+                            "status": "ENQUIRY_RESPONSE_AUTHORIZED",
+                            "reason": "documented_enquiry_response_authorization",
+                            "consent_source": src_fallback,
+                            "consent_timestamp": ts_fallback,
+                            "evidence_ref": f"telecrm_field:{ekey}",
+                        }
+
+        # 3. Documented enquiry-response request in TeleCRM actions / activity history
+        act_auth = extract_telecrm_actions_authorization(raw_data)
+        if act_auth and act_auth.get("classification") == "ENQUIRY_RESPONSE" and act_auth.get("timestamp"):
+            return {
+                "status": "ENQUIRY_RESPONSE_AUTHORIZED",
+                "reason": "telecrm_activity_enquiry_request",
+                "consent_source": act_auth.get("source") or "telecrm_activity_history",
+                "consent_timestamp": act_auth.get("timestamp"),
+                "evidence_ref": act_auth.get("evidence_ref"),
+            }
+
+        # 4. Verified campaign-level authorization with enquiry-response-only scope
+        camp_match = cls.match_campaign_level_whatsapp_authorization(lead)
+        if camp_match is not None:
+            return {
+                "status": "CAMPAIGN_PERMISSION_GRANTED",
+                "reason": "verified_campaign_level_permission",
+                "consent_source": camp_match["source"],
+                "consent_timestamp": camp_match["authorized_at_iso"],
+                "evidence_ref": camp_match["authorization_ref"],
+            }
+
+        return None
 
     @classmethod
     def get_preauthorized_whatsapp_test_contacts(cls) -> list[Dict[str, Any]]:
@@ -2505,11 +3175,16 @@ def evaluate_lead_consent(
     """Unified consent check wrapping ConsentService & HistoricalTeleCRMCampaignService.
 
     `message_purpose`:
-      - "MARKETING" (default): requires explicit affirmative consent with genuine source & timestamp.
-        Used for all recurring sequences, newsletters, campaigns, and Meta MARKETING WhatsApp templates.
-      - "ENQUIRY_RESPONSE": ONLY valid for the one-time welcome email answering a genuinely fresh
-        educational enquiry (`channel="email"`, `historical_import=False`, non-opted-out, no explicit
-        denial/revocation/conflict). Never fabricates LeadConsentRecord rows.
+      - "MARKETING" (default): requires explicit channel-specific permission, genuine general
+        business communication permission (per Meta Business Messaging Policy — no WhatsApp-specific
+        checkbox required), or verified non-enquiry-only campaign-level permission. Used for all
+        recurring sequences, newsletters, campaigns, and Day 1–40 / smart intake follow-ups.
+      - "WELCOME_ACKNOWLEDGEMENT": used for the ONE-TIME welcome acknowledgement template
+        (`aa_freshlead_welcome_v1`). Accepts all MARKETING bases PLUS documented enquiry-response
+        authorization, verified enquiry-scoped campaign-level permission, or existing
+        customer-initiated WhatsApp conversation. Never accepts bare phone numbers with zero evidence.
+      - "ENQUIRY_RESPONSE": used for the one-time welcome email (and WhatsApp enquiry ack).
+        Never fabricates LeadConsentRecord rows.
     """
     norm_channel = normalize_consent_channel(
         channel,
@@ -2615,8 +3290,8 @@ def evaluate_lead_consent(
             active_db = own_db
 
         ev = ConsentService.evaluate_channel_consent(active_db, lead, norm_channel, require_provenance=True)
+        purpose_norm = str(message_purpose or "MARKETING").strip().upper()
         if not ev.granted:
-            purpose_norm = str(message_purpose or "MARKETING").strip().upper()
             if purpose_norm == "ENQUIRY_RESPONSE" and norm_channel == "email":
                 from app.config import settings
                 if (
@@ -2638,6 +3313,58 @@ def evaluate_lead_consent(
                         ),
                         evidence_ref="fresh_educational_enquiry_response",
                     )
+            if norm_channel == "whatsapp" and not getattr(lead, "historical_import", False):
+                from app.config import settings
+                excl_up = str(ev.exclusion_reason or "").upper()
+                is_clean_missing = (
+                    ev.status == "UNAVAILABLE_PENDING_REVIEW"
+                    and excl_up in ("", "CONSENT_EVIDENCE_UNAVAILABLE_PENDING_REVIEW")
+                )
+                is_enquiry_only_block = (
+                    ev.status == "UNAVAILABLE_PENDING_REVIEW"
+                    and excl_up == "ENQUIRY_RESPONSE_ONLY_NOT_MARKETING"
+                )
+                # Verified campaign-level permission (zero per-lead config) for MARKETING
+                if is_clean_missing and purpose_norm == "MARKETING":
+                    from app.utils.comm_utils import is_enquiry_only_scope
+                    camp_match = ConsentService.match_campaign_level_whatsapp_authorization(lead)
+                    if camp_match is not None and not is_enquiry_only_scope(camp_match.get("scope")):
+                        return ConsentDecision(
+                            allowed=True,
+                            channel="whatsapp",
+                            status="CAMPAIGN_PERMISSION_GRANTED",
+                            reason="verified_campaign_level_permission",
+                            consent_source=camp_match["source"],
+                            consent_timestamp=camp_match["authorized_at_iso"],
+                            evidence_ref=camp_match["authorization_ref"],
+                        )
+                # One-time welcome acknowledgement bases (NEVER granted for recurring MARKETING)
+                if (
+                    purpose_norm in ("ENQUIRY_RESPONSE", "WELCOME_ACKNOWLEDGEMENT")
+                    and bool(getattr(settings, "ENQUIRY_RESPONSE_WHATSAPP_ENABLED", True))
+                    and (is_clean_missing or is_enquiry_only_block)
+                ):
+                    if is_enquiry_only_block:
+                        return ConsentDecision(
+                            allowed=True,
+                            channel="whatsapp",
+                            status="ENQUIRY_RESPONSE_AUTHORIZED",
+                            reason="documented_enquiry_response_authorization",
+                            consent_source=ev.consent_source or "telecrm_enquiry",
+                            consent_timestamp=ev.consent_timestamp,
+                            evidence_ref=ev.evidence_ref,
+                        )
+                    enq_auth = ConsentService.evaluate_enquiry_response_whatsapp_authorization(active_db, lead)
+                    if enq_auth is not None:
+                        return ConsentDecision(
+                            allowed=True,
+                            channel="whatsapp",
+                            status=enq_auth["status"],
+                            reason=enq_auth["reason"],
+                            consent_source=enq_auth.get("consent_source"),
+                            consent_timestamp=enq_auth.get("consent_timestamp"),
+                            evidence_ref=enq_auth.get("evidence_ref"),
+                        )
             return ConsentDecision(
                 allowed=False,
                 channel=norm_channel,
@@ -2647,6 +3374,34 @@ def evaluate_lead_consent(
                 consent_timestamp=ev.consent_timestamp,
                 evidence_ref=ev.evidence_ref,
             )
+
+        # Enforce enquiry-only scope restriction on LeadConsentRecord rows for recurring MARKETING
+        if (
+            norm_channel == "whatsapp"
+            and purpose_norm == "MARKETING"
+            and active_db is not None
+            and getattr(lead, "id", None) is not None
+        ):
+            from app.utils.comm_utils import is_enquiry_only_scope
+            latest_rec = (
+                active_db.query(models.LeadConsentRecord)
+                .filter(
+                    models.LeadConsentRecord.lead_id == lead.id,
+                    models.LeadConsentRecord.channel == "whatsapp",
+                )
+                .order_by(models.LeadConsentRecord.id.desc())
+                .first()
+            )
+            if latest_rec is not None and is_enquiry_only_scope(getattr(latest_rec, "permission_scope", None)):
+                return ConsentDecision(
+                    allowed=False,
+                    channel="whatsapp",
+                    status="UNAVAILABLE_PENDING_REVIEW",
+                    reason="enquiry_response_only_not_marketing",
+                    consent_source=ev.consent_source,
+                    consent_timestamp=ev.consent_timestamp,
+                    evidence_ref=ev.evidence_ref,
+                )
 
         src = str(ev.consent_source).strip() if ev.consent_source else ""
         ts_iso = _parse_optional_timestamp(ev.consent_timestamp)
@@ -2668,11 +3423,16 @@ def evaluate_lead_consent(
                 consent_source=src,
                 evidence_ref=ev.evidence_ref,
             )
+        granted_reason = (
+            "general_permission_granted"
+            if ev.status == "GENERAL_PERMISSION_GRANTED"
+            else "consent_granted"
+        )
         return ConsentDecision(
             allowed=True,
             channel=norm_channel,
-            status="GRANTED",
-            reason="consent_granted",
+            status=ev.status if ev.status in ("GRANTED", "GENERAL_PERMISSION_GRANTED") else "GRANTED",
+            reason=granted_reason,
             consent_source=src,
             consent_timestamp=ts_iso,
             evidence_ref=ev.evidence_ref,

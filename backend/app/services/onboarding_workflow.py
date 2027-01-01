@@ -1083,15 +1083,21 @@ class OnboardingWorkflow:
             )
             return {"scheduled": False, "reason": "already_sent_or_queued"}
 
-        # Consent check (MARKETING template requires explicit WhatsApp consent)
-        # For explicitly registered pre-authorized test contacts, resolve genuine
-        # authorization reference/scope/timestamp (strict E.164 match, preserves opt-outs/revocations).
+        # Consent check: one-time welcome acknowledgement (`aa_freshlead_welcome_v1`)
+        # supports channel-specific opt-in, general business communication permission
+        # (Meta policy: WhatsApp-specific checkbox not required), verified campaign-level
+        # authorization, documented enquiry-response authorization, or existing
+        # customer-initiated WhatsApp conversation. Optional test-contact allowlist
+        # remains supported as a testing mechanism only.
         from app.services.consent_service import ConsentService, evaluate_lead_consent
+        ConsentService.sync_verified_campaign_authorization(db, lead, request_id=req_id)
         ConsentService.sync_preauthorized_whatsapp_test_contact(db, lead, request_id=req_id)
-        wa_consent = evaluate_lead_consent(db, lead, "whatsapp", lead_id=lead.id)
+        wa_consent = evaluate_lead_consent(
+            db, lead, "whatsapp", lead_id=lead.id, message_purpose="WELCOME_ACKNOWLEDGEMENT"
+        )
         logger.info(
             f"[{req_id}] CHANNEL_AUTHORIZATION_RESOLVED | lead_id={lead.id} | "
-            f"channel=whatsapp | purpose=MARKETING | allowed={wa_consent.allowed} | "
+            f"channel=whatsapp | purpose=WELCOME_ACKNOWLEDGEMENT | allowed={wa_consent.allowed} | "
             f"status={wa_consent.status} | reason={wa_consent.reason} | "
             f"source={wa_consent.consent_source or 'none'} | timestamp={_utc_iso(datetime.now(tz=timezone.utc))}"
         )
@@ -1484,9 +1490,9 @@ class OnboardingWorkflow:
             actionable_reason = None
             if awaiting_perm:
                 actionable_reason = (
-                    "WhatsApp opt-in field missing from campaign payload; add campaign WhatsApp permission mapping or record verified evidence."
+                    "No verified communication permission (general business permission, enquiry-response authorization, verified campaign permission, or inbound WhatsApp message) was found in the TeleCRM lead data. A WhatsApp-specific checkbox is not required."
                     if channel_name == "whatsapp"
-                    else "Email marketing permission evidence missing; one-time enquiry response email is separate from recurring marketing."
+                    else "No verified communication permission evidence was found for recurring marketing emails. One-time enquiry acknowledgement emails are evaluated separately."
                 )
             elif disp == "OPTED_OUT":
                 actionable_reason = f"Recipient opted out ({eff_supp_reason or 'opt_out'}). Automated outreach is blocked."

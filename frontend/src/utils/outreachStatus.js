@@ -32,11 +32,31 @@ const CONSENT_SUPPRESSED_STATES = new Set([
 
 const HUMAN_REASON_MAP = {
   consent_evidence_unavailable_pending_review:
-    'Campaign WhatsApp opt-in was not included in the TeleCRM payload. Enable opt-in field capture at the campaign source to dispatch automatically.',
+    'No verified communication permission (general business permission, enquiry-response authorization, verified campaign permission, or inbound WhatsApp message) was found in the TeleCRM lead data.',
   missing_consent_source:
-    'Opt-in flag present without a valid campaign/form source identifier.',
+    'Communication permission signal found without a valid capture source or campaign identifier.',
   missing_consent_timestamp:
-    'Opt-in flag present without a valid submission timestamp.',
+    'Communication permission signal found without a valid submission timestamp.',
+  ambiguous_consent_value:
+    'Communication permission value in the TeleCRM payload is ambiguous and could not be verified.',
+  conflicting_consent_signals:
+    'Conflicting grant and denial signals were found for this contact. Suppressed safely pending review.',
+  invalid_consent_source:
+    'Communication permission source is a placeholder or invalid marker.',
+  invalid_consent_timestamp:
+    'Communication permission timestamp could not be parsed.',
+  future_consent_timestamp:
+    'Communication permission timestamp is in the future and was rejected.',
+  invalid_evidence_reference:
+    'Communication permission evidence reference is invalid or a placeholder.',
+  enquiry_response_only_not_marketing:
+    'Lead has one-time enquiry-response authorization only, which does not authorize recurring marketing follow-ups.',
+  activity_history_opt_out_or_denial:
+    'Explicit opt-out or denial was recorded in TeleCRM activity history.',
+  explicit_do_not_contact:
+    'Lead is marked Do Not Contact (DNC/DND).',
+  outbound_automation_disabled:
+    'Outbound automation is currently disabled in server configuration.',
   channel_consent_denied:
     'Recipient explicitly declined outreach on this channel.',
   consent_revoked_or_denied:
@@ -53,9 +73,13 @@ const HUMAN_REASON_MAP = {
     'Historical CRM import — automated outreach is permanently disabled.',
 };
 
-export function formatActionableReason(reason) {
+export function formatActionableReason(reason, channel = null) {
   if (!reason) return null;
   const key = String(reason).trim().toLowerCase();
+  const normCh = String(channel || '').toLowerCase();
+  if (key === 'consent_evidence_unavailable_pending_review' && (normCh === 'email' || normCh === 'welcome_email')) {
+    return 'No verified communication permission evidence was found for marketing emails. One-time enquiry acknowledgement emails are evaluated separately.';
+  }
   if (HUMAN_REASON_MAP[key]) return HUMAN_REASON_MAP[key];
   if (key.startsWith('invalid_phone')) {
     return `Phone number failed validation (${reason}). Fix the phone number to enable WhatsApp.`;
@@ -197,7 +221,7 @@ export function resolveChannelDisplayStatus(channel, statusInfo, options = {}) {
     label,
     category,
     reason,
-    actionableReason: formatActionableReason(reason),
+    actionableReason: formatActionableReason(reason, normChannel),
     awaitingDeliveryConfirmation,
     isStaleQueued,
     isSuppressed: category === 'suppressed',

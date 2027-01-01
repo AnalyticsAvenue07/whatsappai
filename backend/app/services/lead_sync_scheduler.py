@@ -1086,6 +1086,9 @@ class LeadSyncScheduler:
                                 logger.error(f"EXISTING_LEAD_EMAIL_RECONCILE_ERROR | lead_id={existing_lead.id} | error={ex_em_err}")
 
                         from app.services.consent_service import ConsentService
+                        ConsentService.sync_verified_campaign_authorization(
+                            db, existing_lead, request_id=exist_req_id
+                        )
                         ConsentService.sync_preauthorized_whatsapp_test_contact(
                             db, existing_lead, request_id=exist_req_id
                         )

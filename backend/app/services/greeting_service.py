@@ -149,9 +149,11 @@ def ensure_fresh_lead_greeting(
     if getattr(lead, "historical_import", False):
         return GreetingDecision.TERMINAL, None, "historical_import_skipped"
 
-    # 5b. Centralized WhatsApp Marketing Consent Check
+    # 5b. Centralized WhatsApp Authorization Check (one-time welcome acknowledgement)
     from app.services.consent_service import evaluate_lead_consent
-    consent_res = evaluate_lead_consent(db, lead, "whatsapp", lead_id=lead.id)
+    consent_res = evaluate_lead_consent(
+        db, lead, "whatsapp", lead_id=lead.id, message_purpose="WELCOME_ACKNOWLEDGEMENT"
+    )
     if not consent_res.allowed:
         if consent_res.status == "OPTED_OUT":
             return GreetingDecision.OPTED_OUT, None, consent_res.reason
@@ -294,11 +296,13 @@ def enqueue_fresh_lead_greeting(
         logger.error(f"[{request_id}] ENQUEUE_GREETING_ABORTED | lead_id={lead.id} | reason=invalid_phone")
         return False
 
-    # Re-enforce centralized WhatsApp consent immediately prior to enqueue
+    # Re-enforce centralized WhatsApp authorization immediately prior to enqueue
     from app.services.consent_service import evaluate_lead_consent
     from app.services.meta_template_registry import MetaTemplateRegistry
 
-    consent_res = evaluate_lead_consent(db, lead, "whatsapp", lead_id=lead.id)
+    consent_res = evaluate_lead_consent(
+        db, lead, "whatsapp", lead_id=lead.id, message_purpose="WELCOME_ACKNOWLEDGEMENT"
+    )
     if not consent_res.allowed:
         logger.info(
             f"[{request_id}] GREETING_ENQUEUE_SUPPRESSED | lead_id={lead.id} | reason={consent_res.reason}"

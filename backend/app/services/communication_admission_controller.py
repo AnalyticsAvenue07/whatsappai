@@ -142,7 +142,11 @@ class CommunicationAdmissionController:
 
         channels_to_check = ("whatsapp", "email") if channel == "all" else (channel,)
         for ch in channels_to_check:
-            purpose = "ENQUIRY_RESPONSE" if (ch == "email" and channel == "email") else "MARKETING"
+            purpose = (
+                "ENQUIRY_RESPONSE"
+                if (ch == "email" and channel == "email")
+                else ("WELCOME_ACKNOWLEDGEMENT" if (ch == "whatsapp" and channel == "whatsapp") else "MARKETING")
+            )
             consent_res = evaluate_lead_consent(db, lead, ch, lead_id=lead_id, message_purpose=purpose)
             if not consent_res.allowed:
                 reason_code = consent_res.reason.upper()

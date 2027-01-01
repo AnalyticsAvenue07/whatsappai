@@ -429,9 +429,108 @@ CHANNEL_CONSENT_FIELD_ALIASES: Dict[str, Tuple[str, ...]] = {
     ),
 }
 
+# General business communication permission keys (Meta Business Messaging Policy:
+# platform-agnostic permission from Analytics Avenue does NOT require naming WhatsApp).
+GENERAL_COMMUNICATION_CONSENT_FIELD_ALIASES: Tuple[str, ...] = (
+    "general_communication_consent",
+    "communication_consent",
+    "business_communication_consent",
+    "general_consent",
+    "general_opt_in",
+    "general_optin",
+    "contact_consent",
+    "contact_permission",
+    "communication_permission",
+    "marketing_consent",
+    "marketing_opt_in",
+    "marketing_optin",
+    "consent_to_contact",
+    "permission_to_contact",
+    "agree_to_contact",
+    "agree_to_communications",
+    "receive_communications",
+    "receive_updates",
+    "receive_messages",
+    "i_agree_to_be_contacted",
+    "i_agree",
+    "consent_given",
+    "opt_in",
+    "optin",
+    "Communication Consent",
+    "Communication Permission",
+    "General Consent",
+    "General Opt-In",
+    "General Opt-in",
+    "Contact Consent",
+    "Contact Permission",
+    "Marketing Consent",
+    "Marketing Opt-In",
+    "Marketing Opt-in",
+    "Opt-In",
+    "Opt-in",
+)
+
+# Documented enquiry-response authorization keys (authorizes one-time welcome
+# acknowledgement ONLY, never recurring promotional marketing sequences).
+ENQUIRY_RESPONSE_FIELD_ALIASES: Tuple[str, ...] = (
+    "enquiry_response_consent",
+    "enquiry_consent",
+    "inquiry_consent",
+    "inquiry_response_consent",
+    "callback_requested",
+    "request_callback",
+    "requested_details",
+    "requested_info",
+    "requested_brochure",
+    "whatsapp_callback_requested",
+    "Enquiry Consent",
+    "Inquiry Consent",
+    "Callback Requested",
+    "Requested Details",
+)
+
+DO_NOT_CONTACT_FIELD_ALIASES: Tuple[str, ...] = (
+    "do_not_contact",
+    "dnc",
+    "dnd",
+    "do_not_disturb",
+    "unsubscribe",
+    "unsubscribed",
+    "Do Not Contact",
+    "DND",
+    "DNC",
+)
+
+_GENERAL_CHANNEL_TOKENS = frozenset({
+    "all", "general", "communication", "communications", "marketing", "any", "both",
+    "phone", "mobile", "messaging", "sms_and_whatsapp",
+})
+
 _GENERIC_NON_CAMPAIGN_SOURCES = frozenset({
     "", "unknown", "n/a", "na", "none", "null", "-", "telecrm", "tele crm", "crm", "manual", "manual entry",
 })
+
+
+def is_email_only_permission_text(text: Optional[str]) -> bool:
+    """Return True if permission text explicitly restricts consent to email only."""
+    if not text:
+        return False
+    low = str(text).strip().lower()
+    has_email = ("email" in low) or ("e-mail" in low)
+    has_wa_or_phone = any(tok in low for tok in ("whatsapp", "phone", "sms", "call", "message", "messaging")) or bool(re.search(r"\bwa\b", low))
+    if "email only" in low or "only by email" in low or "only via email" in low or "e-mail only" in low:
+        return True
+    if has_email and not has_wa_or_phone:
+        return True
+    return False
+
+
+def is_enquiry_only_scope(scope: Optional[str]) -> bool:
+    """Return True when a scope explicitly restricts permission to one-time enquiry response."""
+    if not scope:
+        return False
+    low = str(scope).strip().lower()
+    return any(tok in low for tok in ("enquiry", "inquiry", "one_time", "acknowledgement", "ack_only", "welcome_only"))
 
 
 def get_channel_consent_field_keys(channel: str) -> Tuple[str, ...]:
@@ -453,6 +552,301 @@ def get_channel_consent_field_keys(channel: str) -> Tuple[str, ...]:
     except Exception:
         pass
     return tuple(base)
+
+
+def get_general_consent_field_keys() -> Tuple[str, ...]:
+    """Return built-in + env-configured TeleCRM keys carrying general business communication consent."""
+    base = list(GENERAL_COMMUNICATION_CONSENT_FIELD_ALIASES)
+    try:
+        from app.config import settings
+        extra = getattr(settings, "CAMPAIGN_GENERAL_CONSENT_KEYS", None)
+        if isinstance(extra, (list, tuple, set)):
+            for k in extra:
+                ks = str(k).strip()
+                if ks and ks not in base:
+                    base.append(ks)
+    except Exception:
+        pass
+    return tuple(base)
+
+
+def collect_general_consent_entries(
+    containers: List[tuple[str, Dict]],
+) -> List[tuple[str, object]]:
+    """Collect nested `consent.general` / `consent.communication` / `consent.marketing` / `consent.all` entries."""
+    entries: List[tuple[str, object]] = []
+    for c_name, c in containers:
+        consent_obj = c.get("consent")
+        if not isinstance(consent_obj, dict):
+            continue
+        for key in ("general", "communication", "communications", "business", "marketing", "all"):
+            if key in consent_obj and consent_obj[key] is not None:
+                val = consent_obj[key]
+                if isinstance(val, str) and not val.strip():
+                    continue
+                entries.append((f"{c_name}.consent.{key}", val))
+    return entries
+
+
+def extract_field_data_general_consent(
+    raw_payload: Optional[Dict],
+    *,
+    raw_source: Optional[str] = None,
+) -> Optional[Dict]:
+    """
+    Extract genuine general business communication permission from TeleCRM / Meta
+    `field_data` / `form_fields` / `custom_fields` arrays WITHOUT requiring the word
+    "WhatsApp" (per Meta Business Messaging Policy).
+
+    Strictly ignores:
+      - Email-only permission statements
+      - Contact-only fields (phone, email, full_name, etc.)
+      - Pure enquiry/course fields lacking permission language
+    Never fabricates provenance or fallback evidence references.
+    """
+    if not isinstance(raw_payload, dict):
+        return None
+
+    named_containers, form_lists = collect_payload_containers(raw_payload)
+    containers = [c for _, c in named_containers]
+    form_fields_list: List[Dict] = []
+    for fl in form_lists:
+        form_fields_list.extend(fl)
+    if not form_fields_list:
+        return None
+
+    default_src = _extract_nested_value(
+        containers, "general_consent_source", "consent_source", "opt_in_source"
+    ) or resolve_campaign_provenance_source(raw_source, raw_payload, containers)
+    default_ts_raw = _extract_nested_value(
+        containers,
+        "general_consent_timestamp", "general_consent_at",
+        "consent_timestamp", "consent_at", "opt_in_timestamp", "consent_given_at",
+        "leadgen_created_time", "form_submitted_at", "source_timestamp",
+        "created_on", "createdAt", "created_at", "submitted_at",
+    )
+    default_ev_ref = _extract_nested_value(
+        containers,
+        "general_consent_evidence_ref", "consent_evidence_reference",
+        "consent_evidence_ref", "evidence_reference", "evidence_ref", "consent_evidence",
+    )
+
+    affirmative_tokens = {
+        "true", "yes", "1", "opted_in", "granted", "consented", "approved",
+        "agree", "agreed", "checked", "i agree", "i consent",
+        "yes, i agree", "yes i agree", "yes, i consent", "yes i consent",
+        "yes_i_agree", "yes_i_consent", "yes, please", "yes, send me updates",
+        "yes, contact me",
+    }
+    negative_tokens = {
+        "false", "no", "0", "opted_out", "denied", "unsubscribed", "revoked",
+        "disagree", "declined", "no, thanks", "no thanks", "no, do not contact",
+        "no do not contact", "i disagree", "do not contact", "opt out",
+    }
+    explicit_perm_phrases = (
+        "consent", "opt_in", "opt-in", "optin", "permission", "agree", "receive",
+        "updates", "contact me", "subscribe", "send me", "marketing", "notifications",
+        "communications",
+    )
+    contact_only_names = {
+        "email", "email_address", "emailaddress", "work_email", "user_email",
+        "phone", "phone_number", "phonenumber", "mobile", "mobile_number",
+        "whatsapp", "whatsapp_number", "wa_number", "contact_number", "full_name", "name",
+    }
+
+    matches: List[Dict] = []
+    for entry in form_fields_list:
+        if not isinstance(entry, dict):
+            continue
+        q_name = str(entry.get("name") or entry.get("question") or entry.get("label") or entry.get("key") or "").strip()
+        q_text = str(entry.get("permission_text") or entry.get("text") or entry.get("question") or entry.get("label") or q_name).strip()
+        if not q_name and not q_text:
+            continue
+
+        name_key = q_name.lower().strip()
+        if name_key in contact_only_names and q_text.lower().strip() == name_key:
+            continue
+
+        q_low = f"{q_name} {q_text}".lower()
+        if not any(p in q_low for p in explicit_perm_phrases):
+            continue
+        # Exclude channel-specific WhatsApp-only (handled by extract_field_data_channel_consent)
+        # and strictly email-only entries (never authorize WhatsApp).
+        if is_email_only_permission_text(q_low):
+            continue
+        if ("whatsapp" in q_low) or bool(re.search(r"\bwa\b|wa_", q_low)):
+            continue
+        if "sms only" in q_low or "only by sms" in q_low:
+            continue
+
+        raw_vals = entry.get("values")
+        if isinstance(raw_vals, list):
+            selection = ", ".join(str(v) for v in raw_vals if v is not None).strip()
+        else:
+            selection = str(entry.get("value") if entry.get("value") is not None else entry.get("selection") or "").strip()
+        sel_low = selection.lower()
+        if sel_low in affirmative_tokens:
+            granted_val: Optional[bool] = True
+        elif sel_low in negative_tokens:
+            granted_val = False
+        else:
+            granted_val = None
+
+        entry_src = entry.get("source") or entry.get("consent_source") or default_src
+        entry_ts_raw = entry.get("timestamp") or entry.get("consent_timestamp") or default_ts_raw
+        entry_ts_iso = _parse_iso_timestamp_safe(entry_ts_raw)
+        entry_ev = entry.get("evidence_reference") or entry.get("evidence_ref") or default_ev_ref or None
+        matches.append({
+            "granted": granted_val,
+            "raw_selection": selection,
+            "permission_text": q_text,
+            "source": str(entry_src).strip() if entry_src and str(entry_src).strip() else None,
+            "timestamp": entry_ts_iso,
+            "timestamp_raw": entry_ts_raw,
+            "evidence_ref": str(entry_ev).strip() if entry_ev and str(entry_ev).strip() else None,
+            "field_name": q_name,
+        })
+
+    if not matches:
+        return None
+
+    parsed_vals = [m["granted"] for m in matches]
+    if True in parsed_vals and False in parsed_vals:
+        chosen = dict(matches[0])
+        chosen.update({"granted": False, "conflict": True, "ambiguous": False})
+        return chosen
+    if None in parsed_vals:
+        chosen = dict(matches[0])
+        chosen.update({"granted": None, "conflict": False, "ambiguous": True})
+        return chosen
+    chosen = dict(next((m for m in matches if m["source"] and m["timestamp"]), matches[0]))
+    chosen["conflict"] = False
+    chosen["ambiguous"] = False
+    return chosen
+
+
+def extract_telecrm_actions_authorization(
+    raw_payload: Optional[Dict],
+) -> Optional[Dict]:
+    """
+    Inspect real TeleCRM `actions` / `activity_history` / `activities` / `notes` / `timeline`
+    entries for factual customer authorization, enquiry-response request, or explicit opt-out/denial.
+
+    Strictly ignores:
+      - System-generated creation logs (e.g. "lead created", "assigned to", "synced")
+      - Outbound call failures / unanswered calls
+      - Internal bot notes
+    Never fabricates timestamps or evidence.
+    """
+    if not isinstance(raw_payload, dict):
+        return None
+
+    named_containers, _ = collect_payload_containers(raw_payload)
+    action_lists: List[List] = []
+    seen_ids: set[int] = set()
+    for _, c in named_containers:
+        for list_key in ("actions", "activity_history", "activities", "timeline", "notes"):
+            val = c.get(list_key)
+            if isinstance(val, list) and val and id(val) not in seen_ids:
+                seen_ids.add(id(val))
+                action_lists.append(val)
+
+    if not action_lists:
+        return None
+
+    denial_patterns = (
+        r"\bopt(?:ed)?[\s_-]*out\b",
+        r"\bdo[\s_-]*not[\s_-]*contact\b",
+        r"\bstop\s+messag",
+        r"\bunsubscrib",
+        r"\bwithdrew?\s+consent\b",
+        r"\brevok(?:ed|e)\s+consent\b",
+        r"\bno\s+whatsapp\b",
+        r"\bdeclined\s+(?:whatsapp|contact|communication|updates)\b",
+    )
+    explicit_auth_patterns = (
+        r"\b(?:whatsapp|general|communication|marketing)\s+(?:consent|opt[\s_-]*in|permission)\s*[:=-]?\s*(?:yes|true|granted|agreed|approved|given)\b",
+        r"\b(?:gave|granted|provided|confirmed)\s+(?:explicit\s+)?(?:whatsapp|communication|contact|marketing)\s+(?:consent|permission|opt[\s_-]*in)\b",
+        r"\bagreed?\s+to\s+(?:receive|be\s+contacted)\b",
+        r"\bcustomer\s+consented\b",
+    )
+    enquiry_request_patterns = (
+        r"\b(?:requested?|asked\s+for|wants?)\s+(?:[a-z]+\s+){0,3}(?:whatsapp|details|info|information|brochure|callback|call\s*back)\b",
+        r"\bsend\s+(?:me\s+)?(?:[a-z]+\s+){0,3}(?:details|brochure|info|information)\s+(?:on|via)\s+whatsapp\b",
+        r"\bcontact\s+(?:me\s+)?(?:on|via)\s+whatsapp\b",
+        r"\bwhatsapp\s+(?:me|callback|request)\b",
+        r"\bpreferred\s+channel\s*[:=-]?\s*whatsapp\b",
+        r"\bcustomer[\s_-]*initiated\s+whatsapp\b",
+    )
+    ignore_patterns = (
+        r"\blead\s+created\b",
+        r"\bsystem\s+sync\b",
+        r"\bcall\s+not\s+picked\b",
+        r"\bno\s+answer\b",
+        r"\bnot\s+answered\b",
+        r"\bassigned\s+to\b",
+    )
+
+    latest_denial: Optional[Dict] = None
+    latest_explicit: Optional[Dict] = None
+    latest_enquiry: Optional[Dict] = None
+
+    for lst in action_lists:
+        for idx, item in enumerate(lst):
+            if not isinstance(item, dict):
+                continue
+            text_parts = [
+                str(item.get(k) or "").strip()
+                for k in ("type", "action_type", "actionType", "text", "note", "comment", "description", "message", "summary", "outcome", "disposition")
+                if item.get(k) is not None and str(item.get(k)).strip()
+            ]
+            combined = " ".join(text_parts).strip()
+            if not combined:
+                continue
+            low = combined.lower()
+            if any(re.search(pat, low) for pat in ignore_patterns) and not any(
+                re.search(pat, low) for pat in denial_patterns
+            ):
+                continue
+
+            ts_raw = (
+                item.get("timestamp")
+                or item.get("created_on")
+                or item.get("createdOn")
+                or item.get("created_at")
+                or item.get("createdAt")
+                or item.get("at")
+                or item.get("date")
+            )
+            ts_iso = _parse_iso_timestamp_safe(ts_raw)
+            act_id = str(item.get("id") or item.get("_id") or item.get("action_id") or "").strip()
+            ev_ref = f"telecrm_action:{act_id}" if act_id else None
+            record = {
+                "text": combined[:500],
+                "timestamp": ts_iso,
+                "source": "telecrm_activity_history",
+                "evidence_ref": ev_ref,
+                "action_id": act_id or f"idx_{idx}",
+            }
+
+            if any(re.search(pat, low) for pat in denial_patterns):
+                latest_denial = {**record, "classification": "DENIED", "scope": "all"}
+            elif any(re.search(pat, low) for pat in explicit_auth_patterns):
+                scope = "whatsapp" if "whatsapp" in low else "general_communication"
+                if ts_iso:
+                    latest_explicit = {**record, "classification": "GENERAL_PERMISSION", "scope": scope}
+            elif any(re.search(pat, low) for pat in enquiry_request_patterns):
+                if ts_iso:
+                    latest_enquiry = {**record, "classification": "ENQUIRY_RESPONSE", "scope": "enquiry_response"}
+
+    # Explicit denial/revocation in activity history always takes precedence
+    if latest_denial is not None:
+        return latest_denial
+    if latest_explicit is not None:
+        return latest_explicit
+    if latest_enquiry is not None:
+        return latest_enquiry
+    return None
 
 
 def resolve_campaign_provenance_source(
@@ -840,6 +1234,7 @@ def extract_source_and_permission_metadata(
         "channels": {},
         "raw_form_questions": [],
         "enquiry_submitted": False,
+        "actions_authorization": extract_telecrm_actions_authorization(payload),
     }
 
     # Inspect FB/IG field_data / form_fields / custom_fields arrays for exact question text & selection
@@ -985,7 +1380,7 @@ def extract_source_and_permission_metadata(
                 "consent_evidence_reference", "consent_evidence_ref", "evidence_reference", "evidence_ref", "consent_evidence",
             )
 
-        # Fallback to explicit channel-specific permission entries in FB/IG field_data
+        # Fallback to explicit channel-specific permission entries in FB/IG field_data first
         fd_match = None
         if ch_granted_raw is None:
             fd_match = extract_field_data_channel_consent(payload, ch, raw_source=raw_source)
@@ -995,6 +1390,48 @@ def extract_source_and_permission_metadata(
                 ch_src = ch_src or fd_match.get("source")
                 ch_ts = ch_ts or fd_match.get("timestamp")
                 ch_ref = ch_ref or fd_match.get("evidence_ref")
+
+        # Record factual general business communication permission (no WhatsApp-specific wording required)
+        gen_entry = None
+        if ch == "whatsapp" and ch_granted_raw is None:
+            gen_keys = get_general_consent_field_keys()
+            gen_raw = _extract_nested_value(containers, *gen_keys)
+            gen_nested_entries = collect_general_consent_entries(named_containers)
+            if gen_raw is None and gen_nested_entries:
+                _, g_val = gen_nested_entries[0]
+                if isinstance(g_val, dict):
+                    gen_raw = g_val.get("granted", g_val.get("opt_in", g_val.get("selection", g_val.get("status"))))
+                    ch_text = ch_text or g_val.get("permission_text") or g_val.get("consent_text")
+                    ch_src = ch_src or g_val.get("source") or g_val.get("consent_source")
+                    ch_ts = ch_ts or g_val.get("timestamp") or g_val.get("at") or g_val.get("consent_timestamp")
+                    ch_ref = ch_ref or g_val.get("evidence_reference") or g_val.get("evidence_ref")
+                    ch_scope = ch_scope or g_val.get("scope") or "general_communication"
+                else:
+                    gen_raw = g_val
+            if gen_raw is None:
+                gen_entry = extract_field_data_general_consent(payload, raw_source=raw_source)
+                if gen_entry is not None:
+                    gen_raw = gen_entry.get("raw_selection")
+                    ch_text = ch_text or gen_entry.get("permission_text")
+                    ch_src = ch_src or gen_entry.get("source")
+                    ch_ts = ch_ts or gen_entry.get("timestamp")
+                    ch_ref = ch_ref or gen_entry.get("evidence_ref")
+                    ch_scope = ch_scope or "general_communication"
+            if gen_raw is not None and not is_email_only_permission_text(ch_text):
+                ch_granted_raw = gen_raw
+                if not ch_src:
+                    ch_src = _extract_nested_value(
+                        containers, "general_consent_source", "consent_source", "opt_in_source"
+                    ) or resolve_campaign_provenance_source(raw_source, payload, containers)
+                if not ch_ts:
+                    ch_ts = _extract_nested_value(
+                        containers, "general_consent_timestamp", "general_consent_at",
+                        "consent_timestamp", "consent_at", "opt_in_timestamp", "consent_given_at",
+                        "leadgen_created_time", "form_submitted_at", "source_timestamp",
+                        "created_on", "createdAt", "created_at", "submitted_at",
+                    )
+                if not ch_scope:
+                    ch_scope = "general_communication"
 
         ch_ts_iso = _parse_iso_timestamp_safe(ch_ts)
         ch_rev_iso = _parse_iso_timestamp_safe(ch_rev)

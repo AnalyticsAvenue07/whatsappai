@@ -410,7 +410,14 @@ class OutboundQueue:
                     # 3. Consent & opt-out (authoritative, fail-closed)
                     is_live_reply = ev.message_type in ("AI_REPLY", "USER_REPLY")
                     if not is_live_reply:
-                        consent_res = evaluate_lead_consent(db, lead, "whatsapp", lead_id=lead.id)
+                        is_welcome_ev = ev.message_type in ("WELCOME_WHATSAPP", "WELCOME_MESSAGE")
+                        consent_res = evaluate_lead_consent(
+                            db,
+                            lead,
+                            "whatsapp",
+                            lead_id=lead.id,
+                            message_purpose="WELCOME_ACKNOWLEDGEMENT" if is_welcome_ev else "MARKETING",
+                        )
                         if not consent_res.allowed:
                             if consent_res.status == "OPTED_OUT":
                                 action = "opt_out"
@@ -1600,7 +1607,11 @@ class OutboundQueue:
                         consent_purpose = (
                             "ENQUIRY_RESPONSE"
                             if (consent_ch == "email" and event.message_type == "WELCOME_EMAIL")
-                            else "MARKETING"
+                            else (
+                                "WELCOME_ACKNOWLEDGEMENT"
+                                if (consent_ch == "whatsapp" and event.message_type in ("WELCOME_WHATSAPP", "WELCOME_MESSAGE"))
+                                else "MARKETING"
+                            )
                         )
                         consent_res = evaluate_lead_consent(
                             db, event.lead, consent_ch, lead_id=event.lead_id, message_purpose=consent_purpose
@@ -3232,7 +3243,19 @@ class OutboundQueue:
 
                 consent_db = SessionLocal()
                 try:
-                    consent_res = evaluate_lead_consent(consent_db, None, "whatsapp", lead_id=lead_id)
+                    welcome_tmpls = {
+                        (getattr(settings, "META_GREETING_TEMPLATE_NAME", "aa_freshlead_welcome_v1") or "aa_freshlead_welcome_v1").strip(),
+                        "aa_freshlead_welcome_v1",
+                        "aa_freshlead_welcome_v2",
+                    }
+                    is_welcome_payload = (
+                        bool(payload.get("welcome_whatsapp"))
+                        or str(payload.get("message_type") or "").upper() == "WELCOME_WHATSAPP"
+                    ) and (not template_name or template_name.strip() in welcome_tmpls)
+                    wa_purpose = "WELCOME_ACKNOWLEDGEMENT" if is_welcome_payload else "MARKETING"
+                    consent_res = evaluate_lead_consent(
+                        consent_db, None, "whatsapp", lead_id=lead_id, message_purpose=wa_purpose
+                    )
                 finally:
                     consent_db.close()
                 if not consent_res.allowed:
