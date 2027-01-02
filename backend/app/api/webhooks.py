@@ -1050,6 +1050,16 @@ async def telecrm_webhook(
                             for ck in ConsentService.CONSENT_METADATA_KEYS:
                                 if ck in payload and ck not in consent_payload:
                                     consent_payload[ck] = payload[ck]
+                        # Persist any merged top-level consent/campaign metadata onto db_lead.data
+                        # so downstream onboarding and queue workers see the identical payload.
+                        if consent_payload and isinstance(db_lead.data, dict):
+                            merged_wh_data = ConsentService.merge_preserving_consent_data(
+                                db_lead.data, consent_payload
+                            )
+                            if isinstance(merged_wh_data, dict) and merged_wh_data != db_lead.data:
+                                db_lead.data = merged_wh_data
+                                db.commit()
+                                db.refresh(db_lead)
                         wa_auth_wh = resolve_whatsapp_authorization(
                             db,
                             db_lead,
@@ -1208,7 +1218,7 @@ async def telecrm_webhook(
             onb_res = OnboardingWorkflow.start_lead_onboarding(
                 db,
                 db_lead,
-                raw_payload=lead.raw_payload,
+                raw_payload=db_lead.data if isinstance(db_lead.data, dict) else lead.raw_payload,
                 request_id=request_id,
                 trigger_source="telecrm_webhook",
             )

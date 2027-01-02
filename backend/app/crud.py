@@ -1540,8 +1540,14 @@ def get_lead_timeline(
             )
         )
 
-    # Sort all items by timestamp ascending
-    items.sort(key=lambda x: x.timestamp)
+    # Sort all items by UTC-normalized timestamp ascending (prevents naive/aware TypeError)
+    items.sort(
+        key=lambda x: (
+            x.timestamp.replace(tzinfo=timezone.utc)
+            if x.timestamp.tzinfo is None
+            else x.timestamp.astimezone(timezone.utc)
+        )
+    )
     return items
 
 

@@ -63,21 +63,32 @@ async def create_manual_lead(
     if lead.email:
         lead.email = lead.email.strip().lower()
 
-    # Enforce MANUAL normalized source and strictly validate any supplied permission evidence.
-    # Never auto-grant permission from email/phone presence, MANUAL source, or absence of opt-out.
+    # Normalize lead source consistently across MANUAL and FACEBOOK entries.
+    # Never auto-grant permission from email/phone presence, source label, or absence of opt-out.
     # Reject fabricated or incomplete permission evidence with HTTP 422.
+    from app.utils.comm_utils import (
+        mask_phone,
+        mask_email,
+        normalize_lead_source,
+        extract_source_and_permission_metadata,
+    )
+    from app.services.consent_service import ConsentService, resolve_whatsapp_authorization
+
+    raw_data_dict = dict(lead.data) if isinstance(lead.data, dict) else {}
     if not lead.source:
         lead.source = "MANUAL"
-    lead.source_normalized = "MANUAL"
-    from app.utils.comm_utils import mask_phone, mask_email, extract_source_and_permission_metadata
-    from app.services.consent_service import ConsentService
+    resolved_source_norm = normalize_lead_source(lead.source, raw_data_dict)
+    lead.source_normalized = (
+        resolved_source_norm
+        if resolved_source_norm not in ("UNKNOWN", "OTHER")
+        else "MANUAL"
+    )
 
     try:
         validated_perms = {
             "email": ConsentService.validate_explicit_permission_input("email", lead.email_permission),
             "whatsapp": ConsentService.validate_explicit_permission_input("whatsapp", lead.whatsapp_permission),
         }
-        raw_data_dict = dict(lead.data) if isinstance(lead.data, dict) else {}
         ConsentService.reject_unverified_permission_evidence(
             lead.permission_evidence,
             validated_permissions=validated_perms,
@@ -108,7 +119,10 @@ async def create_manual_lead(
         lead.data = evidence_input_data
     src_meta = extract_source_and_permission_metadata(lead.source, evidence_input_data)
     lead.permission_evidence = src_meta.get("permission_evidence")
-    logger.info(f"[{request_id}] LEAD_RECEIVED | source=MANUAL | original_source={lead.source} | phone={mask_phone(lead.phone)} | email={mask_email(lead.email)}")
+    logger.info(
+        f"[{request_id}] LEAD_RECEIVED | source={lead.source_normalized} | original_source={lead.source} | "
+        f"phone={mask_phone(lead.phone)} | email={mask_email(lead.email)}"
+    )
     logger.info(f"[{request_id}] LEAD_VALIDATED | lead_id={lead.lead_id} | is_valid=True")
     logger.info(f"[{request_id}] LEAD_CLASSIFIED | lead_id={lead.lead_id} | status={lead.status or 'Fresh Lead'} | historical=False")
     logger.info(f"[{request_id}] LEAD_ELIGIBLE | lead_id={lead.lead_id} | eligible_for_onboarding=True")
@@ -159,31 +173,42 @@ async def create_manual_lead(
             return existing_lead
         raise HTTPException(status_code=409, detail="A lead with this identifier already exists.")
 
-    # Prepare self-service consent capture link (crud.create_lead already persisted any documented consent in lead.data)
-    try:
-        from app.services.consent_service import ConsentService
-        ConsentService.create_consent_capture_link(db, db_lead.id)
-    except Exception as consent_err:
-        logger.warning(f"[{request_id}] MANUAL_LEAD_CONSENT_INIT_WARN | lead_id={db_lead.id} | error={consent_err}")
+    # Resolve genuine existing WhatsApp authorization using the exact same centralized
+    # resolver as TeleCRM webhook/sync leads. Only create a self-service consent capture
+    # link when authorization is genuinely missing (never for already-authorized or opted-out leads).
+    wa_auth_manual = resolve_whatsapp_authorization(
+        db,
+        db_lead,
+        lead_id=db_lead.id,
+        raw_payload=db_lead.data if isinstance(db_lead.data, dict) else None,
+        sync_persisted_evidence=True,
+        request_id=request_id,
+    )
+    if not wa_auth_manual.allowed and wa_auth_manual.status == "UNAVAILABLE_PENDING_REVIEW":
+        try:
+            ConsentService.create_consent_capture_link(db, db_lead.id)
+        except Exception as consent_err:
+            logger.warning(f"[{request_id}] MANUAL_LEAD_CONSENT_INIT_WARN | lead_id={db_lead.id} | error={consent_err}")
 
-    logger.info(f"[{request_id}] LEAD_IMPORTED | lead_id={db_lead.lead_id} | db_id={db_lead.id} | source=manual")
+    logger.info(f"[{request_id}] LEAD_IMPORTED | lead_id={db_lead.lead_id} | db_id={db_lead.id} | source={db_lead.source_normalized}")
 
     # Start durable onboarding workflow and immediately attempt internal CRM group notification
     # BEFORE broadcasting NEW_LEAD_RECEIVED so connected UIs immediately see queued/sent states.
     from app.services.onboarding_workflow import OnboardingWorkflow
     from app.services.lead_notification_scheduler import get_lead_notification_scheduler
 
-    OnboardingWorkflow.start_lead_onboarding(
+    onb_res = OnboardingWorkflow.start_lead_onboarding(
         db,
         db_lead,
         raw_payload=db_lead.data,
         request_id=request_id,
         trigger_source="manual_create",
     )
-    try:
-        await get_lead_notification_scheduler().dispatch_for_lead_now(db_lead.id)
-    except Exception as notif_err:
-        logger.warning(f"[{request_id}] MANUAL_LEAD_NOTIF_IMMEDIATE_WARN | lead_id={db_lead.id} | error={notif_err}")
+    if onb_res.get("notification_queue_id") is not None:
+        try:
+            await get_lead_notification_scheduler().dispatch_for_lead_now(db_lead.id)
+        except Exception as notif_err:
+            logger.warning(f"[{request_id}] MANUAL_LEAD_NOTIF_IMMEDIATE_WARN | lead_id={db_lead.id} | error={notif_err}")
 
     db.refresh(db_lead)
 
