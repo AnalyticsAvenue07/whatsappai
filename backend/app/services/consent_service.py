@@ -1495,31 +1495,60 @@ class ConsentService:
             logger.error("CAMPAIGN_AUTH_CONFIG_INVALID | expected_json_array")
             return []
 
+        key_aliases = {
+            "form_id": "form_id",
+            "fb_form_id": "form_id",
+            "facebook_form_id": "form_id",
+            "meta_form_id": "form_id",
+            "leadgen_form_id": "form_id",
+            "campaign_id": "campaign_id",
+            "fb_campaign_id": "campaign_id",
+            "facebook_campaign_id": "campaign_id",
+            "meta_campaign_id": "campaign_id",
+            "utm_campaign_id": "campaign_id",
+            "ad_campaign_id": "campaign_id",
+            "fb_campaign": "fb_campaign",
+            "campaign_name": "fb_campaign",
+            "ad_set_id": "ad_set_id",
+            "adset_id": "ad_set_id",
+            "ad_set_name": "ad_set_name",
+            "adset_name": "ad_set_name",
+            "fb_ad": "fb_ad",
+            "fb_ad_id": "fb_ad",
+            "facebook_ad_id": "fb_ad",
+            "ad_id": "fb_ad",
+            "campaign_source": "campaign_source",
+        }
         allowed_scope_tokens = (
             "whatsapp", "general", "communication", "marketing", "all",
             "enquiry", "inquiry", "acknowledgement", "welcome",
         )
-        by_key: Dict[tuple[str, str], Dict[str, Any]] = {}
-        conflicts: set[tuple[str, str]] = set()
+        by_rule: Dict[tuple[tuple[str, str], ...], Dict[str, Any]] = {}
+        conflicts: set[tuple[tuple[str, str], ...]] = set()
         now_utc = datetime.now(tz=timezone.utc)
 
         for idx, item in enumerate(parsed):
             if not isinstance(item, dict):
                 continue
 
-            match_pairs: list[tuple[str, str]] = []
-            for key_name in (
-                "form_id",
-                "campaign_id",
-                "fb_campaign",
-                "ad_set_id",
-                "ad_set_name",
-                "fb_ad",
-                "campaign_source",
-            ):
-                val = item.get(key_name)
-                if val is not None and str(val).strip() and not cls._is_placeholder_value(str(val)):
-                    match_pairs.append((key_name, str(val).strip().lower()))
+            canonical_match_map: Dict[str, str] = {}
+            alias_conflict = False
+            for raw_key, canonical_key in key_aliases.items():
+                val = item.get(raw_key)
+                if val is None or not str(val).strip() or cls._is_placeholder_value(str(val)):
+                    continue
+                norm_val = str(val).strip().lower()
+                if canonical_key in canonical_match_map and canonical_match_map[canonical_key] != norm_val:
+                    alias_conflict = True
+                    logger.warning(
+                        f"CAMPAIGN_AUTH_REJECTED | index={idx} | key={canonical_key} | "
+                        f"reason=conflicting_alias_values"
+                    )
+                    break
+                canonical_match_map[canonical_key] = norm_val
+            if alias_conflict:
+                continue
+            match_pairs: list[tuple[str, str]] = sorted(canonical_match_map.items())
             if not match_pairs:
                 logger.warning(f"CAMPAIGN_AUTH_REJECTED | index={idx} | reason=missing_campaign_match_key")
                 continue
@@ -1578,8 +1607,9 @@ class ConsentService:
                 else f"Verified campaign-level communication authorization for {biz_name} ({auth_ref})."
             )
 
+            rule_key = tuple(match_pairs)
             entry = {
-                "match_pairs": tuple(match_pairs),
+                "match_pairs": rule_key,
                 "authorization_ref": auth_ref,
                 "scope": scope,
                 "authorized_at": ts_dt,
@@ -1589,29 +1619,22 @@ class ConsentService:
                 "business_name": biz_name,
                 "permission_text": perm_text,
             }
-            for mp in match_pairs:
-                if mp in by_key:
-                    prev = by_key[mp]
-                    if (
-                        prev["authorization_ref"] != auth_ref
-                        or prev["scope"] != scope
-                        or prev["authorized_at_iso"] != ts_iso
-                    ):
-                        conflicts.add(mp)
-                        logger.warning(f"CAMPAIGN_AUTH_REJECTED | match={mp} | reason=conflicting_duplicate_entries")
-                else:
-                    by_key[mp] = entry
+            if rule_key in by_rule:
+                prev = by_rule[rule_key]
+                if (
+                    prev["authorization_ref"] != auth_ref
+                    or prev["scope"] != scope
+                    or prev["authorized_at_iso"] != ts_iso
+                ):
+                    conflicts.add(rule_key)
+                    logger.warning(f"CAMPAIGN_AUTH_REJECTED | match={rule_key} | reason=conflicting_duplicate_entries")
+            else:
+                by_rule[rule_key] = entry
 
-        for mp in conflicts:
-            by_key.pop(mp, None)
+        for rk in conflicts:
+            by_rule.pop(rk, None)
 
-        seen_ids: set[int] = set()
-        results: list[Dict[str, Any]] = []
-        for entry in by_key.values():
-            if id(entry) not in seen_ids:
-                seen_ids.add(id(entry))
-                results.append(entry)
-        return results
+        return list(by_rule.values())
 
     @classmethod
     def match_campaign_level_whatsapp_authorization(
@@ -1686,10 +1709,17 @@ class ConsentService:
             "fb_ad": lead_fb_ads,
             "campaign_source": lead_sources,
         }
-        for entry in entries:
-            for k, expected_val in entry["match_pairs"]:
-                if expected_val in lead_map.get(k, set()):
-                    return {**entry, "matched_key": k, "matched_value": expected_val}
+        # Require ALL criteria within a single entry to match (AND semantics);
+        # separate entries in the array act as OR alternatives, preferring most-specific rules first.
+        for entry in sorted(entries, key=lambda e: len(e["match_pairs"]), reverse=True):
+            if all(expected_val in lead_map.get(k, set()) for k, expected_val in entry["match_pairs"]):
+                first_k, first_v = entry["match_pairs"][0]
+                return {
+                    **entry,
+                    "matched_key": first_k,
+                    "matched_value": first_v,
+                    "matched_criteria": dict(entry["match_pairs"]),
+                }
         return None
 
     @classmethod

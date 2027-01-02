@@ -884,7 +884,7 @@ def extract_telecrm_actions_authorization(
 
             if any(re.search(pat, low) for pat in denial_patterns):
                 scope = "all"
-                if not re.search(r"(?:do[\s_-]*not[\s_-]*contact|all\s+channels)", low):
+                if not re.search(r"\b(?:do[\s_-]*not[\s_-]*contact|all\s+channels)\b", low):
                     if "whatsapp" in low and "email" not in low:
                         scope = "whatsapp"
                     elif "email" in low and "whatsapp" not in low:

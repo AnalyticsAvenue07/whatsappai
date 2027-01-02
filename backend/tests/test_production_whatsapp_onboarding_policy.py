@@ -560,3 +560,297 @@ async def test_opt_outs_denials_bare_leads_and_historical_stay_suppressed(env):
             assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=lead.id).first() is None
     finally:
         db.close()
+
+
+# 8. Multi-key AND semantics, TeleCRM aliases, rule conflict handling, specificity, and 4 follow-ups
+@pytest.mark.asyncio
+async def test_campaign_auth_multi_key_aliases_specificity_and_followups(env, monkeypatch):
+    TestingSession, _ = env
+    ts_auth = _iso(-120)
+    monkeypatch.setattr(
+        settings,
+        "CAMPAIGN_LEVEL_WHATSAPP_AUTHORIZATIONS",
+        json.dumps([
+            # Broad rule (single key)
+            {
+                "fb_campaign_id": "Camp_GenAI_2027",
+                "authorization_ref": "ref-broad-genai-2027",
+                "scope": "general_business_communication",
+                "authorized_at": ts_auth,
+                "source": "meta_lead_ads_disclosure",
+            },
+            # Two distinct multi-key rules sharing campaign_name (coexist!) using TeleCRM aliases
+            {
+                "campaign_name": "Camp_Scoped",
+                "adset_id": "adset_alpha",
+                "authorization_ref": "ref-scoped-alpha",
+                "scope": "marketing_whatsapp",
+                "authorized_at": ts_auth,
+                "source": "meta_lead_ads_disclosure",
+            },
+            {
+                "fb_campaign": "Camp_Scoped",
+                "ad_set_id": "adset_beta",
+                "authorization_ref": "ref-scoped-beta",
+                "scope": "marketing_whatsapp",
+                "authorized_at": ts_auth,
+                "source": "meta_lead_ads_disclosure",
+            },
+            # More specific rule inside Camp_GenAI_2027 (must beat broad rule)
+            {
+                "fb_campaign_id": "Camp_GenAI_2027",
+                "fb_form_id": "form_special_99",
+                "authorization_ref": "ref-specific-form-99",
+                "scope": "marketing_whatsapp",
+                "authorized_at": ts_auth,
+                "source": "meta_lead_ads_disclosure",
+            },
+            # Conflicting alias values inside a single entry -> rejected
+            {
+                "form_id": "form_conflict_a",
+                "fb_form_id": "form_conflict_b",
+                "authorization_ref": "ref-alias-conflict",
+                "scope": "marketing_whatsapp",
+                "authorized_at": ts_auth,
+            },
+            # Conflicting duplicate multi-key rule -> both rejected
+            {
+                "fb_campaign": "Camp_Dup_Conflict",
+                "ad_set_id": "adset_dup",
+                "authorization_ref": "ref-dup-1",
+                "scope": "marketing_whatsapp",
+                "authorized_at": ts_auth,
+            },
+            {
+                "campaign_name": "Camp_Dup_Conflict",
+                "adset_id": "adset_dup",
+                "authorization_ref": "ref-dup-2",
+                "scope": "marketing_whatsapp",
+                "authorized_at": ts_auth,
+            },
+        ]),
+    )
+    rules = ConsentService.get_campaign_level_whatsapp_authorizations()
+    refs = {r["authorization_ref"] for r in rules}
+    assert refs == {
+        "ref-broad-genai-2027",
+        "ref-scoped-alpha",
+        "ref-scoped-beta",
+        "ref-specific-form-99",
+    }
+
+    sched = LeadSyncScheduler()
+    sched._telecrm_service.fetch_lead_detail = AsyncMock(return_value=None)
+    sched._telecrm_service.fetch_lead_actions = AsyncMock(return_value=[])
+    leads_data = [
+        # Matches BOTH campaign AND ad_set_id -> allowed (alpha)
+        _make_telecrm_lead(
+            "tc_mk_match", name="Matched Alpha", phone="9841000001", email="alpha@example.com",
+            extra_fields={"fb_campaign": "Camp_Scoped", "ad_set_id": "adset_alpha"},
+        ),
+        # Partial match ONLY (same campaign, unrelated ad_set_id) -> BLOCKED!
+        _make_telecrm_lead(
+            "tc_mk_wrong_adset", name="Wrong Adset", phone="9841000002", email="wrongad@example.com",
+            extra_fields={"fb_campaign": "Camp_Scoped", "ad_set_id": "adset_unrelated"},
+        ),
+        # Partial match ONLY (different campaign, matching ad_set_id) -> BLOCKED!
+        _make_telecrm_lead(
+            "tc_mk_wrong_camp", name="Wrong Camp", phone="9841000003", email="wrongcamp@example.com",
+            extra_fields={"fb_campaign": "Camp_Other", "ad_set_id": "adset_alpha"},
+        ),
+        # Matches broad + specific -> specific rule wins!
+        _make_telecrm_lead(
+            "tc_mk_specific", name="Specific Lead", phone="9841000004", email="spec@example.com",
+            extra_fields={"fb_campaign_id": "Camp_GenAI_2027", "fb_form_id": "form_special_99"},
+        ),
+    ]
+    for raw in leads_data:
+        await sched._process_lead(TeleCRMSyncService()._normalise_lead(raw), is_historical_mode=False)
+
+    from app.services.followup_arbiter import FollowupArbiter
+    from app.services.followup_scheduler import FollowupScheduler
+
+    monkeypatch.setattr(settings, "FOLLOWUP_5M_ENABLED", True)
+    monkeypatch.setattr(settings, "FOLLOWUP_30M_ENABLED", True)
+    monkeypatch.setattr(settings, "FOLLOWUP_1H_ENABLED", True)
+    monkeypatch.setattr(settings, "FOLLOWUP_6H_ENABLED", True)
+
+    db = TestingSession()
+    try:
+        l_match = crud.get_lead_by_external_id(db, "tc_mk_match")
+        l_wrong_ad = crud.get_lead_by_external_id(db, "tc_mk_wrong_adset")
+        l_wrong_c = crud.get_lead_by_external_id(db, "tc_mk_wrong_camp")
+        l_spec = crud.get_lead_by_external_id(db, "tc_mk_specific")
+
+        assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=l_match.id).count() == 1
+        assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=l_wrong_ad.id).count() == 0
+        assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=l_wrong_c.id).count() == 0
+        assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=l_spec.id).count() == 1
+
+        spec_rec = db.query(models.LeadConsentRecord).filter_by(lead_id=l_spec.id, channel="whatsapp").one()
+        assert spec_rec.evidence_reference == "ref-specific-form-99"
+
+        # Verify matched campaign permission covers all 4 initial follow-ups and FollowupArbiter
+        now_dt = datetime.now(tz=timezone.utc)
+        l_match.welcome_whatsapp_sent = True
+        l_match.greeting_sent_at = now_dt
+        l_match.greeting_delivered_at = now_dt
+        db.commit()
+        count = FollowupScheduler.schedule_initial_followups(db, l_match.id, now_dt, "test_camp_fu")
+        assert count == 4
+        with patch("app.services.followup_arbiter.is_business_hours", return_value=True), \
+             patch("app.services.whatsapp_client.WhatsAppClient.is_session_window_open", return_value=True):
+            arb = FollowupArbiter.evaluate(db, l_match.id, "INITIAL_5M", now_dt=now_dt + timedelta(minutes=10))
+            assert arb.allowed is True, f"Expected follow-up arbiter ALLOW, got {arb}"
+    finally:
+        db.close()
+
+
+# 9. Word-boundary fix in extract_telecrm_actions_authorization prevents DNC narrowing
+def test_action_denial_word_boundary_preserves_global_opt_out():
+    from app.utils.comm_utils import extract_telecrm_actions_authorization
+
+    ts = _iso(-5)
+    for note in (
+        "email unsubscribed, do not contact",
+        "do not contact on whatsapp",
+        "customer requested all channels opt out",
+    ):
+        res = extract_telecrm_actions_authorization({"actions": [{"id": "a1", "text": note, "created_on": ts}]})
+        assert res is not None and res["classification"] == "DENIED" and res["scope"] == "all", f"Failed for {note!r}: {res}"
+
+    # Email-only unsubscribe intentionally does NOT shadow WhatsApp evidence
+    email_only = extract_telecrm_actions_authorization(
+        {"actions": [{"id": "a2", "text": "customer unsubscribed from email", "created_on": ts}]}
+    )
+    assert email_only is None
+
+
+# 10. RECIPIENT_CONFIRMED_DELIVERY stays protected across greeting checks and periodic re-eval
+@pytest.mark.asyncio
+async def test_recipient_confirmed_delivery_protected_from_resend_and_reeval(env):
+    TestingSession, _ = env
+    from app.services.greeting_service import GreetingDecision, ensure_fresh_lead_greeting
+
+    db = TestingSession()
+    try:
+        lead = models.Lead(
+            lead_id="tc_166_protect",
+            name="Lead 166 Protect",
+            phone="919841000166",
+            email="lead166p@example.com",
+            status="Fresh Lead",
+            source="Facebook",
+            whatsapp_status="RECIPIENT_CONFIRMED_DELIVERY",
+            welcome_whatsapp_sent=False,
+            data={
+                "general_communication_consent": True,
+                "consent_source": "meta_form",
+                "consent_timestamp": _iso(-10),
+            },
+        )
+        db.add(lead)
+        db.flush()
+        ev = models.CommunicationEvent(
+            lead_id=lead.id,
+            channel="whatsapp",
+            message_type="WELCOME_WHATSAPP",
+            recipient="919841000166",
+            delivery_status="RECIPIENT_CONFIRMED_DELIVERY",
+            whatsapp_status="RECIPIENT_CONFIRMED_DELIVERY",
+            provider_status="held_for_quality_assessment",
+            wamid="wamid.PROTECT166",
+            message_version="1.0",
+        )
+        db.add(ev)
+        db.commit()
+
+        dec, _, _ = ensure_fresh_lead_greeting(lead, db)
+        assert dec == GreetingDecision.ALREADY_DELIVERED
+    finally:
+        db.close()
+
+    sched = LeadSyncScheduler()
+    sched._telecrm_service = MagicMock()
+    sched._telecrm_service.fetch_lead_actions = AsyncMock(return_value=[])
+    stats = await sched._reevaluate_pending_whatsapp_authorizations(is_historical_mode=False, force=True)
+    assert stats["inspected"] == 0
+    assert sched._telecrm_service.fetch_lead_actions.await_count == 0
+
+
+# 11. TeleCRM webhook campaign lead skips unused consent token creation and triggers all 3 channels once
+@pytest.mark.asyncio
+async def test_telecrm_webhook_campaign_lead_skips_consent_token_and_dispatches_all_channels(env, monkeypatch):
+    TestingSession, crm_notif_dispatch = env
+    from app.api import webhooks as webhooks_api
+
+    monkeypatch.setattr(settings, "TELECRM_ENABLED", True)
+    monkeypatch.setattr(settings, "TELECRM_WEBHOOK_SECRET", "")
+    monkeypatch.setattr(settings, "TELECRM_ACCESS_TOKEN", "mock-wh-token")
+    monkeypatch.setattr(
+        settings,
+        "CAMPAIGN_LEVEL_WHATSAPP_AUTHORIZATIONS",
+        json.dumps([
+            {
+                "fb_campaign": "Webhook_Meta_Campaign_2027",
+                "authorization_ref": "meta-wh-disclosure-2027-v1",
+                "scope": "marketing_whatsapp",
+                "authorized_at": _iso(-60),
+                "source": "meta_lead_ads_disclosure",
+            }
+        ]),
+    )
+
+    app = FastAPI()
+    app.include_router(webhooks_api.router)
+
+    def _override_db():
+        s = TestingSession()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    app.dependency_overrides[get_db] = _override_db
+
+    payload = {
+        "eventName": "lead_created",
+        "lead": _make_telecrm_lead(
+            "tc_wh_camp_01",
+            name="Webhook Candidate",
+            phone="+91 98419 55501",
+            email="whcamp01@example.com",
+            source="Facebook",
+            extra_fields={"fb_campaign": "Webhook_Meta_Campaign_2027"},
+        ),
+    }
+
+    with patch("app.api.webhooks.SessionLocal", TestingSession), \
+         patch("app.api.webhooks._get_fresh_db", TestingSession), \
+         patch("app.utils.lock_manager.DBLockManager.acquire_job_lock", new_callable=AsyncMock, return_value=True), \
+         patch("app.utils.lock_manager.DBLockManager.release_job_lock"):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+            r1 = await client.post(
+                "/webhooks/telecrm",
+                json=payload,
+                headers={"x-telecrm-token": "mock-wh-token"},
+            )
+            r2 = await client.post(
+                "/webhooks/telecrm",
+                json=payload,
+                headers={"x-telecrm-token": "mock-wh-token"},
+            )
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert crm_notif_dispatch.await_count == 1
+
+    db = TestingSession()
+    try:
+        lead = crud.get_lead_by_external_id(db, "tc_wh_camp_01")
+        assert lead is not None
+        assert db.query(models.ConsentCaptureToken).filter_by(lead_id=lead.id).count() == 0
+        assert db.query(models.LeadConsentRecord).filter_by(lead_id=lead.id, channel="whatsapp", consent_granted=True).count() == 1
+        assert db.query(models.LeadGroupNotificationQueue).filter_by(lead_id=lead.id).count() == 1
+        assert db.query(models.EmailPacingQueue).filter_by(lead_id=lead.id).count() == 1
+        assert db.query(models.LeadCommunicationQueue).filter_by(lead_id=lead.id).count() == 1
+    finally:
+        db.close()

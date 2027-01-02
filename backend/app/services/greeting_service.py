@@ -181,11 +181,14 @@ def ensure_fresh_lead_greeting(
 
     # Check for confirmed delivery first
     for ev in events:
-        if ev.delivery_status in ("DELIVERED", "READ"):
+        if ev.delivery_status in ("DELIVERED", "READ", "RECIPIENT_CONFIRMED_DELIVERY"):
             return GreetingDecision.ALREADY_DELIVERED, ev, "greeting_confirmed_delivered"
 
     if getattr(lead, "greeting_delivered_at", None) is not None:
-        delivered_ev = next((e for e in events if e.delivery_status in ("DELIVERED", "READ")), None)
+        delivered_ev = next(
+            (e for e in events if e.delivery_status in ("DELIVERED", "READ", "RECIPIENT_CONFIRMED_DELIVERY")),
+            None,
+        )
         return GreetingDecision.ALREADY_DELIVERED, delivered_ev, "lead_greeting_delivered_at_present"
 
     # Check for active queued / processing tasks (both CommunicationEvent and durable LeadCommunicationQueue)

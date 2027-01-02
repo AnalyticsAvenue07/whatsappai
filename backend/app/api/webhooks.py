@@ -1044,17 +1044,25 @@ async def telecrm_webhook(
                     db_lead = crud.create_lead(db, lead_create)
                     db_action = "created"
                     if not getattr(db_lead, "historical_import", False):
-                        from app.services.consent_service import ConsentService
+                        from app.services.consent_service import ConsentService, resolve_whatsapp_authorization
                         consent_payload = dict(lead.raw_payload) if isinstance(lead.raw_payload, dict) else {}
                         if isinstance(payload, dict):
                             for ck in ConsentService.CONSENT_METADATA_KEYS:
                                 if ck in payload and ck not in consent_payload:
                                     consent_payload[ck] = payload[ck]
-                        ConsentService.sync_explicit_consent_from_payload(db, db_lead, consent_payload)
-                        try:
-                            ConsentService.create_consent_capture_link(db, db_lead.id)
-                        except Exception as link_err:
-                            logger.warning(f"[{request_id}] CONSENT_LINK_CREATE_WARN | lead_id={db_lead.id} | err={link_err}")
+                        wa_auth_wh = resolve_whatsapp_authorization(
+                            db,
+                            db_lead,
+                            lead_id=db_lead.id,
+                            raw_payload=consent_payload,
+                            sync_persisted_evidence=True,
+                            request_id=request_id,
+                        )
+                        if not wa_auth_wh.allowed and wa_auth_wh.status == "UNAVAILABLE_PENDING_REVIEW":
+                            try:
+                                ConsentService.create_consent_capture_link(db, db_lead.id)
+                            except Exception as link_err:
+                                logger.warning(f"[{request_id}] CONSENT_LINK_CREATE_WARN | lead_id={db_lead.id} | err={link_err}")
                     logger.info(
                         "LEAD_CREATED_DB | "
                         f"db_id={db_lead.id} | "

@@ -1541,8 +1541,8 @@ class LeadSyncScheduler:
                     continue
                 st_up = str(getattr(row, "whatsapp_status", "") or "").upper()
                 if st_up in (
-                    "SENT", "DELIVERED", "READ", "HELD_FOR_QUALITY_ASSESSMENT",
-                    "PROCESSING", "UNCERTAIN_TIMEOUT", "OPTED_OUT",
+                    "SENT", "DELIVERED", "READ", "RECIPIENT_CONFIRMED_DELIVERY",
+                    "HELD_FOR_QUALITY_ASSESSMENT", "PROCESSING", "UNCERTAIN_TIMEOUT", "OPTED_OUT",
                 ):
                     continue
                 if OnboardingWorkflow.is_closed_or_handoff(row):
