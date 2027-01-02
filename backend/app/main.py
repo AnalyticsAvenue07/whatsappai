@@ -393,20 +393,28 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # ── TeleCRM Sync API validation ──────────────────────────────────────
     settings.validate_telecrm_sync()
 
-    # ── TeleCRM token verification ───────────────────────────────────────
+    # ── TeleCRM token verification (non-blocking so slow APIs never delay HTTP readiness) ─
+    _telecrm_verify_task: asyncio.Task | None = None
     if settings.TELECRM_ENABLED and settings.TELECRM_ACCESS_TOKEN:
-        logger.info("Verifying TeleCRM access token...")
-        telecrm_service = TeleCRMSyncService()
-        try:
-            token_valid = await telecrm_service.verify_token()
-            if token_valid:
-                logger.info("TELECRM_READY | Access token verified")
-            else:
-                logger.warning(
-                    "TELECRM_WARN | TeleCRM token verification returned false. Check TELECRM_ACCESS_TOKEN in .env"
-                )
-        except Exception as e:
-            logger.warning(f"TELECRM_WARN | TeleCRM token verification error: {e}")
+        async def _verify_telecrm_startup() -> None:
+            logger.info("Verifying TeleCRM access token...")
+            telecrm_service = TeleCRMSyncService()
+            try:
+                token_valid = await asyncio.wait_for(telecrm_service.verify_token(), timeout=15.0)
+                if token_valid:
+                    logger.info("TELECRM_READY | Access token verified")
+                else:
+                    logger.warning(
+                        "TELECRM_WARN | TeleCRM token verification returned false. Check TELECRM_ACCESS_TOKEN in .env"
+                    )
+            except asyncio.CancelledError:
+                raise
+            except asyncio.TimeoutError:
+                logger.warning("TELECRM_WARN | TeleCRM token verification timed out during startup; polling will retry")
+            except Exception as e:
+                logger.warning(f"TELECRM_WARN | TeleCRM token verification error: {e}")
+
+        _telecrm_verify_task = asyncio.create_task(_verify_telecrm_startup())
     else:
         logger.info("TELECRM_READY | TeleCRM sync disabled or token empty")
 
@@ -515,6 +523,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("BACKEND_READY | All critical components healthy and ready for traffic")
 
     yield
+
+    if _telecrm_verify_task is not None and not _telecrm_verify_task.done():
+        _telecrm_verify_task.cancel()
+        try:
+            await _telecrm_verify_task
+        except asyncio.CancelledError:
+            pass
 
     # ── Shutdown: Stop Historical TeleCRM Campaign Worker ───────────────
     try:
@@ -753,6 +768,32 @@ def _get_pending_dedup_count_safe(queue: Any) -> int:
         return -1
 
 
+@app.get("/health/ready", tags=["health"])
+async def readiness_check() -> JSONResponse:
+    """
+    Lightweight startup/container readiness probe.
+
+    Checks ONLY local database connectivity — never calls external services
+    (WhatsApp bridge, TeleCRM, Meta, SMTP, or Groq) so Docker startup health
+    checks cannot deadlock or fail due to downstream outages.
+    """
+    try:
+        from app.database import engine
+        from sqlalchemy import text
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception as e:
+        logger.error(f"READINESS_DB_CHECK_FAILED | error={e}")
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unhealthy", "database": "unhealthy"},
+        )
+    return JSONResponse(
+        status_code=200,
+        content={"status": "ready", "database": "healthy"},
+    )
+
+
 @app.get("/health", tags=["health"])
 async def health_check() -> JSONResponse:
     # 1. Scheduler Status
@@ -847,6 +888,16 @@ async def health_check() -> JSONResponse:
     elif wa_status == "disconnected" or kms_status != "ready" or cb_status.get("groq_api") == "OPEN":
         overall_status = "degraded"
 
+    # 9. Retrieval Metrics (isolated so /health can never 500)
+    retrieval_metrics_recent: dict[str, Any] = {}
+    try:
+        from app.knowledge.retrieval_metrics import get_retrieval_metrics
+        rm = get_retrieval_metrics()
+        if hasattr(rm, "get_rolling_summary"):
+            retrieval_metrics_recent = rm.get_rolling_summary(n=100)
+    except Exception:
+        pass
+
     return JSONResponse(
         status_code=200,
         content={
@@ -883,10 +934,7 @@ async def health_check() -> JSONResponse:
             "circuit_breakers": cb_status,
             "system_memory_mb": rss_mb,
             "semantic_cache": cache_metrics,
-            "retrieval_metrics_recent": (
-                lambda rm: rm.get_rolling_summary(n=100)
-                if hasattr(rm, "get_rolling_summary") else {}
-            )(__import__("app.knowledge.retrieval_metrics", fromlist=["get_retrieval_metrics"]).get_retrieval_metrics()),
+            "retrieval_metrics_recent": retrieval_metrics_recent,
         },
     )
 

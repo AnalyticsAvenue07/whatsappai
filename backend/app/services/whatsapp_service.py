@@ -254,8 +254,8 @@ class WhatsAppService:
         )
 
     async def get_connection_status(self) -> str:
-        """Check WhatsApp bridge connection status."""
-        async with httpx.AsyncClient() as client:
+        """Check WhatsApp bridge connection status with a short fail-fast timeout."""
+        async with httpx.AsyncClient(timeout=2.0) as client:
             try:
                 response = await client.get(f"{self.bridge_url}/status")
                 response.raise_for_status()
