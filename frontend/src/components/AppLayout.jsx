@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Box,
   Drawer,
@@ -46,9 +46,10 @@ const COLLAPSED_WIDTH = 72;
 export default function AppLayout({ children }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
-  const [whatsappStatus, setWhatsappStatus] = useState('disconnected');
+  const [whatsappStatus, setWhatsappStatus] = useState('checking');
   const [wsConnected, setWsConnected] = useState(true);
   const [failureCount, setFailureCount] = useState(0);
+  const statusCheckInFlight = useRef(false);
 
   // Overlay states
   const [cmdOpen, setCmdOpen] = useState(false);
@@ -100,11 +101,17 @@ export default function AppLayout({ children }) {
   }, []);
 
   const checkStatus = async () => {
+    if (statusCheckInFlight.current) return;
+    statusCheckInFlight.current = true;
     try {
       const res = await getWhatsAppStatus();
-      setWhatsappStatus(res.status);
+      setWhatsappStatus(res?.status || 'disconnected');
     } catch {
-      setWhatsappStatus('disconnected');
+      // Backend API request failed (timeout / 5xx / network error).
+      // Do NOT falsely report the WhatsApp bridge itself as Offline.
+      setWhatsappStatus('api_unavailable');
+    } finally {
+      statusCheckInFlight.current = false;
     }
     // Fetch failure count for badge (silently, non-blocking)
     try {
@@ -315,18 +322,44 @@ export default function AppLayout({ children }) {
             }}
           >
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 0.5 }}>
-              <CableIcon sx={{ color: whatsappStatus === 'connected' ? colors.success.main : colors.error.main, fontSize: 16 }} />
+              <CableIcon
+                sx={{
+                  color:
+                    whatsappStatus === 'connected'
+                      ? colors.success.main
+                      : whatsappStatus === 'api_unavailable' || whatsappStatus === 'checking'
+                      ? colors.warning.main
+                      : colors.error.main,
+                  fontSize: 16,
+                }}
+              />
               <Typography variant="caption" sx={{ fontWeight: 700, color: colors.textPrimary, fontSize: '0.75rem' }}>
                 WhatsApp Bridge
               </Typography>
             </Box>
             <Typography variant="caption" sx={{ color: colors.textMuted, fontSize: '0.7rem', display: 'block' }}>
-              {whatsappStatus === 'connected' ? '🟢 Online & Listening' : '🔴 Disconnected'}
+              {whatsappStatus === 'connected'
+                ? '🟢 Online & Listening'
+                : whatsappStatus === 'api_unavailable'
+                ? '🟡 API Unreachable (Status Unknown)'
+                : whatsappStatus === 'checking'
+                ? 'Checking bridge status...'
+                : '🔴 Disconnected'}
             </Typography>
           </Box>
         ) : (
           <Box sx={{ textAlign: 'center' }}>
-            <CableIcon sx={{ color: whatsappStatus === 'connected' ? colors.success.main : colors.error.main, fontSize: 20 }} />
+            <CableIcon
+              sx={{
+                color:
+                  whatsappStatus === 'connected'
+                    ? colors.success.main
+                    : whatsappStatus === 'api_unavailable' || whatsappStatus === 'checking'
+                    ? colors.warning.main
+                    : colors.error.main,
+                fontSize: 20,
+              }}
+            />
           </Box>
         )}
       </Box>
@@ -391,13 +424,37 @@ export default function AppLayout({ children }) {
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
             {/* Live WhatsApp Status Chip */}
             <Chip
-              label={whatsappStatus === 'connected' ? 'WhatsApp Online' : 'WhatsApp Offline'}
+              label={
+                whatsappStatus === 'connected'
+                  ? 'WhatsApp Online'
+                  : whatsappStatus === 'api_unavailable'
+                  ? 'API Unreachable'
+                  : whatsappStatus === 'checking'
+                  ? 'Checking Status...'
+                  : 'WhatsApp Offline'
+              }
               size="small"
               sx={{
-                bgcolor: whatsappStatus === 'connected' ? colors.success.bg : colors.error.bg,
-                color: whatsappStatus === 'connected' ? colors.success.main : colors.error.main,
+                bgcolor:
+                  whatsappStatus === 'connected'
+                    ? colors.success.bg
+                    : whatsappStatus === 'api_unavailable' || whatsappStatus === 'checking'
+                    ? colors.warning.bg
+                    : colors.error.bg,
+                color:
+                  whatsappStatus === 'connected'
+                    ? colors.success.main
+                    : whatsappStatus === 'api_unavailable' || whatsappStatus === 'checking'
+                    ? colors.warning.main
+                    : colors.error.main,
                 fontWeight: 700,
-                border: `1px solid ${whatsappStatus === 'connected' ? colors.success.border : colors.error.border}`,
+                border: `1px solid ${
+                  whatsappStatus === 'connected'
+                    ? colors.success.border
+                    : whatsappStatus === 'api_unavailable' || whatsappStatus === 'checking'
+                    ? colors.warning.border
+                    : colors.error.border
+                }`,
                 display: { xs: 'none', md: 'inline-flex' },
               }}
             />

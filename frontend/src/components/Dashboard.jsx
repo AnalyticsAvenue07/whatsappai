@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Grid,
   Typography,
@@ -95,65 +95,82 @@ export default function Dashboard() {
       welcome_whatsapp_sent: 0,
       crm_notification_sent: 0,
     },
-    whatsappStatus: 'disconnected',
+    whatsappStatus: 'checking',
     webhookStatus: null,
     awarenessStats: null,
   });
+  const dashboardLoadInFlight = useRef(false);
 
   const loadDashboardData = useCallback(async (isSilent = false) => {
+    if (dashboardLoadInFlight.current) return;
+    dashboardLoadInFlight.current = true;
     if (!isSilent) setRefreshing(true);
     setError(null);
     try {
-      const [leadStats, waStatus] = await Promise.all([
-        getLeadStats().catch(() => null),
-        getWhatsAppStatus().catch(() => ({ status: 'disconnected' })),
+      const [leadStatsResult, waStatusResult] = await Promise.allSettled([
+        getLeadStats(),
+        getWhatsAppStatus(),
       ]);
 
-      let webhookData = null;
-      let awarenessData = null;
-      try {
-        webhookData = await getWebhookStatus();
-      } catch (e) {
-        console.warn('Webhook status fetch fallback');
-      }
-      try {
-        awarenessData = await getAwarenessSchedulerStats();
-      } catch (e) {
-        console.warn('Awareness stats fetch fallback');
-      }
+      const leadStats = leadStatsResult.status === 'fulfilled' ? leadStatsResult.value : null;
+      const waStatus =
+        waStatusResult.status === 'fulfilled'
+          ? waStatusResult.value
+          : { status: 'api_unavailable' };
 
-      if (leadStats) {
-        const enrichedDistribution = (leadStats.status_distribution || []).map((item, idx) => ({
-          ...item,
-          color: PIE_COLORS[idx % PIE_COLORS.length],
+      if (!leadStats) {
+        const reason = leadStatsResult.status === 'rejected' ? leadStatsResult.reason : null;
+        const isTimeout = reason?.code === 'ECONNABORTED' || /timeout/i.test(reason?.message || '');
+        setError(
+          isTimeout
+            ? 'Backend API timed out while loading dashboard metrics. Please retry.'
+            : 'Backend API is currently unavailable. WhatsApp bridge status cannot be verified.'
+        );
+        setStats((prev) => ({
+          ...prev,
+          whatsappStatus: waStatus?.status || 'api_unavailable',
         }));
-
-        setStats({
-          totalLeads: leadStats.total_leads || 0,
-          newLeads: leadStats.new_leads || 0,
-          contacted: leadStats.contacted_leads || 0,
-          converted: leadStats.converted_leads || 0,
-          recentLeads: leadStats.recent_leads || [],
-          chartData7d: leadStats.chart_data_7d || [],
-          chartData14d: leadStats.chart_data_14d || [],
-          chartData30d: leadStats.chart_data_30d || [],
-          statusDistribution: enrichedDistribution,
-          outreachStats: leadStats.outreach_stats || {
-            welcome_email_sent: 0,
-            welcome_whatsapp_sent: 0,
-            crm_notification_sent: 0,
-          },
-          whatsappStatus: waStatus?.status || 'disconnected',
-          webhookStatus: webhookData,
-          awarenessStats: awarenessData,
-        });
+        return;
       }
+
+      const [webhookResult, awarenessResult] = await Promise.allSettled([
+        getWebhookStatus(),
+        getAwarenessSchedulerStats(),
+      ]);
+      const webhookData = webhookResult.status === 'fulfilled' ? webhookResult.value : null;
+      const awarenessData = awarenessResult.status === 'fulfilled' ? awarenessResult.value : null;
+
+      const enrichedDistribution = (leadStats.status_distribution || []).map((item, idx) => ({
+        ...item,
+        color: PIE_COLORS[idx % PIE_COLORS.length],
+      }));
+
+      setStats({
+        totalLeads: leadStats.total_leads || 0,
+        newLeads: leadStats.new_leads || 0,
+        contacted: leadStats.contacted_leads || 0,
+        converted: leadStats.converted_leads || 0,
+        recentLeads: leadStats.recent_leads || [],
+        chartData7d: leadStats.chart_data_7d || [],
+        chartData14d: leadStats.chart_data_14d || [],
+        chartData30d: leadStats.chart_data_30d || [],
+        statusDistribution: enrichedDistribution,
+        outreachStats: leadStats.outreach_stats || {
+          welcome_email_sent: 0,
+          welcome_whatsapp_sent: 0,
+          crm_notification_sent: 0,
+        },
+        whatsappStatus: waStatus?.status || 'disconnected',
+        webhookStatus: webhookData,
+        awarenessStats: awarenessData,
+      });
 
       setLastSyncTime(new Date());
     } catch (err) {
       console.error('Error loading dashboard:', err);
-      if (!isSilent) setError('Failed to fetch real-time lead analytics from server.');
+      setError('Backend API is currently unavailable. Failed to fetch real-time lead analytics.');
     } finally {
+      dashboardLoadInFlight.current = false;
       setLoading(false);
       setRefreshing(false);
     }
@@ -717,21 +734,52 @@ export default function Dashboard() {
             <Grid item xs={12} md={4}>
               <GlassCard>
                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, mb: 2 }}>
-                  <CableIcon sx={{ color: stats.whatsappStatus === 'connected' ? colors.success.main : colors.error.main, fontSize: 28 }} />
+                  <CableIcon
+                    sx={{
+                      color:
+                        stats.whatsappStatus === 'connected'
+                          ? colors.success.main
+                          : stats.whatsappStatus === 'api_unavailable' || stats.whatsappStatus === 'checking'
+                          ? colors.warning.main
+                          : colors.error.main,
+                      fontSize: 28,
+                    }}
+                  />
                   <Box>
                     <Typography variant="subtitle1" sx={{ fontWeight: 800, color: colors.textPrimary }}>
                       WhatsApp Baileys Bridge
                     </Typography>
                     <Typography variant="caption" sx={{ color: colors.textMuted }}>
-                      Status: {stats.whatsappStatus.toUpperCase()}
+                      Status:{' '}
+                      {stats.whatsappStatus === 'api_unavailable'
+                        ? 'UNKNOWN (API UNREACHABLE)'
+                        : stats.whatsappStatus.toUpperCase()}
                     </Typography>
                   </Box>
                 </Box>
                 <Chip
-                  label={stats.whatsappStatus === 'connected' ? '🟢 Online & Ready' : '🔴 Disconnected'}
+                  label={
+                    stats.whatsappStatus === 'connected'
+                      ? '🟢 Online & Ready'
+                      : stats.whatsappStatus === 'api_unavailable'
+                      ? '🟡 Backend API Unreachable'
+                      : stats.whatsappStatus === 'checking'
+                      ? 'Checking Status...'
+                      : '🔴 Disconnected'
+                  }
                   sx={{
-                    bgcolor: stats.whatsappStatus === 'connected' ? colors.success.bg : colors.error.bg,
-                    color: stats.whatsappStatus === 'connected' ? colors.success.main : colors.error.main,
+                    bgcolor:
+                      stats.whatsappStatus === 'connected'
+                        ? colors.success.bg
+                        : stats.whatsappStatus === 'api_unavailable' || stats.whatsappStatus === 'checking'
+                        ? colors.warning.bg
+                        : colors.error.bg,
+                    color:
+                      stats.whatsappStatus === 'connected'
+                        ? colors.success.main
+                        : stats.whatsappStatus === 'api_unavailable' || stats.whatsappStatus === 'checking'
+                        ? colors.warning.main
+                        : colors.error.main,
                     fontWeight: 800,
                     width: '100%',
                     mb: 2,

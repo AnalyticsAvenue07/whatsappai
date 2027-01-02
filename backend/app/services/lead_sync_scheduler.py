@@ -884,7 +884,8 @@ class LeadSyncScheduler:
         self._sync_health["consecutive_errors"] = 0
 
         # Section 31: Audit for stalled customer intake across eligible fresh leads
-        self.audit_customer_intake()
+        # Run off the event loop so synchronous SQLAlchemy scans never starve HTTP probes.
+        await asyncio.to_thread(self.audit_customer_intake)
 
         # Periodically recover missing TeleCRM authorization evidence and re-evaluate pending leads
         await self._reevaluate_pending_whatsapp_authorizations(is_historical_mode=is_historical_mode)
@@ -1383,9 +1384,12 @@ class LeadSyncScheduler:
                 )
 
                 # Automatic TeleCRM detail + action-history recovery for newly imported live leads
-                # whose WhatsApp authorization was missing from /lead/search. The CRM
-                # and email jobs are already durable and can run while this lookup waits.
-                if (
+                # whose WhatsApp authorization was missing from /lead/search.
+                # IMPORTANT: close the DB session BEFORE awaiting external HTTP calls so slow
+                # TeleCRM responses or 429 backoff never hold a pool connection hostage.
+                new_lead_db_id = new_lead.id
+                new_lead_ext_id = new_lead.lead_id
+                need_telecrm_recovery = (
                     getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False)
                     and not getattr(new_lead, "historical_import", False)
                     and not onb_res.get("whatsapp_scheduled")
@@ -1397,33 +1401,61 @@ class LeadSyncScheduler:
                     and not getattr(new_lead, "whatsapp_opted_out", False)
                     and not OnboardingWorkflow.is_closed_or_handoff(new_lead)
                     and bool(getattr(settings, "TELECRM_ACCESS_TOKEN", ""))
-                ):
+                )
+                needs_missing_phone_skip = (
+                    not new_lead.phone
+                    and not onb_res.get("whatsapp_scheduled")
+                    and not getattr(new_lead, "historical_import", False)
+                    and getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False)
+                    and str(getattr(new_lead, "whatsapp_status", "") or "").upper() in ("", "NOT_CREATED")
+                )
+                if needs_missing_phone_skip:
+                    new_lead.whatsapp_status = "SKIPPED"
+                    db.commit()
+
+                # Close the ingestion session before any external HTTP/WS awaits.
+                db.close()
+
+                if need_telecrm_recovery:
                     try:
                         from app.services.consent_service import ConsentService
-                        rec_res = await ConsentService.recover_lead_authorization_from_telecrm(
-                            db,
-                            new_lead,
+                        bundle = await ConsentService.fetch_telecrm_authorization_bundle(
+                            new_lead_ext_id,
                             telecrm_service=self._telecrm_service,
-                            request_id=request_id,
                         )
-                        if rec_res.get("evidence_updated"):
-                            wa_retry = OnboardingWorkflow.schedule_welcome_whatsapp_for_lead(
-                                db,
-                                new_lead,
-                                request_id=request_id,
-                                trigger_source="telecrm_new_lead_action_recovery",
-                                advance_stage=True,
-                            )
-                            onb_res["whatsapp_scheduled"] = bool(wa_retry.get("scheduled"))
-                            if wa_retry.get("scheduled"):
-                                logger.info(
-                                    f"[{request_id}] NEW_LEAD_WA_RECOVERED_AND_QUEUED | lead_id={new_lead.id} | "
-                                    f"external_id={new_lead.lead_id} | actions_fetched={rec_res.get('actions_fetched', 0)}"
-                                )
+                        if bundle.get("detail") or bundle.get("actions"):
+                            rec_db = SessionLocal()
+                            try:
+                                rec_lead = crud.get_lead(rec_db, new_lead_db_id)
+                                if rec_lead is not None:
+                                    rec_res = ConsentService.apply_telecrm_authorization_bundle(
+                                        rec_db,
+                                        rec_lead,
+                                        bundle,
+                                        request_id=request_id,
+                                    )
+                                    if rec_res.get("evidence_updated"):
+                                        wa_retry = OnboardingWorkflow.schedule_welcome_whatsapp_for_lead(
+                                            rec_db,
+                                            rec_lead,
+                                            request_id=request_id,
+                                            trigger_source="telecrm_new_lead_action_recovery",
+                                            advance_stage=True,
+                                        )
+                                        onb_res["whatsapp_scheduled"] = bool(wa_retry.get("scheduled"))
+                                        if wa_retry.get("scheduled"):
+                                            logger.info(
+                                                f"[{request_id}] NEW_LEAD_WA_RECOVERED_AND_QUEUED | lead_id={new_lead_db_id} | "
+                                                f"external_id={new_lead_ext_id} | actions_fetched={rec_res.get('actions_fetched', 0)}"
+                                            )
+                            except Exception:
+                                rec_db.rollback()
+                                raise
+                            finally:
+                                rec_db.close()
                     except Exception as telecrm_rec_err:
-                        db.rollback()
                         logger.warning(
-                            f"[{request_id}] NEW_LEAD_TELECRM_RECOVERY_WARN | lead_id={new_lead.id} | "
+                            f"[{request_id}] NEW_LEAD_TELECRM_RECOVERY_WARN | lead_id={new_lead_db_id} | "
                             f"error={telecrm_rec_err} | crm_and_email_unaffected=True"
                         )
 
@@ -1432,35 +1464,40 @@ class LeadSyncScheduler:
                 if onb_res.get("notification_queue_id") is not None:
                     try:
                         from app.services.lead_notification_scheduler import get_lead_notification_scheduler
-                        await get_lead_notification_scheduler().dispatch_for_lead_now(new_lead.id)
+                        await get_lead_notification_scheduler().dispatch_for_lead_now(new_lead_db_id)
                     except Exception:
                         logger.exception("[%s] LEAD_GROUP_NOTIF_IMMEDIATE_FAILED", request_id)
-
-                # Ensure missing phone is explicitly marked SKIPPED (never left silently stuck)
-                if (
-                    not new_lead.phone
-                    and not onb_res.get("whatsapp_scheduled")
-                    and not getattr(new_lead, "historical_import", False)
-                    and getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False)
-                    and str(getattr(new_lead, "whatsapp_status", "") or "").upper() in ("", "NOT_CREATED")
-                ):
-                    new_lead.whatsapp_status = "SKIPPED"
-                    db.commit()
 
                 # Broadcast WebSocket NEW_LEAD_RECEIVED event
                 await manager.send_new_lead_event(lead.to_dict())
 
+                # Snapshot final statuses in a brief DB read (no session held across awaits)
+                snap_email_status = None
+                snap_wa_status = None
+                snap_notif_sent = False
+                snap_wf_stage = None
+                snap_db = SessionLocal()
+                try:
+                    snap_lead = crud.get_lead(snap_db, new_lead_db_id)
+                    if snap_lead is not None:
+                        snap_email_status = snap_lead.email_status
+                        snap_wa_status = snap_lead.whatsapp_status
+                        snap_notif_sent = bool(snap_lead.notification_sent)
+                        snap_wf_stage = snap_lead.workflow_stage
+                finally:
+                    snap_db.close()
+
                 dispatch_elapsed_s = round((datetime.now(tz=timezone.utc) - now_utc).total_seconds(), 3)
                 logger.info(
-                    f"[{request_id}] LEAD_DISPATCH_LATENCY | external_id={new_lead.lead_id} | db_id={new_lead.id} | "
+                    f"[{request_id}] LEAD_DISPATCH_LATENCY | external_id={new_lead_ext_id} | db_id={new_lead_db_id} | "
                     f"dispatch_elapsed_seconds={dispatch_elapsed_s} | within_60s_target={dispatch_elapsed_s <= 60.0} | "
-                    f"email_scheduled={onb_res.get('email_scheduled')} | email_status={new_lead.email_status} | "
-                    f"whatsapp_status={new_lead.whatsapp_status} | notification_sent={bool(new_lead.notification_sent)}"
+                    f"email_scheduled={onb_res.get('email_scheduled')} | email_status={snap_email_status} | "
+                    f"whatsapp_status={snap_wa_status} | notification_sent={snap_notif_sent}"
                 )
                 logger.info(
-                    f"[{request_id}] LEAD_INTAKE_SUCCESS | lead_id={new_lead.lead_id} | db_id={new_lead.id} | "
-                    f"workflow_stage={new_lead.workflow_stage} | email_scheduled={onb_res.get('email_scheduled')} | "
-                    f"email_status={new_lead.email_status} | whatsapp_status={new_lead.whatsapp_status}"
+                    f"[{request_id}] LEAD_INTAKE_SUCCESS | lead_id={new_lead_ext_id} | db_id={new_lead_db_id} | "
+                    f"workflow_stage={snap_wf_stage} | email_scheduled={onb_res.get('email_scheduled')} | "
+                    f"email_status={snap_email_status} | whatsapp_status={snap_wa_status}"
                 )
                 return True  # New lead
 
@@ -1566,13 +1603,99 @@ class LeadSyncScheduler:
                 cutoff_m = now_mono - (lead_cooldown_secs * 2)
                 self._auth_reeval_lead_ts = {k: v for k, v in self._auth_reeval_lead_ts.items() if v >= cutoff_m}
 
-            stats = await OnboardingWorkflow.reevaluate_pending_whatsapp_leads(
-                db,
-                lead_ids=eligible_ids,
-                telecrm_service=self._telecrm_service,
-                fetch_telecrm_actions=True,
-                limit=len(eligible_ids),
-            )
+            # Close the discovery DB session BEFORE executing any TeleCRM HTTP calls.
+            # Each candidate fetches TeleCRM detail/actions with NO DB connection open,
+            # then opens a short-lived DB session to merge evidence and schedule WhatsApp.
+            eligible_ext_ids: Dict[int, str] = {
+                row.id: str(row.lead_id)
+                for row in pending_rows
+                if row.id in eligible_ids and row.lead_id
+            }
+            db.close()
+            db = None
+
+            import uuid as _uuid_mod
+            from app.services.consent_service import ConsentService, resolve_whatsapp_authorization
+            req_id = f"wa_reeval_{_uuid_mod.uuid4().hex[:8]}"
+            stats: Dict[str, Any] = {
+                "request_id": req_id,
+                "inspected": len(eligible_ids),
+                "telecrm_recovered": 0,
+                "authorized": 0,
+                "queued": 0,
+                "still_suppressed": 0,
+                "skipped_existing_or_blocked": 0,
+                "queued_lead_ids": [],
+            }
+            for lid in eligible_ids:
+                ext_id = eligible_ext_ids.get(lid)
+                bundle: Optional[Dict[str, Any]] = None
+                if ext_id:
+                    try:
+                        bundle = await ConsentService.fetch_telecrm_authorization_bundle(
+                            ext_id,
+                            telecrm_service=self._telecrm_service,
+                        )
+                    except Exception as fetch_err:
+                        logger.warning(
+                            f"[{req_id}_L{lid}] PERIODIC_WA_FETCH_WARN | error={fetch_err}"
+                        )
+
+                cand_db = SessionLocal()
+                try:
+                    cand = crud.get_lead(cand_db, lid)
+                    if (
+                        cand is None
+                        or getattr(cand, "historical_import", False)
+                        or getattr(cand, "is_duplicate", False)
+                        or getattr(cand, "opted_out", False)
+                        or getattr(cand, "marketing_opted_out", False)
+                        or getattr(cand, "whatsapp_opted_out", False)
+                        or getattr(cand, "welcome_whatsapp_sent", False)
+                        or OnboardingWorkflow.is_closed_or_handoff(cand)
+                        or OnboardingWorkflow._has_existing_whatsapp_send_or_queue(cand_db, cand)
+                    ):
+                        stats["skipped_existing_or_blocked"] += 1
+                        continue
+
+                    if bundle and (bundle.get("detail") or bundle.get("actions")):
+                        rec_res = ConsentService.apply_telecrm_authorization_bundle(
+                            cand_db, cand, bundle, request_id=f"{req_id}_L{lid}"
+                        )
+                        if rec_res.get("evidence_updated"):
+                            stats["telecrm_recovered"] += 1
+
+                    wa_auth = resolve_whatsapp_authorization(
+                        cand_db,
+                        cand,
+                        lead_id=cand.id,
+                        sync_persisted_evidence=True,
+                        request_id=f"{req_id}_L{lid}",
+                    )
+                    if not wa_auth.allowed:
+                        stats["still_suppressed"] += 1
+                        continue
+
+                    stats["authorized"] += 1
+                    wa_res = OnboardingWorkflow.schedule_welcome_whatsapp_for_lead(
+                        cand_db,
+                        cand,
+                        request_id=f"{req_id}_L{lid}",
+                        trigger_source="authorization_sync_reevaluation",
+                        advance_stage=True,
+                    )
+                    cand_db.commit()
+                    if wa_res.get("scheduled"):
+                        stats["queued"] += 1
+                        stats["queued_lead_ids"].append(lid)
+                    else:
+                        stats["skipped_existing_or_blocked"] += 1
+                except Exception as cand_err:
+                    cand_db.rollback()
+                    logger.warning(f"[{req_id}_L{lid}] PERIODIC_WA_APPLY_WARN | error={cand_err}")
+                finally:
+                    cand_db.close()
+
             logger.info(
                 f"PERIODIC_WA_AUTH_REEVAL_COMPLETE | inspected={stats.get('inspected')} | "
                 f"recovered={stats.get('telecrm_recovered')} | authorized={stats.get('authorized')} | "
@@ -1583,7 +1706,8 @@ class LeadSyncScheduler:
             logger.warning(f"PERIODIC_WA_AUTH_REEVAL_WARN | error={reeval_err} | polling_unaffected=True")
             return None
         finally:
-            db.close()
+            if db is not None:
+                db.close()
 
     def audit_customer_intake(self, db_audit=None):
         """

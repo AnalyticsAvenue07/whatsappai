@@ -28,7 +28,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import random
+import time
 import traceback
 from datetime import datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
@@ -328,6 +330,10 @@ class AwarenessEmailScheduler:
     def __init__(self) -> None:
         self._task: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()
+        self._ineligible_lead_cache: dict[int, float] = {}
+        self._ineligible_cache_ttl_seconds: float = float(
+            os.getenv("AWARENESS_INELIGIBLE_CACHE_TTL_SECONDS", "3600")
+        )
         self._stats = {
             "running": False,
             "last_check": None,
@@ -335,6 +341,32 @@ class AwarenessEmailScheduler:
             "total_skipped_window": 0,
             "errors": [],
         }
+
+    def invalidate_ineligible_cache(self, lead_id: Optional[int] = None) -> None:
+        """Clear cached ineligible lead ID(s) when consent or status changes."""
+        if lead_id is None:
+            self._ineligible_lead_cache.clear()
+        else:
+            self._ineligible_lead_cache.pop(lead_id, None)
+
+    def _active_skip_ids(self) -> set[int]:
+        now_m = time.monotonic()
+        expired = [k for k, exp in self._ineligible_lead_cache.items() if exp <= now_m]
+        for k in expired:
+            self._ineligible_lead_cache.pop(k, None)
+        return set(self._ineligible_lead_cache.keys())
+
+    def _record_skipped_ids(self, skipped_ids: list[int]) -> None:
+        if not skipped_ids:
+            return
+        exp = time.monotonic() + self._ineligible_cache_ttl_seconds
+        for lid in skipped_ids:
+            self._ineligible_lead_cache[lid] = exp
+        # Bound memory deterministically
+        if len(self._ineligible_lead_cache) > 5000:
+            oldest = sorted(self._ineligible_lead_cache.items(), key=lambda kv: kv[1])[:1000]
+            for k, _ in oldest:
+                self._ineligible_lead_cache.pop(k, None)
 
     async def start(self) -> None:
         """Start the background awareness email loop."""
@@ -370,6 +402,16 @@ class AwarenessEmailScheduler:
 
     async def _loop(self) -> None:
         """Main loop — runs every AWARENESS_CHECK_INTERVAL_SECONDS."""
+        startup_delay = float(os.getenv("AWARENESS_STARTUP_DELAY_SECONDS", "15"))
+        if startup_delay > 0:
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=startup_delay)
+                if self._stop_event.is_set():
+                    logger.info("AWARENESS_SCHEDULER_LOOP_EXITED")
+                    return
+            except asyncio.TimeoutError:
+                pass
+
         while not self._stop_event.is_set():
             try:
                 await self._run_cycle()
@@ -417,17 +459,28 @@ class AwarenessEmailScheduler:
             self._stats["total_skipped_window"] += 1
             return
 
-        db = SessionLocal()
-        try:
-            # Auto-seed missing sequences for any new/updated live leads with emails
-            crud.auto_seed_missing_awareness_sequences(
-                db,
-                window_start_hour=settings.AWARENESS_SEND_WINDOW_START_HOUR,
-                window_end_hour=settings.AWARENESS_SEND_WINDOW_END_HOUR,
-            )
-            due_rows = crud.get_due_awareness_followups(db)
-        finally:
-            db.close()
+        skip_ids = self._active_skip_ids()
+
+        def _seed_and_fetch_due() -> Tuple[int, list[int], list[models.LeadEmailFollowup]]:
+            db = SessionLocal()
+            try:
+                # Auto-seed missing sequences for any new/updated live leads with emails,
+                # skipping leads already evaluated ineligible within the TTL cache window.
+                seeded_cnt, newly_skipped = crud.auto_seed_missing_awareness_sequences_with_skipped(
+                    db,
+                    window_start_hour=settings.AWARENESS_SEND_WINDOW_START_HOUR,
+                    window_end_hour=settings.AWARENESS_SEND_WINDOW_END_HOUR,
+                    skip_lead_ids=skip_ids,
+                )
+                due = crud.get_due_awareness_followups(db)
+                return seeded_cnt, newly_skipped, due
+            finally:
+                db.close()
+
+        seeded_count, newly_skipped, due_rows = await asyncio.to_thread(_seed_and_fetch_due)
+        self._record_skipped_ids(newly_skipped)
+        if seeded_count > 0:
+            logger.info(f"AWARENESS_CYCLE_SEEDED | seeded_leads={seeded_count}")
 
         if not due_rows:
             logger.debug("AWARENESS_CYCLE | no due follow-ups found")

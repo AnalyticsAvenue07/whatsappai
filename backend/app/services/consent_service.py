@@ -3202,28 +3202,61 @@ class ConsentService:
         return report
 
     @classmethod
-    async def recover_lead_authorization_from_telecrm(
+    async def fetch_telecrm_authorization_bundle(
+        cls,
+        ext_id: str,
+        *,
+        telecrm_service: Any = None,
+    ) -> Dict[str, Any]:
+        """
+        Fetch TeleCRM v2 lead detail and action-history records with NO database
+        session held open, preventing HTTP latency or 429 backoff from exhausting
+        the SQLAlchemy connection pool.
+        """
+        clean_id = str(ext_id or "").strip()
+        bundle: Dict[str, Any] = {
+            "external_lead_id": clean_id,
+            "detail": None,
+            "actions": [],
+        }
+        if not clean_id:
+            return bundle
+
+        if telecrm_service is None:
+            from app.services.telecrm_service import TeleCRMSyncService
+            telecrm_service = TeleCRMSyncService()
+
+        if hasattr(telecrm_service, "fetch_lead_detail"):
+            detail = await telecrm_service.fetch_lead_detail(clean_id)
+            if isinstance(detail, dict) and detail:
+                bundle["detail"] = detail
+
+        if hasattr(telecrm_service, "fetch_lead_actions"):
+            actions = await telecrm_service.fetch_lead_actions(clean_id)
+            if isinstance(actions, list) and actions:
+                bundle["actions"] = actions
+
+        return bundle
+
+    @classmethod
+    def apply_telecrm_authorization_bundle(
         cls,
         db: Session,
         lead: models.Lead,
+        bundle: Dict[str, Any],
         *,
-        telecrm_service: Any = None,
         request_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Query TeleCRM v2 Sync API for structured activity records (`action/search`)
-        and full lead detail (`lead/{id}`) to recover genuine existing communication
-        preferences, affirmative contact requests, inbound WhatsApp events, or opt-outs
-        that were missing from `/lead/search` responses.
-
-        Never manufactures evidence, never grants marketing authorization from bare
-        CRM existence, and always preserves opt-outs, denials, and revocations.
+        Merge and persist a previously fetched TeleCRM detail/actions bundle onto
+        `lead`, syncing genuine explicit consent records without ever manufacturing
+        evidence or wiping prior opt-outs/denials/revocations.
         """
         result: Dict[str, Any] = {
             "lead_id": getattr(lead, "id", None),
             "external_lead_id": getattr(lead, "lead_id", None),
-            "detail_fetched": False,
-            "actions_fetched": 0,
+            "detail_fetched": bool(bundle.get("detail")),
+            "actions_fetched": len(bundle.get("actions") or []),
             "evidence_updated": False,
             "recorded_consent": {},
         }
@@ -3231,47 +3264,37 @@ class ConsentService:
             return result
         if getattr(lead, "deleted", False) or getattr(lead, "is_duplicate", False):
             return result
+
         ext_id = str(getattr(lead, "lead_id", "") or "").strip()
-        if not ext_id:
-            return result
-
-        if telecrm_service is None:
-            from app.services.telecrm_service import TeleCRMSyncService
-            telecrm_service = TeleCRMSyncService()
-
         existing_data = dict(lead.data) if isinstance(getattr(lead, "data", None), dict) else {}
         merged_data = existing_data
         changed = False
 
-        if hasattr(telecrm_service, "fetch_lead_detail"):
-            detail = await telecrm_service.fetch_lead_detail(ext_id)
-            if isinstance(detail, dict) and detail:
-                result["detail_fetched"] = True
-                merged_data = cls.merge_preserving_consent_data(merged_data, detail) or merged_data
-                changed = True
+        detail = bundle.get("detail")
+        if isinstance(detail, dict) and detail:
+            merged_data = cls.merge_preserving_consent_data(merged_data, detail) or merged_data
+            changed = True
 
-        if hasattr(telecrm_service, "fetch_lead_actions"):
-            actions = await telecrm_service.fetch_lead_actions(ext_id)
-            if isinstance(actions, list) and actions:
-                result["actions_fetched"] = len(actions)
-                prior_actions = merged_data.get("actions")
-                if isinstance(prior_actions, list) and prior_actions:
-                    seen_ids = {
-                        str(a.get("id") or a.get("_id") or a.get("action_id"))
-                        for a in prior_actions
-                        if isinstance(a, dict) and (a.get("id") or a.get("_id") or a.get("action_id"))
-                    }
-                    combined_actions = list(prior_actions)
-                    for act in actions:
-                        act_id = str(act.get("id") or act.get("_id") or act.get("action_id") or "")
-                        if not act_id or act_id not in seen_ids:
-                            combined_actions.append(act)
-                            if act_id:
-                                seen_ids.add(act_id)
-                    merged_data["actions"] = combined_actions
-                else:
-                    merged_data["actions"] = actions
-                changed = True
+        actions = bundle.get("actions")
+        if isinstance(actions, list) and actions:
+            prior_actions = merged_data.get("actions")
+            if isinstance(prior_actions, list) and prior_actions:
+                seen_ids = {
+                    str(a.get("id") or a.get("_id") or a.get("action_id"))
+                    for a in prior_actions
+                    if isinstance(a, dict) and (a.get("id") or a.get("_id") or a.get("action_id"))
+                }
+                combined_actions = list(prior_actions)
+                for act in actions:
+                    act_id = str(act.get("id") or act.get("_id") or act.get("action_id") or "")
+                    if not act_id or act_id not in seen_ids:
+                        combined_actions.append(act)
+                        if act_id:
+                            seen_ids.add(act_id)
+                merged_data["actions"] = combined_actions
+            else:
+                merged_data["actions"] = actions
+            changed = True
 
         if changed:
             from app.utils.comm_utils import extract_source_and_permission_metadata
@@ -3295,6 +3318,60 @@ class ConsentService:
                 f"actions_fetched={result['actions_fetched']} | recorded={result['recorded_consent']}"
             )
         return result
+
+    @classmethod
+    async def recover_lead_authorization_from_telecrm(
+        cls,
+        db: Session,
+        lead: models.Lead,
+        *,
+        telecrm_service: Any = None,
+        request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Query TeleCRM v2 Sync API for structured activity records (`action/search`)
+        and full lead detail (`lead/{id}`) to recover genuine existing communication
+        preferences, affirmative contact requests, inbound WhatsApp events, or opt-outs
+        that were missing from `/lead/search` responses.
+
+        Never manufactures evidence, never grants marketing authorization from bare
+        CRM existence, and always preserves opt-outs, denials, and revocations.
+        """
+        if not lead or getattr(lead, "historical_import", False):
+            return {
+                "lead_id": getattr(lead, "id", None),
+                "external_lead_id": getattr(lead, "lead_id", None),
+                "detail_fetched": False,
+                "actions_fetched": 0,
+                "evidence_updated": False,
+                "recorded_consent": {},
+            }
+        if getattr(lead, "deleted", False) or getattr(lead, "is_duplicate", False):
+            return {
+                "lead_id": getattr(lead, "id", None),
+                "external_lead_id": getattr(lead, "lead_id", None),
+                "detail_fetched": False,
+                "actions_fetched": 0,
+                "evidence_updated": False,
+                "recorded_consent": {},
+            }
+        ext_id = str(getattr(lead, "lead_id", "") or "").strip()
+        if not ext_id:
+            return {
+                "lead_id": getattr(lead, "id", None),
+                "external_lead_id": getattr(lead, "lead_id", None),
+                "detail_fetched": False,
+                "actions_fetched": 0,
+                "evidence_updated": False,
+                "recorded_consent": {},
+            }
+
+        bundle = await cls.fetch_telecrm_authorization_bundle(
+            ext_id, telecrm_service=telecrm_service
+        )
+        return cls.apply_telecrm_authorization_bundle(
+            db, lead, bundle, request_id=request_id
+        )
 
 from dataclasses import dataclass
 from app.utils.comm_utils import normalize_phone

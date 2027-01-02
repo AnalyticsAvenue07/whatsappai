@@ -234,11 +234,7 @@ class HandoffExpiryScanner:
             await asyncio.sleep(60.0)
 
     @classmethod
-    async def scan_once(cls) -> None:
-        """
-        Finds all leads with handoff_active = True where the handoff_started_at
-        exceeds settings.HANDOFF_TIMEOUT_HOURS.
-        """
+    def _scan_once_sync(cls) -> None:
         db = SessionLocal()
         try:
             now_utc = datetime.now(tz=timezone.utc)
@@ -270,6 +266,14 @@ class HandoffExpiryScanner:
                 logger.info(f"[HANDOFF_EXPIRY_SCANNER] Expired and reset {expired_count} handoffs.")
         finally:
             db.close()
+
+    @classmethod
+    async def scan_once(cls) -> None:
+        """
+        Finds all leads with handoff_active = True where the handoff_started_at
+        exceeds settings.HANDOFF_TIMEOUT_HOURS (executed off the event loop).
+        """
+        await asyncio.to_thread(cls._scan_once_sync)
 
 def uuid_short() -> str:
     import uuid

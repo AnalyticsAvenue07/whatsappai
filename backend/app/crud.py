@@ -490,19 +490,28 @@ def get_lead_stats(db: Session) -> dict:
         if new_leads < 0:
             new_leads = total_leads
 
-    # Compute daily ingress velocity across all leads
+    # Compute daily ingress velocity across the 30-day chart window (bounded query)
     now = datetime.now(tz=timezone.utc)
-    all_leads = db.query(models.Lead.created_at).all()
+    chart_cutoff = now - timedelta(days=31)
+    recent_lead_ts = (
+        db.query(models.Lead.created_at)
+        .filter(models.Lead.created_at >= chart_cutoff)
+        .all()
+    )
     date_lead_counts: Dict[str, int] = {}
-    for (ca,) in all_leads:
+    for (ca,) in recent_lead_ts:
         if ca:
             d_str = ca.strftime("%Y-%m-%d")
             date_lead_counts[d_str] = date_lead_counts.get(d_str, 0) + 1
 
-    # Inbound / Outbound conversation timestamp counts per day
-    all_convs = db.query(models.Conversation.timestamp).all()
+    # Inbound / Outbound conversation timestamp counts per day (bounded 30-day window)
+    recent_conv_ts = (
+        db.query(models.Conversation.timestamp)
+        .filter(models.Conversation.timestamp >= chart_cutoff)
+        .all()
+    )
     date_conv_counts: Dict[str, int] = {}
-    for (ts,) in all_convs:
+    for (ts,) in recent_conv_ts:
         if ts:
             d_str = ts.strftime("%Y-%m-%d")
             date_conv_counts[d_str] = date_conv_counts.get(d_str, 0) + 1
@@ -2189,22 +2198,28 @@ def create_awareness_followup_sequence(
     return rows
 
 
-def auto_seed_missing_awareness_sequences(
+def auto_seed_missing_awareness_sequences_with_skipped(
     db: Session,
     window_start_hour: int = 9,
     window_end_hour: int = 21,
-) -> int:
+    skip_lead_ids: Optional[set] = None,
+    batch_limit: int = 200,
+) -> tuple[int, list[int]]:
     """
-    Find all non-historical leads that have a valid email address but no
-    awareness follow-up rows, and seed the full 5-stage sequence for them.
+    Find non-historical, potentially eligible leads that have a valid email address
+    but no awareness follow-up rows, and seed the full 5-stage sequence for them.
 
-    Safe and idempotent. Returns the count of leads for which sequences were seeded.
+    Applies SQL-level pre-filters for obvious exclusions, honors `skip_lead_ids`
+    (caller TTL cache for previously evaluated ineligible leads), and bounds batch size
+    so repeated scheduler cycles never scan or log-spam the full table.
+
+    Returns (seeded_count, newly_skipped_lead_ids).
     """
     from app.config import settings
     from app.utils.comm_utils import validate_email
 
     if not getattr(settings, "OUTBOUND_AUTOMATION_ENABLED", False):
-        return 0
+        return 0, []
 
     cutoff_str = getattr(settings, "FOLLOWUP_ACTIVATION_CUTOFF", "2026-08-26T17:00:00+05:30")
     try:
@@ -2221,28 +2236,46 @@ def auto_seed_missing_awareness_sequences(
         .subquery()
     )
 
+    query = db.query(models.Lead).filter(
+        models.Lead.historical_import.isnot(True),
+        models.Lead.is_duplicate.isnot(True),
+        models.Lead.canonical_lead_id.is_(None),
+        models.Lead.opted_out.isnot(True),
+        models.Lead.marketing_opted_out.isnot(True),
+        models.Lead.email_opted_out.isnot(True),
+        models.Lead.handoff_active.isnot(True),
+        models.Lead.consultation_requested.isnot(True),
+        models.Lead.email.isnot(None),
+        models.Lead.email != "",
+        models.Lead.created_at >= cutoff_dt,
+        ~models.Lead.id.in_(db.query(existing_lead_ids_subquery.c.lead_id)),
+    )
+    if hasattr(models.Lead, "deleted"):
+        query = query.filter(models.Lead.deleted.isnot(True))
+    if skip_lead_ids:
+        # Avoid giant IN clauses on very large caches
+        skip_list = list(skip_lead_ids)[:2000]
+        query = query.filter(~models.Lead.id.in_(skip_list))
+
     leads_missing_sequences = (
-        db.query(models.Lead)
-        .filter(
-            models.Lead.historical_import.isnot(True),
-            models.Lead.email.isnot(None),
-            models.Lead.email != "",
-            models.Lead.created_at >= cutoff_dt,
-            ~models.Lead.id.in_(db.query(existing_lead_ids_subquery.c.lead_id)),
-        )
+        query.order_by(models.Lead.id.desc())
+        .limit(max(1, int(batch_limit)))
         .all()
     )
 
     from app.services.awareness_eligibility import awareness_ineligibility_reason
 
     seeded_count = 0
+    skipped_ids: list[int] = []
     for lead in leads_missing_sequences:
         reason = awareness_ineligibility_reason(lead, db=db)
         if reason is not None:
-            logger.info(
-                "AWARENESS_SEED_SKIP | lead_id=%s | reason=%s",
-                lead.id, reason,
-            )
+            skipped_ids.append(lead.id)
+            if not skip_lead_ids or lead.id not in skip_lead_ids:
+                logger.info(
+                    "AWARENESS_SEED_SKIP | lead_id=%s | reason=%s",
+                    lead.id, reason,
+                )
             continue
 
         if lead.email and validate_email(lead.email):
@@ -2255,7 +2288,29 @@ def auto_seed_missing_awareness_sequences(
                 window_end_hour=window_end_hour,
             )
             seeded_count += 1
+        else:
+            skipped_ids.append(lead.id)
 
+    return seeded_count, skipped_ids
+
+
+def auto_seed_missing_awareness_sequences(
+    db: Session,
+    window_start_hour: int = 9,
+    window_end_hour: int = 21,
+) -> int:
+    """
+    Find all non-historical leads that have a valid email address but no
+    awareness follow-up rows, and seed the full 5-stage sequence for them.
+
+    Safe and idempotent. Returns the count of leads for which sequences were seeded.
+    """
+    seeded_count, _ = auto_seed_missing_awareness_sequences_with_skipped(
+        db,
+        window_start_hour=window_start_hour,
+        window_end_hour=window_end_hour,
+        batch_limit=500,
+    )
     return seeded_count
 
 

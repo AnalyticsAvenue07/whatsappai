@@ -9,16 +9,37 @@ import SyncIcon from '@mui/icons-material/Sync';
 import StorageIcon from '@mui/icons-material/Storage';
 import { colors } from '../../theme/colors';
 
-export default function SystemHealthPanel({ whatsappStatus = 'disconnected', wsConnected = true }) {
+export default function SystemHealthPanel({ whatsappStatus = 'checking', wsConnected = true }) {
   const [expanded, setExpanded] = React.useState(false);
 
+  const isApiUnavailable = whatsappStatus === 'api_unavailable';
+  const isChecking = whatsappStatus === 'checking';
+  const bridgeLabel =
+    whatsappStatus === 'connected'
+      ? 'Connected'
+      : isApiUnavailable
+      ? 'Unknown (Backend API Unreachable)'
+      : isChecking
+      ? 'Checking...'
+      : 'Disconnected';
+
   const items = [
-    { label: 'WhatsApp Baileys Bridge', status: whatsappStatus === 'connected' ? 'Connected' : 'Disconnected', ok: whatsappStatus === 'connected', icon: <CableIcon sx={{ fontSize: 16 }} /> },
+    { label: 'WhatsApp Baileys Bridge', status: bridgeLabel, ok: whatsappStatus === 'connected', icon: <CableIcon sx={{ fontSize: 16 }} /> },
+    { label: 'Backend API', status: isApiUnavailable ? 'Unreachable / Timed Out' : isChecking ? 'Checking...' : 'Responding', ok: !isApiUnavailable && !isChecking, icon: <StorageIcon sx={{ fontSize: 16 }} /> },
     { label: 'WebSocket Stream', status: wsConnected ? 'Connected (Live)' : 'Reconnecting...', ok: wsConnected, icon: <SyncIcon sx={{ fontSize: 16 }} /> },
     { label: 'TeleCRM Bridge Engine', status: 'Active (Bidirectional)', ok: true, icon: <SyncIcon sx={{ fontSize: 16 }} /> },
     { label: 'Awareness Email Scheduler', status: 'Running (IST 9AM-9PM)', ok: true, icon: <CheckCircleIcon sx={{ fontSize: 16 }} /> },
     { label: 'RAG Knowledge DB', status: 'Operational (< 80ms)', ok: true, icon: <StorageIcon sx={{ fontSize: 16 }} /> },
   ];
+
+  const chipLabel =
+    whatsappStatus === 'connected' && wsConnected
+      ? '🟢 ALL SYSTEMS OPERATIONAL'
+      : isApiUnavailable
+      ? '⚠️ BACKEND API UNREACHABLE'
+      : isChecking
+      ? 'Checking status...'
+      : '⚠️ ATTENTION REQUIRED';
 
   return (
     <Box
@@ -39,7 +60,7 @@ export default function SystemHealthPanel({ whatsappStatus = 'disconnected', wsC
           </Typography>
           <Chip
             size="small"
-            label={whatsappStatus === 'connected' && wsConnected ? '🟢 ALL SYSTEMS OPERATIONAL' : '⚠️ ATTENTION REQUIRED'}
+            label={chipLabel}
             sx={{
               bgcolor: whatsappStatus === 'connected' && wsConnected ? colors.success.bg : colors.warning.bg,
               color: whatsappStatus === 'connected' && wsConnected ? colors.success.main : colors.warning.main,

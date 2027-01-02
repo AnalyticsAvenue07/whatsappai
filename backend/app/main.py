@@ -484,21 +484,33 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     finally:
         db_stale.close()
 
-    # Auto-seed missing awareness follow-up sequences for all existing eligible leads
+    # Auto-seed missing awareness follow-up sequences asynchronously so startup
+    # never blocks HTTP readiness or starves the asyncio event loop.
+    _awareness_seed_task: asyncio.Task | None = None
     if settings.OUTBOUND_AUTOMATION_ENABLED:
-        db_seed = SessionLocal()
-        try:
-            seeded_count = crud.auto_seed_missing_awareness_sequences(
-                db_seed,
-                window_start_hour=settings.AWARENESS_SEND_WINDOW_START_HOUR,
-                window_end_hour=settings.AWARENESS_SEND_WINDOW_END_HOUR,
-            )
-            if seeded_count > 0:
-                logger.info(f"STARTUP_AWARENESS_SEEDED | seeded_leads={seeded_count}")
-        except Exception as _seed_err:
-            logger.warning(f"Error auto-seeding awareness sequences on startup: {_seed_err}")
-        finally:
-            db_seed.close()
+        def _seed_awareness_sync() -> int:
+            db_seed = SessionLocal()
+            try:
+                return crud.auto_seed_missing_awareness_sequences(
+                    db_seed,
+                    window_start_hour=settings.AWARENESS_SEND_WINDOW_START_HOUR,
+                    window_end_hour=settings.AWARENESS_SEND_WINDOW_END_HOUR,
+                )
+            finally:
+                db_seed.close()
+
+        async def _seed_awareness_bg() -> None:
+            try:
+                await asyncio.sleep(float(os.getenv("AWARENESS_STARTUP_SEED_DELAY_SECONDS", "15")))
+                seeded_count = await asyncio.to_thread(_seed_awareness_sync)
+                if seeded_count > 0:
+                    logger.info(f"STARTUP_AWARENESS_SEEDED | seeded_leads={seeded_count}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as _seed_err:
+                logger.warning(f"Error auto-seeding awareness sequences on startup: {_seed_err}")
+
+        _awareness_seed_task = asyncio.create_task(_seed_awareness_bg())
     else:
         logger.info("STARTUP_AWARENESS_SEEDING_SKIPPED | OUTBOUND_AUTOMATION_ENABLED is False")
 
@@ -523,6 +535,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("BACKEND_READY | All critical components healthy and ready for traffic")
 
     yield
+
+    if _awareness_seed_task is not None and not _awareness_seed_task.done():
+        _awareness_seed_task.cancel()
+        try:
+            await _awareness_seed_task
+        except asyncio.CancelledError:
+            pass
 
     if _telecrm_verify_task is not None and not _telecrm_verify_task.done():
         _telecrm_verify_task.cancel()
@@ -768,20 +787,32 @@ def _get_pending_dedup_count_safe(queue: Any) -> int:
         return -1
 
 
+def _probe_db_sync() -> None:
+    """Execute a lightweight local DB connectivity probe in a worker thread."""
+    from app.database import engine
+    from sqlalchemy import text
+    with engine.connect() as conn:
+        conn.execute(text("SELECT 1"))
+
+
 @app.get("/health/ready", tags=["health"])
 async def readiness_check() -> JSONResponse:
     """
     Lightweight startup/container readiness probe.
 
-    Checks ONLY local database connectivity — never calls external services
-    (WhatsApp bridge, TeleCRM, Meta, SMTP, or Groq) so Docker startup health
-    checks cannot deadlock or fail due to downstream outages.
+    Checks ONLY local database connectivity off the asyncio event loop — never
+    calls external services (WhatsApp bridge, TeleCRM, Meta, SMTP, or Groq)
+    so Docker health checks cannot deadlock or block the event loop.
     """
+    probe_timeout = float(os.getenv("READINESS_DB_TIMEOUT_SECONDS", "3.0"))
     try:
-        from app.database import engine
-        from sqlalchemy import text
-        with engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
+        await asyncio.wait_for(asyncio.to_thread(_probe_db_sync), timeout=probe_timeout)
+    except asyncio.TimeoutError:
+        logger.error(f"READINESS_DB_CHECK_TIMEOUT | timeout={probe_timeout}s")
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unhealthy", "database": "timeout"},
+        )
     except Exception as e:
         logger.error(f"READINESS_DB_CHECK_FAILED | error={e}")
         return JSONResponse(
@@ -800,13 +831,13 @@ async def health_check() -> JSONResponse:
     scheduler = get_scheduler()
     status = scheduler.get_sync_status()
 
-    # 2. DB Status
+    # 2. DB Status (executed off the event loop with bounded timeout)
     db_status = "healthy"
+    probe_timeout = float(os.getenv("READINESS_DB_TIMEOUT_SECONDS", "3.0"))
     try:
-        from app.database import engine
-        from sqlalchemy import text
-        with engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
+        await asyncio.wait_for(asyncio.to_thread(_probe_db_sync), timeout=probe_timeout)
+    except asyncio.TimeoutError:
+        db_status = f"unhealthy: db probe timed out after {probe_timeout}s"
     except Exception as e:
         db_status = f"unhealthy: {e}"
 
